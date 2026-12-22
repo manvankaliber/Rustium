@@ -279,6 +279,19 @@ rust_static_library("transport_client_socket_pool_scheduling_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("websocket_negotiation_rust") {
+  crate_root = "websockets/websocket_negotiation.rs"
+  sources = [
+    "websockets/websocket_extension_rust_core.rs",
+    "websockets/websocket_negotiation.rs",
+  ]
+  cxx_bindings = [ crate_root ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "websocket_negotiation_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("socks_handshake_rust") {
   crate_root = "socket/socks_handshake.rs"
   sources = [ "socket/socks_handshake.rs" ]
@@ -1839,6 +1852,7 @@ component("net") {
     ":transport_client_socket_pool_scheduling_rust",
     ":websocket_extension_rust",
     ":websocket_frame_rust",
+    ":websocket_negotiation_rust",
     "//components/network_time/time_tracker",
     "//components/unexportable_keys",
     "//net/http:transport_security_state_generated_files",

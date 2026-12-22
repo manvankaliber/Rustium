@@ -6,27 +6,66 @@
 
 #include <stddef.h>
 
+#include <optional>
+#include <utility>
+
+#include "base/compiler_specific.h"
+#include "base/containers/span_rust.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/metrics/histogram_macros.h"
-#include "base/strings/strcat.h"
-#include "base/strings/string_util.h"
 #include "net/http/http_request_headers.h"
 #include "net/http/http_response_headers.h"
-#include "net/websockets/websocket_extension.h"
-#include "net/websockets/websocket_extension_parser.h"
 #include "net/websockets/websocket_handshake_constants.h"
+#include "net/websockets/websocket_negotiation.rs.h"
 
 namespace net {
 
 namespace {
 
+using HeaderValue = websocket_negotiation::HeaderValue;
+
+rust::Slice<const uint8_t> Bytes(std::string_view value) {
+  return base::SpanToRustSlice(base::as_byte_span(value));
+}
+
+std::string CopyBytes(const rust::Vec<uint8_t>& bytes) {
+  if (bytes.empty()) {
+    return {};
+  }
+  // SAFETY: CXX provides an initialized range owned by bytes for this copy.
+  return UNSAFE_BUFFERS(
+      std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+}
+
+std::vector<HeaderValue> BorrowValues(const std::vector<std::string>& values) {
+  std::vector<HeaderValue> result;
+  result.reserve(values.size());
+  for (const auto& value : values) {
+    result.push_back({Bytes(value)});
+  }
+  return result;
+}
+
+std::vector<HeaderValue> EnumerateValues(const HttpResponseHeaders& headers,
+                                         std::string_view name) {
+  std::vector<HeaderValue> result;
+  size_t iter = 0;
+  while (std::optional<std::string_view> value =
+             headers.EnumerateHeader(&iter, name)) {
+    result.push_back({Bytes(*value)});
+  }
+  return result;
+}
+
 size_t AddVectorHeaderIfNonEmpty(std::string_view name,
-                                 const std::vector<std::string>& value,
+                                 const std::vector<std::string>& values,
                                  HttpRequestHeaders* headers) {
-  if (value.empty()) {
+  if (values.empty()) {
     return 0u;
   }
-  std::string joined = base::JoinString(value, ", ");
+  const auto borrowed = BorrowValues(values);
+  std::string joined = CopyBytes(websocket_negotiation::join_header_values(
+      rust::Slice<const HeaderValue>(borrowed)));
   const size_t size = joined.size();
   headers->SetHeader(name, std::move(joined));
   return size;
@@ -37,9 +76,8 @@ size_t AddVectorHeaderIfNonEmpty(std::string_view name,
 // static
 std::string WebSocketHandshakeStreamBase::MultipleHeaderValuesMessage(
     std::string_view header_name) {
-  return base::StrCat(
-      {"'", header_name,
-       "' header must not appear more than once in a response"});
+  return CopyBytes(websocket_negotiation::multiple_header_values_message(
+      Bytes(header_name)));
 }
 
 // static
@@ -61,43 +99,17 @@ bool WebSocketHandshakeStreamBase::ValidateSubProtocol(
     const std::vector<std::string>& requested_sub_protocols,
     std::string* sub_protocol,
     std::string* failure_message) {
-  size_t iter = 0;
-  std::optional<std::string> value;
-  while (std::optional<std::string_view> maybe_value = headers->EnumerateHeader(
-             &iter, websockets::kSecWebSocketProtocol)) {
-    if (value) {
-      *failure_message =
-          MultipleHeaderValuesMessage(websockets::kSecWebSocketProtocol);
-      return false;
-    }
-    if (requested_sub_protocols.empty()) {
-      *failure_message =
-          base::StrCat({"Response must not include 'Sec-WebSocket-Protocol' "
-                        "header if not present in request: ",
-                        *maybe_value});
-      return false;
-    }
-    auto it = std::ranges::find(requested_sub_protocols, *maybe_value);
-    if (it == requested_sub_protocols.end()) {
-      *failure_message =
-          base::StrCat({"'Sec-WebSocket-Protocol' header value '", *maybe_value,
-                        "' in response does not match any of sent values"});
-      return false;
-    }
-    value = *maybe_value;
-  }
-
-  if (!requested_sub_protocols.empty() && !value.has_value()) {
-    *failure_message =
-        "Sent non-empty 'Sec-WebSocket-Protocol' header "
-        "but no response was received";
+  const auto received =
+      EnumerateValues(*headers, websockets::kSecWebSocketProtocol);
+  const auto requested = BorrowValues(requested_sub_protocols);
+  const auto result = websocket_negotiation::validate_subprotocol(
+      rust::Slice<const HeaderValue>(received),
+      rust::Slice<const HeaderValue>(requested));
+  if (!result.failure.empty()) {
+    *failure_message = CopyBytes(result.failure);
     return false;
   }
-  if (value) {
-    *sub_protocol = *value;
-  } else {
-    sub_protocol->clear();
-  }
+  *sub_protocol = CopyBytes(result.value);
   return true;
 }
 
@@ -107,53 +119,19 @@ bool WebSocketHandshakeStreamBase::ValidateExtensions(
     std::string* accepted_extensions_descriptor,
     std::string* failure_message,
     WebSocketExtensionParams* params) {
-  size_t iter = 0;
-  std::vector<std::string> header_values;
-  // TODO(ricea): If adding support for additional extensions, generalise this
-  // code.
-  bool seen_permessage_deflate = false;
-  while (std::optional<std::string_view> header_value =
-             headers->EnumerateHeader(&iter,
-                                      websockets::kSecWebSocketExtensions)) {
-    const std::vector<WebSocketExtension> extensions =
-        ParseWebSocketExtensions(*header_value);
-    if (extensions.empty()) {
-      // TODO(yhirano) Set appropriate failure message.
-      *failure_message =
-          base::StrCat({"'Sec-WebSocket-Extensions' header value is "
-                        "rejected by the parser: ",
-                        *header_value});
-      return false;
-    }
-
-    for (const auto& extension : extensions) {
-      if (extension.name() == "permessage-deflate") {
-        if (seen_permessage_deflate) {
-          *failure_message = "Received duplicate permessage-deflate response";
-          return false;
-        }
-        seen_permessage_deflate = true;
-        auto& deflate_parameters = params->deflate_parameters;
-        if (!deflate_parameters.Initialize(extension, failure_message) ||
-            !deflate_parameters.IsValidAsResponse(failure_message)) {
-          *failure_message = "Error in permessage-deflate: " + *failure_message;
-          return false;
-        }
-        // Note that we don't have to check the request-response compatibility
-        // here because we send a request compatible with any valid responses.
-        // TODO(yhirano): Place a DCHECK here.
-
-        header_values.emplace_back(*header_value);
-      } else {
-        *failure_message =
-            base::StrCat({"Found an unsupported extension '", extension.name(),
-                          "' in 'Sec-WebSocket-Extensions' header"});
-        return false;
-      }
-    }
+  const auto received =
+      EnumerateValues(*headers, websockets::kSecWebSocketExtensions);
+  const auto result = websocket_negotiation::validate_extensions(
+      rust::Slice<const HeaderValue>(received));
+  if (result.update_deflate) {
+    params->deflate_parameters.ApplyRustState(result.deflate);
   }
-  *accepted_extensions_descriptor = base::JoinString(header_values, ", ");
-  params->deflate_enabled = seen_permessage_deflate;
+  if (!result.header.failure.empty()) {
+    *failure_message = CopyBytes(result.header.failure);
+    return false;
+  }
+  *accepted_extensions_descriptor = CopyBytes(result.header.value);
+  params->deflate_enabled = result.update_deflate;
   return true;
 }
 
