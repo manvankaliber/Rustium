@@ -48,6 +48,16 @@ size_t rust_transport_assignment_release(size_t request_count,
                                          size_t unassigned);
 int32_t rust_transport_stalled_select(uint64_t packed, uint32_t count,
                                       int32_t previous);
+int32_t rust_transport_backup_timer_step(int32_t check, bool observed);
+int32_t rust_transport_preconnect_attempt(int32_t result);
+net::PreconnectRequestOutcome rust_transport_preconnect_request_finish(
+    int32_t last_result,
+    size_t num_sockets,
+    size_t pending_count);
+int32_t rust_transport_preconnect_result_combine(int32_t accumulated,
+                                                int32_t next);
+int32_t rust_transport_preconnect_completion_step(int32_t action,
+                                                 int32_t observed);
 int32_t rust_transport_idle_usable_step(int32_t state, bool value);
 int32_t rust_transport_idle_release_step(int32_t state, bool value);
 bool rust_transport_idle_expired(int64_t elapsed, int64_t timeout);
@@ -58,6 +68,7 @@ int32_t rust_transport_idle_select_candidate(int32_t previous, bool was_used);
 namespace net {
 
 static_assert(MINIMUM_PRIORITY == 0 && MAXIMUM_PRIORITY == 5);
+static_assert(OK == 0 && ERR_IO_PENDING == -1);
 
 size_t RetainedQueueReplyLayoutForTesting(uint32_t field) {
   return rust_request_queue_reply_layout(field);
@@ -81,6 +92,35 @@ int32_t SelectStalledGroupBatch(uint64_t packed,
                                 uint32_t count,
                                 int32_t previous) {
   return rust_transport_stalled_select(packed, count, previous);
+}
+
+BackupTimerAction BackupTimerStep(BackupTimerAction check, bool observed) {
+  return static_cast<BackupTimerAction>(
+      rust_transport_backup_timer_step(static_cast<int32_t>(check), observed));
+}
+
+PreconnectAttemptAction ClassifyPreconnectAttempt(int32_t result) {
+  return static_cast<PreconnectAttemptAction>(
+      rust_transport_preconnect_attempt(result));
+}
+
+PreconnectRequestOutcome FinishPreconnectRequest(int32_t last_result,
+                                                size_t num_sockets,
+                                                size_t pending_count) {
+  return rust_transport_preconnect_request_finish(last_result, num_sockets,
+                                                  pending_count);
+}
+
+int32_t CombinePreconnectResults(int32_t accumulated, int32_t next) {
+  return rust_transport_preconnect_result_combine(accumulated, next);
+}
+
+PreconnectCompletionAction PreconnectCompletionStep(
+    PreconnectCompletionAction action,
+    int32_t observed) {
+  return static_cast<PreconnectCompletionAction>(
+      rust_transport_preconnect_completion_step(static_cast<int32_t>(action),
+                                                observed));
 }
 
 int32_t TransportIdlePolicy::UsabilityStep(int32_t state, bool value) {
@@ -449,15 +489,16 @@ int TransportClientSocketPool::RequestSockets(
               &TransportClientSocketPool::OnPreconnectConnectJobComplete,
               weak_factory_.GetWeakPtr(), std::move(callback), group_id, params,
               proxy_annotation_tag, net_log)));
-  int pending_connect_job_count = 0;
+  size_t pending_connect_job_count = 0;
   for (int num_iterations_left = num_sockets;
        group->NumActiveSocketSlots() < num_sockets && num_iterations_left > 0;
        num_iterations_left--) {
     rv = RequestSocketInternal(group_id, request, preconnect_done_closure);
-    if (rv == ERR_IO_PENDING) {
+    const auto action = ClassifyPreconnectAttempt(rv);
+    if (action == PreconnectAttemptAction::kCountPending) {
       ++pending_connect_job_count;
     }
-    if (rv < 0 && rv != ERR_IO_PENDING) {
+    if (action == PreconnectAttemptAction::kStop) {
       // We're encountering a synchronous error.  Give up.
       if (!group_map_.contains(group_id))
         deleted_group = true;
@@ -473,21 +514,17 @@ int TransportClientSocketPool::RequestSockets(
   if (!deleted_group && group->IsEmpty())
     RemoveGroup(group_id);
 
-  if (rv == ERR_IO_PENDING)
-    rv = OK;
+  const auto outcome =
+      FinishPreconnectRequest(rv, num_sockets, pending_connect_job_count);
   request.net_log().EndEventWithNetErrorCode(
-      NetLogEventType::SOCKET_POOL_CONNECTING_N_SOCKETS, rv);
+      NetLogEventType::SOCKET_POOL_CONNECTING_N_SOCKETS, outcome.log_result);
 
-  // Currently we don't handle preconnect errors. So this method returns OK even
-  // if failed to preconnect.
-  // TODO(crbug.com/40843081): Consider support error handlings when needed.
-  if (pending_connect_job_count == 0)
-    return OK;
-  for (size_t i = 0; i < num_sockets - pending_connect_job_count; ++i) {
-    preconnect_done_closure.Run(rv);
+  // TODO(crbug.com/40843081): Consider reporting synchronous errors to callers.
+  for (size_t i = 0; i < outcome.barrier_fill_count; ++i) {
+    preconnect_done_closure.Run(outcome.log_result);
   }
 
-  return ERR_IO_PENDING;
+  return outcome.return_result;
 }
 
 int TransportClientSocketPool::RequestSocketInternal(
@@ -602,7 +639,11 @@ int TransportClientSocketPool::RequestSocketInternal(
     // If we didn't have any sockets in this group, set a timer for potentially
     // creating a new one.  If the SYN is lost, this backup socket may complete
     // before the slow socket, improving end user latency.
-    if (connect_backup_jobs_enabled_ && group->IsEmpty()) {
+    using Action = BackupTimerAction;
+    if (BackupTimerStep(Action::kCheckEnabled, connect_backup_jobs_enabled_) ==
+            Action::kCheckGroupEmpty &&
+        BackupTimerStep(Action::kCheckGroupEmpty, group->IsEmpty()) ==
+            Action::kCheckTimerRunning) {
       group->StartBackupJobTimer(group_id);
     }
     group->AddJob(std::move(connect_job), preconnecting);
@@ -1689,59 +1730,57 @@ void TransportClientSocketPool::OnPreconnectConnectJobComplete(
     const std::optional<NetworkTrafficAnnotationTag>& proxy_annotation_tag,
     const NetLogWithSource& net_log,
     std::vector<int> results) {
-  int result = OK;
+  using Action = PreconnectCompletionAction;
+  auto action = PreconnectCompletionStep(
+      Action::kCheckPropagationEnabled,
+      base::FeatureList::IsEnabled(
+          net::features::kEnableErrorCodePropagationForPreconnect));
   std::unique_ptr<ClientSocketHandle> handle;
-  if (base::FeatureList::IsEnabled(
-          net::features::kEnableErrorCodePropagationForPreconnect)) {
-    CHECK(!results.empty());
-    // TODO(crbug.com/453308537): Consider more sophisticated
-    // error code propagation logic.
-    result = *std::max_element(results.begin(), results.end());
-    if (result == OK) {
-      // We check if we still have an idle socket in the group, since the
-      // actual request may have retrieved the socket before this callback is
-      // invoked, resulting in no idle sockets in the group.
-      if (HasActiveSocket(group_id) && IdleSocketCountInGroup(group_id) > 0) {
+  for (;;) {
+    switch (action) {
+      case Action::kCombineResults: {
+        CHECK(!results.empty());
+        // TODO(crbug.com/453308537): Consider more sophisticated error code
+        // propagation logic.
+        int result = results.front();
+        for (size_t i = 1; i < results.size(); ++i) {
+          result = CombinePreconnectResults(result, results[i]);
+        }
+        action = PreconnectCompletionStep(action, result);
+        break;
+      }
+      case Action::kCheckActiveSocket:
+        action = PreconnectCompletionStep(action, HasActiveSocket(group_id));
+        break;
+      case Action::kCheckIdleSockets:
+        // An actual request may have retrieved the socket before this callback.
+        action = PreconnectCompletionStep(
+            action, IdleSocketCountInGroup(group_id) > 0);
+        break;
+      case Action::kInitHandle: {
         handle = std::make_unique<ClientSocketHandle>();
+        // Init can discard a timed-out or unusable idle socket and return
+        // ERR_IO_PENDING even when the group had an idle socket above.
         int rv = handle->Init(
             group_id, std::move(socket_params), proxy_annotation_tag, IDLE,
             SocketTag(), ClientSocketPool::RespectLimits::ENABLED,
             base::DoNothing(), ProxyAuthCallback(), this, net_log);
-
-        // There are couple of cases where rv can be ERR_IO_PENDING:
-        // 1. Within TransportClientSocketPool::RequestSocket, it
-        // immediately calls CleanupIdleSockets(false) to prune any sockets that
-        // have become stale based on wall time. If enough time has passed since
-        // the socket was added to the pool (which is common in asynchronous
-        // callbacks), the very socket that passed the check at line 1520 may be
-        // closed and removed during this internal cleanup.
-        // 2. Even if the socket is not timed out, Init performs a usability
-        // check. If the socket has been closed by the peer or has received
-        // unexpected data while idle, the pool will discard it as unusable.
-        // Once the idle socket is discarded, the pool initiates a new
-        // connection attempt to satisfy the Init request. Since starting a new
-        // connection is an asynchronous process, Init returns ERR_IO_PENDING.
-        if (rv == ERR_IO_PENDING) {
-          rv = ERR_FAILED;
-        }
-
-        // There is a slight chance that the socket is not usable (e.g.
-        // the socket is being closed due to network connection failures or
-        // flakiness), thus handle->Init might return an error. If that
-        // happens, we cannot hand out the socket to the callback, and we
-        // should reset the handle to indicate that no socket is available. We
-        // should also consider this case as a failure for the preconnect,
-        // since no socket can be reused.
-        if (rv != OK) {
-          handle.reset();
-          result = rv;
-        }
+        action = PreconnectCompletionStep(action, rv);
+        break;
       }
+      case Action::kFail:
+        handle.reset();
+        [[fallthrough]];
+      case Action::kSucceed:
+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE,
+            base::BindOnce(std::move(callback), action == Action::kSucceed,
+                           std::move(handle)));
+        return;
+      default:
+        NOTREACHED();
     }
   }
-  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-      FROM_HERE,
-      base::BindOnce(std::move(callback), result == OK, std::move(handle)));
 }
 
 TransportClientSocketPool::Group::Group(
@@ -1776,8 +1815,11 @@ void TransportClientSocketPool::Group::OnNeedsProxyAuth(
 void TransportClientSocketPool::Group::StartBackupJobTimer(
     const GroupId& group_id) {
   // Only allow one timer to run at a time.
-  if (BackupJobTimerIsRunning())
+  using Action = BackupTimerAction;
+  if (BackupTimerStep(Action::kCheckTimerRunning, BackupJobTimerIsRunning()) !=
+      Action::kArmTimer) {
     return;
+  }
 
   // Unretained here is okay because |backup_job_timer_| is
   // automatically cancelled when it's destroyed.
@@ -1852,38 +1894,46 @@ std::unique_ptr<ConnectJob> TransportClientSocketPool::Group::RemoveUnboundJob(
 
 void TransportClientSocketPool::Group::OnBackupJobTimerFired(
     const GroupId& group_id) {
-  // If there are no more jobs pending, there is no work to do.
-  // If we've done our cleanups correctly, this should not happen.
-  if (jobs_.empty()) {
-    NOTREACHED();
+  using Action = BackupTimerAction;
+  auto action = BackupTimerStep(Action::kCheckJobsEmpty, jobs_.empty());
+  while (action != Action::kCreateJob) {
+    switch (action) {
+      case Action::kCheckEstablished:
+        // Backup jobs are for establishing the initial TCP connection.
+        // TODO(crbug.com/41440018): Use callbacks to arm the timer after DNS
+        // resolves and stop it once the connection is established.
+        action =
+            BackupTimerStep(action, jobs_.front()->HasEstablishedConnection());
+        break;
+      case Action::kCheckPoolCapped:
+        action = BackupTimerStep(
+            action, client_socket_pool_->Expandability() ==
+                        SocketPoolExpandability::kCapped);
+        break;
+      case Action::kCheckGroupSlot:
+        action = BackupTimerStep(
+            action,
+            HasAvailableSocketSlot(client_socket_pool_->max_sockets_per_group_));
+        break;
+      case Action::kCheckResolvingHost:
+        action = BackupTimerStep(
+            action, jobs_.front()->GetLoadState() == LOAD_STATE_RESOLVING_HOST);
+        break;
+      case Action::kCheckRequestsEmpty:
+        action = BackupTimerStep(action, unbound_requests_.empty());
+        break;
+      case Action::kCheckTimerRunning:
+        StartBackupJobTimer(group_id);
+        return;
+      case Action::kStop:
+        return;
+      case Action::kNoJobs:
+        // Removing the last job should have stopped the timer.
+        NOTREACHED();
+      default:
+        NOTREACHED();
+    }
   }
-
-  // If the old job has already established a connection, don't start a backup
-  // job. Backup jobs are only for issues establishing the initial TCP
-  // connection - the timeout they used is tuned for that, and tests expect that
-  // behavior.
-  //
-  // TODO(crbug.com/41440018): Replace both this and the
-  // LOAD_STATE_RESOLVING_HOST check with a callback. Use the
-  // LOAD_STATE_RESOLVING_HOST callback to start the timer (And invoke the
-  // OnHostResolved callback of any pending requests), and the
-  // HasEstablishedConnection() callback to stop the timer. That should result
-  // in a more robust, testable API.
-  if ((*jobs_.begin())->HasEstablishedConnection())
-    return;
-
-  // If our old job is waiting on DNS, or if we can't create any sockets
-  // right now due to limits, just reset the timer.
-  if (client_socket_pool_->Expandability() ==
-          SocketPoolExpandability::kCapped ||
-      !HasAvailableSocketSlot(client_socket_pool_->max_sockets_per_group_) ||
-      (*jobs_.begin())->GetLoadState() == LOAD_STATE_RESOLVING_HOST) {
-    StartBackupJobTimer(group_id);
-    return;
-  }
-
-  if (unbound_requests_.empty())
-    return;
 
   Request* request = unbound_requests_.Lookup(unbound_requests_.At(0));
   std::unique_ptr<ConnectJob> owned_backup_job =
