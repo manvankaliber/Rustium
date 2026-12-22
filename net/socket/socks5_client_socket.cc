@@ -4,36 +4,57 @@
 
 #include "net/socket/socks5_client_socket.h"
 
+#include <stddef.h>
 #include <stdint.h>
 
-#include <array>
 #include <utility>
+#include <vector>
 
-#include "base/compiler_specific.h"
-#include "base/format_macros.h"
+#include "base/check.h"
+#include "base/check_op.h"
+#include "base/containers/span_rust.h"
 #include "base/functional/bind.h"
-#include "base/functional/callback_helpers.h"
-#include "base/numerics/byte_conversions.h"
-#include "base/numerics/safe_conversions.h"
-#include "base/strings/string_util.h"
-#include "base/trace_event/trace_event.h"
+#include "base/notreached.h"
 #include "net/base/io_buffer.h"
-#include "net/base/sys_addrinfo.h"
-#include "net/log/net_log.h"
 #include "net/log/net_log_event_type.h"
+#include "net/socket/socks_handshake.rs.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 
 namespace net {
 
-const unsigned int SOCKS5ClientSocket::kGreetReadHeaderSize = 2;
-const unsigned int SOCKS5ClientSocket::kWriteHeaderSize = 10;
-const unsigned int SOCKS5ClientSocket::kReadHeaderSize = 5;
-const uint8_t SOCKS5ClientSocket::kSOCKS5Version = 0x05;
-const uint8_t SOCKS5ClientSocket::kTunnelCommand = 0x01;
-const uint8_t SOCKS5ClientSocket::kNullByte = 0x00;
+namespace {
 
-static_assert(sizeof(struct in_addr) == 4, "incorrect system size of IPv4");
-static_assert(sizeof(struct in6_addr) == 16, "incorrect system size of IPv6");
+using socks_handshake::Socks5Response;
+using socks_handshake::Socks5Status;
+
+int LogSocks5ResponseError(const NetLogWithSource& net_log,
+                          const Socks5Response& response) {
+  switch (response.status) {
+    case Socks5Status::UnexpectedVersion:
+      net_log.AddEventWithIntParams(NetLogEventType::SOCKS_UNEXPECTED_VERSION,
+                                   "version", response.value);
+      break;
+    case Socks5Status::UnexpectedAuth:
+      net_log.AddEventWithIntParams(NetLogEventType::SOCKS_UNEXPECTED_AUTH,
+                                   "method", response.value);
+      break;
+    case Socks5Status::ServerError:
+      net_log.AddEventWithIntParams(NetLogEventType::SOCKS_SERVER_ERROR,
+                                   "error_code", response.value);
+      break;
+    case Socks5Status::UnknownAddressType:
+      net_log.AddEventWithIntParams(NetLogEventType::SOCKS_UNKNOWN_ADDRESS_TYPE,
+                                   "address_type", response.value);
+      break;
+    case Socks5Status::InvalidLength:
+      break;
+    case Socks5Status::Ok:
+      NOTREACHED();
+  }
+  return ERR_SOCKS_CONNECTION_FAILED;
+}
+
+}  // namespace
 
 SOCKS5ClientSocket::SOCKS5ClientSocket(
     std::unique_ptr<StreamSocket> transport_socket,
@@ -251,22 +272,21 @@ int SOCKS5ClientSocket::DoLoop(int last_io_result) {
   return rv;
 }
 
-static constexpr std::array<uint8_t, 3> kSOCKS5GreetWriteData{
-    0x05, 0x01, 0x00};  // no authentication
-
 int SOCKS5ClientSocket::DoGreetWrite() {
-  // Since we only have 1 byte to send the hostname length in, if the
-  // URL has a hostname longer than 255 characters we can't send it.
-  if (0xFF < destination_.host().size()) {
-    net_log_.AddEvent(NetLogEventType::SOCKS_HOSTNAME_TOO_BIG);
-    return ERR_SOCKS_CONNECTION_FAILED;
-  }
-
   if (!write_buf_) {
-    auto greet_buffer =
-        base::MakeRefCounted<WrappedIOBuffer>(kSOCKS5GreetWriteData);
+    if (socks_handshake::socks5_connect_request_size(
+            destination_.host().size()) == 0) {
+      net_log_.AddEvent(NetLogEventType::SOCKS_HOSTNAME_TOO_BIG);
+      return ERR_SOCKS_CONNECTION_FAILED;
+    }
+
+    // Rust returns a slice over static greeting bytes.
+    const auto greeting = socks_handshake::socks5_greeting();
+    auto greet_buffer = base::MakeRefCounted<WrappedIOBuffer>(
+        base::span<const uint8_t>(greeting));
+    const size_t size = greeting.size();
     write_buf_ = base::MakeRefCounted<DrainableIOBuffer>(
-        std::move(greet_buffer), greet_buffer->size());
+        std::move(greet_buffer), size);
   }
 
   next_state_ = STATE_GREET_WRITE_COMPLETE;
@@ -293,7 +313,7 @@ int SOCKS5ClientSocket::DoGreetRead() {
   next_state_ = STATE_GREET_READ_COMPLETE;
   if (!read_buf_) {
     read_buf_ = base::MakeRefCounted<GrowableIOBuffer>();
-    read_buf_->SetCapacity(kGreetReadHeaderSize);
+    read_buf_->SetCapacity(socks_handshake::socks5_greeting_reply_size());
   }
   return transport_socket_->Read(read_buf_.get(),
                                  read_buf_->RemainingCapacity(), io_callback_);
@@ -309,24 +329,16 @@ int SOCKS5ClientSocket::DoGreetReadComplete(int result) {
     return ERR_SOCKS_CONNECTION_FAILED;
   }
 
-  read_buf_->set_offset(read_buf_->offset() + result);
+  read_buf_->DidConsume(result);
   if (read_buf_->RemainingCapacity() > 0) {
     next_state_ = STATE_GREET_READ;
     return OK;
   }
 
-  // Got the greet data.
-  base::span<uint8_t> read_data = read_buf_->span_before_offset();
-
-  if (read_data[0] != kSOCKS5Version) {
-    net_log_.AddEventWithIntParams(NetLogEventType::SOCKS_UNEXPECTED_VERSION,
-                                   "version", read_data[0]);
-    return ERR_SOCKS_CONNECTION_FAILED;
-  }
-  if (read_data[1] != 0x00) {
-    net_log_.AddEventWithIntParams(NetLogEventType::SOCKS_UNEXPECTED_AUTH,
-                                   "method", read_data[1]);
-    return ERR_SOCKS_CONNECTION_FAILED;
+  const auto response = socks_handshake::parse_socks5_greeting(
+      base::SpanToRustSlice(read_buf_->span_before_offset()));
+  if (response.status != Socks5Status::Ok) {
+    return LogSocks5ResponseError(net_log_, response);
   }
 
   read_buf_.reset();
@@ -336,27 +348,16 @@ int SOCKS5ClientSocket::DoGreetReadComplete(int result) {
 
 scoped_refptr<DrainableIOBuffer> SOCKS5ClientSocket::BuildHandshakeWriteBuffer()
     const {
-  std::vector<uint8_t> handshake;
-  handshake.reserve(7 + destination_.host().size());
+  const auto host = base::as_byte_span(destination_.host());
+  std::vector<uint8_t> request(
+      socks_handshake::socks5_connect_request_size(host.size()));
+  CHECK(socks_handshake::write_socks5_connect_request(
+      base::SpanToRustSlice(host), destination_.port(),
+      rust::Slice<uint8_t>(request)));
 
-  handshake.push_back(kSOCKS5Version);
-  handshake.push_back(kTunnelCommand);  // Connect command
-  handshake.push_back(kNullByte);       // Reserved null
-
-  handshake.push_back(kEndPointDomain);  // The type of the address.
-
-  // First add the size of the hostname, followed by the hostname. The length of
-  // the hostname must fit within one byte.
-  const auto& host = destination_.host();
-  handshake.push_back(base::checked_cast<uint8_t>(host.size()));
-  handshake.insert(handshake.end(), host.begin(), host.end());
-
-  auto nw_port = base::U16ToBigEndian(destination_.port());
-  handshake.insert(handshake.end(), nw_port.begin(), nw_port.end());
-
-  auto base_buffer = base::MakeRefCounted<VectorIOBuffer>(std::move(handshake));
-  return base::MakeRefCounted<DrainableIOBuffer>(std::move(base_buffer),
-                                                 base_buffer->size());
+  const size_t size = request.size();
+  auto buffer = base::MakeRefCounted<VectorIOBuffer>(std::move(request));
+  return base::MakeRefCounted<DrainableIOBuffer>(std::move(buffer), size);
 }
 
 // Writes the SOCKS handshake data to the underlying socket connection.
@@ -395,7 +396,7 @@ int SOCKS5ClientSocket::DoHandshakeRead() {
 
   if (!read_buf_) {
     read_buf_ = base::MakeRefCounted<GrowableIOBuffer>();
-    read_buf_->SetCapacity(kReadHeaderSize);
+    read_buf_->SetCapacity(socks_handshake::socks5_reply_prefix_size());
   }
 
   return transport_socket_->Read(read_buf_.get(),
@@ -413,63 +414,27 @@ int SOCKS5ClientSocket::DoHandshakeReadComplete(int result) {
     return ERR_SOCKS_CONNECTION_FAILED;
   }
 
-  read_buf_->set_offset(read_buf_->offset() + result);
+  read_buf_->DidConsume(result);
 
-  // When the first few bytes are read, check how many more are required
-  // and accordingly increase them
-  if (read_buf_->offset() == kReadHeaderSize) {
-    base::span<uint8_t> read_data = read_buf_->span_before_offset();
-
-    if (read_data[0] != kSOCKS5Version || read_data[2] != kNullByte) {
-      net_log_.AddEventWithIntParams(NetLogEventType::SOCKS_UNEXPECTED_VERSION,
-                                     "version", read_data[0]);
-      return ERR_SOCKS_CONNECTION_FAILED;
-    }
-    if (read_data[1] != 0x00) {
-      net_log_.AddEventWithIntParams(NetLogEventType::SOCKS_SERVER_ERROR,
-                                     "error_code", read_data[1]);
-      return ERR_SOCKS_CONNECTION_FAILED;
-    }
-
-    // We check the type of IP/Domain the server returns and accordingly
-    // increase the size of the response. For domains, we need to read the
-    // size of the domain, so the initial request size is upto the domain
-    // size. Since for IPv4/IPv6 the size is fixed and hence no 'size' is
-    // read, we substract 1 byte from the additional request size.
-    SocksEndPointAddressType address_type =
-        static_cast<SocksEndPointAddressType>(read_data[3]);
-    int additional_bytes_expected = 0;
-    if (address_type == kEndPointDomain) {
-      additional_bytes_expected += read_data[4];
-    } else if (address_type == kEndPointResolvedIPv4) {
-      additional_bytes_expected += sizeof(struct in_addr) - 1;
-    } else if (address_type == kEndPointResolvedIPv6) {
-      additional_bytes_expected += sizeof(struct in6_addr) - 1;
-    } else {
-      net_log_.AddEventWithIntParams(
-          NetLogEventType::SOCKS_UNKNOWN_ADDRESS_TYPE, "address_type",
-          read_data[3]);
-      return ERR_SOCKS_CONNECTION_FAILED;
-    }
-
-    additional_bytes_expected += 2;  // for the port.
-    // Update capacity.
-    read_buf_->SetCapacity(kReadHeaderSize + additional_bytes_expected);
+  if (read_buf_->RemainingCapacity() != 0) {
     next_state_ = STATE_HANDSHAKE_READ;
     return OK;
   }
 
-  // When the final bytes are read, setup handshake. We ignore the rest
-  // of the response since they represent the SOCKSv5 endpoint and have
-  // no use when doing a tunnel connection.
-  if (read_buf_->RemainingCapacity() == 0) {
-    completed_handshake_ = true;
-    read_buf_.reset();
-    next_state_ = STATE_NONE;
+  if (read_buf_->offset() == socks_handshake::socks5_reply_prefix_size()) {
+    const auto response = socks_handshake::parse_socks5_reply_prefix(
+        base::SpanToRustSlice(read_buf_->span_before_offset()));
+    if (response.status != Socks5Status::Ok) {
+      return LogSocks5ResponseError(net_log_, response);
+    }
+    read_buf_->SetCapacity(response.reply_size);
+    next_state_ = STATE_HANDSHAKE_READ;
     return OK;
   }
 
-  next_state_ = STATE_HANDSHAKE_READ;
+  // The rest of the response describes the proxy's bound endpoint.
+  completed_handshake_ = true;
+  read_buf_.reset();
   return OK;
 }
 

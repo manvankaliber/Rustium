@@ -207,16 +207,16 @@ TEST_F(SOCKSClientSocketTest, HandshakeFailures) {
     const char fail_reply[8];
     Error fail_code;
   } tests[] = {
-    // Failure of the server response code
-    {
-      { 0x01, 0x5A, 0x00, 0x00, 0, 0, 0, 0 },
-      ERR_SOCKS_CONNECTION_FAILED,
-    },
-    // Failure of the null byte
-    {
-      { 0x00, 0x5B, 0x00, 0x00, 0, 0, 0, 0 },
-      ERR_SOCKS_CONNECTION_FAILED,
-    },
+    // Invalid leading byte.
+    {{0x01, 0x5A, 0, 0, 0, 0, 0, 0}, ERR_SOCKS_CONNECTION_FAILED},
+    // Rejected or failed.
+    {{0, 0x5B, 0, 0, 0, 0, 0, 0}, ERR_SOCKS_CONNECTION_FAILED},
+    // Identd is unreachable.
+    {{0, 0x5C, 0, 0, 0, 0, 0, 0}, ERR_SOCKS_CONNECTION_HOST_UNREACHABLE},
+    // Identd could not confirm the user ID.
+    {{0, 0x5D, 0, 0, 0, 0, 0, 0}, ERR_SOCKS_CONNECTION_FAILED},
+    // Unknown reply code.
+    {{0, 0x5E, 0, 0, 0, 0, 0, 0}, ERR_SOCKS_CONNECTION_FAILED},
   };
 
   //---------------------------------------

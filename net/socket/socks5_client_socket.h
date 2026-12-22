@@ -89,20 +89,6 @@ class NET_EXPORT_PRIVATE SOCKS5ClientSocket : public StreamSocket {
     STATE_NONE,
   };
 
-  // Addressing type that can be specified in requests or responses.
-  enum SocksEndPointAddressType {
-    kEndPointDomain = 0x03,
-    kEndPointResolvedIPv4 = 0x01,
-    kEndPointResolvedIPv6 = 0x04,
-  };
-
-  static const unsigned int kGreetReadHeaderSize;
-  static const unsigned int kWriteHeaderSize;
-  static const unsigned int kReadHeaderSize;
-  static const uint8_t kSOCKS5Version;
-  static const uint8_t kTunnelCommand;
-  static const uint8_t kNullByte;
-
   void DoCallback(int result);
   void OnIOComplete(int result);
   void OnReadWriteComplete(CompletionOnceCallback callback, int result);

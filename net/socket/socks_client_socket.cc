@@ -4,59 +4,24 @@
 
 #include "net/socket/socks_client_socket.h"
 
-#include <string_view>
 #include <utility>
 
-#include "base/compiler_specific.h"
+#include "base/check.h"
+#include "base/check_op.h"
+#include "base/containers/span_rust.h"
 #include "base/functional/bind.h"
-#include "base/functional/callback_helpers.h"
-#include "base/sys_byteorder.h"
+#include "base/logging.h"
+#include "base/notreached.h"
 #include "net/base/address_list.h"
 #include "net/base/io_buffer.h"
 #include "net/base/network_handle.h"
 #include "net/dns/public/dns_query_type.h"
 #include "net/dns/public/secure_dns_policy.h"
-#include "net/log/net_log.h"
 #include "net/log/net_log_event_type.h"
+#include "net/socket/socks_handshake.rs.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 
 namespace net {
-
-// For SOCKS4, the client sends 8 bytes  plus the size of the user-id.
-static const unsigned int kWriteHeaderSize = 8;
-
-// For SOCKS4 the server sends 8 bytes for acknowledgement.
-static const unsigned int kReadHeaderSize = 8;
-
-// Server Response codes for SOCKS.
-static const uint8_t kServerResponseOk = 0x5A;
-static const uint8_t kServerResponseRejected = 0x5B;
-static const uint8_t kServerResponseNotReachable = 0x5C;
-static const uint8_t kServerResponseMismatchedUserId = 0x5D;
-
-static const uint8_t kSOCKSVersion4 = 0x04;
-static const uint8_t kSOCKSStreamRequest = 0x01;
-
-// A struct holding the essential details of the SOCKS4 Server Request.
-// The port in the header is stored in network byte order.
-struct SOCKS4ServerRequest {
-  uint8_t version;
-  uint8_t command;
-  uint16_t nw_port;
-  uint8_t ip[4];
-};
-static_assert(sizeof(SOCKS4ServerRequest) == kWriteHeaderSize,
-              "socks4 server request struct has incorrect size");
-
-// A struct holding details of the SOCKS4 Server Response.
-struct SOCKS4ServerResponse {
-  uint8_t reserved_null;
-  uint8_t code;
-  uint16_t port;
-  uint8_t ip[4];
-};
-static_assert(sizeof(SOCKS4ServerResponse) == kReadHeaderSize,
-              "socks4 server response struct has incorrect size");
 
 SOCKSClientSocket::SOCKSClientSocket(
     std::unique_ptr<StreamSocket> transport_socket,
@@ -314,11 +279,6 @@ int SOCKSClientSocket::DoResolveHostComplete(int result) {
 
 // Builds the buffer that is to be sent to the server.
 std::vector<uint8_t> SOCKSClientSocket::BuildHandshakeWriteBuffer() const {
-  SOCKS4ServerRequest request;
-  request.version = kSOCKSVersion4;
-  request.command = kSOCKSStreamRequest;
-  request.nw_port = base::HostToNet16(destination_.port());
-
   DCHECK(!resolve_host_request_->GetAddressResults().empty());
   const IPEndPoint& endpoint =
       resolve_host_request_->GetAddressResults().front();
@@ -329,20 +289,13 @@ std::vector<uint8_t> SOCKSClientSocket::BuildHandshakeWriteBuffer() const {
   //               more robust to try all the IP addresses we have before
   //               failing the connect attempt.
   CHECK_EQ(ADDRESS_FAMILY_IPV4, endpoint.GetFamily());
-  CHECK_LE(endpoint.address().size(), sizeof(request.ip));
-  base::span(request.ip).copy_from(endpoint.address().bytes().span());
 
   DVLOG(1) << "Resolved Host is : " << endpoint.ToStringWithoutPort();
 
-  auto request_as_span = base::byte_span_from_ref(request);
-  std::vector<uint8_t> handshake_data;
-  handshake_data.reserve(request_as_span.size() + 1u);
-  handshake_data.insert(handshake_data.end(), request_as_span.begin(),
-                        request_as_span.end());
-  // Append an empty user ID, which is a nul-terminated string.
-  handshake_data.push_back(0);
-
-  return handshake_data;
+  const auto request = socks_handshake::socks4_connect_request(
+      base::SpanToRustSlice(endpoint.address().bytes().span()),
+      destination_.port());
+  return std::vector<uint8_t>(request.bytes.begin(), request.bytes.end());
 }
 
 // Writes the SOCKS handshake data to the underlying socket connection.
@@ -389,7 +342,7 @@ int SOCKSClientSocket::DoHandshakeRead() {
 
   if (!handshake_read_buf_) {
     handshake_read_buf_ = base::MakeRefCounted<GrowableIOBuffer>();
-    handshake_read_buf_->SetCapacity(kReadHeaderSize);
+    handshake_read_buf_->SetCapacity(socks_handshake::socks4_reply_size());
   }
 
   // Should only end up here if there's still data left to read.
@@ -417,41 +370,34 @@ int SOCKSClientSocket::DoHandshakeReadComplete(int result) {
     return OK;
   }
 
-  // Technically, the behavior of
-  // reinterpret_cast<SOCKS4ServerResponse*>(uint8_t* data) is undefined, so
-  // copy the relatively small amount of data into a SOCKS4ServerResponse
-  // instead of casting. This approach also adds size checks.
-  SOCKS4ServerResponse response;
-  base::byte_span_from_ref(response).copy_from(
-      handshake_read_buf_->span_before_offset());
+  using socks_handshake::Socks4Reply;
+  const auto reply = socks_handshake::parse_socks4_reply(
+      base::SpanToRustSlice(handshake_read_buf_->span_before_offset()));
   handshake_read_buf_.reset();
 
-  if (response.reserved_null != 0x00) {
-    DVLOG(1) << "Unknown response from SOCKS server.";
-    return ERR_SOCKS_CONNECTION_FAILED;
-  }
-
-  switch (response.code) {
-    case kServerResponseOk:
+  switch (reply) {
+    case Socks4Reply::Granted:
       completed_handshake_ = true;
       return OK;
-    case kServerResponseRejected:
+    case Socks4Reply::InvalidReply:
+      DVLOG(1) << "Unknown response from SOCKS server.";
+      return ERR_SOCKS_CONNECTION_FAILED;
+    case Socks4Reply::Rejected:
       DVLOG(1) << "SOCKS request rejected or failed";
       return ERR_SOCKS_CONNECTION_FAILED;
-    case kServerResponseNotReachable:
+    case Socks4Reply::HostUnreachable:
       DVLOG(1) << "SOCKS request failed because client is not running "
                << "identd (or not reachable from the server)";
       return ERR_SOCKS_CONNECTION_HOST_UNREACHABLE;
-    case kServerResponseMismatchedUserId:
+    case Socks4Reply::UserIdMismatch:
       DVLOG(1) << "SOCKS request failed because client's identd could "
                << "not confirm the user ID string in the request";
       return ERR_SOCKS_CONNECTION_FAILED;
-    default:
+    case Socks4Reply::UnknownStatus:
       DVLOG(1) << "SOCKS server sent unknown response";
       return ERR_SOCKS_CONNECTION_FAILED;
   }
-
-  // Note: we ignore the last 6 bytes as specified by the SOCKS protocol
+  NOTREACHED();
 }
 
 int SOCKSClientSocket::GetPeerAddress(IPEndPoint* address) const {

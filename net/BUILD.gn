@@ -279,6 +279,16 @@ rust_static_library("transport_client_socket_pool_scheduling_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("socks_handshake_rust") {
+  crate_root = "socket/socks_handshake.rs"
+  sources = [ "socket/socks_handshake.rs" ]
+  cxx_bindings = [ "socket/socks_handshake.rs" ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "socks_handshake_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("transport_client_socket_pool_idle_rust") {
   crate_root = "socket/transport_client_socket_pool_idle_rust_core.rs"
   sources = [ "socket/transport_client_socket_pool_idle_rust_core.rs" ]
@@ -1821,6 +1831,7 @@ component("net") {
     ":proxy_tunnel_rust",
     ":proxy_value_rust",
     ":referrer_policy_parser",
+    ":socks_handshake_rust",
     ":tcp_client_socket_rust",
     ":tls_session_cache_rust",
     ":transport_client_socket_pool_idle_rust",
