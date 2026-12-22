@@ -9,16 +9,16 @@
 
 #include "base/check.h"
 #include "base/check_op.h"
+#include "base/containers/span_rust.h"
 #include "base/json/values_util.h"
 #include "base/notreached.h"
-#include "base/strings/string_tokenizer.h"
-#include "base/strings/string_util.h"
 #include "base/values.h"
 #include "build/buildflag.h"
 #include "net/base/proxy_server.h"
 #include "net/base/proxy_string_util.h"
 #include "net/net_buildflags.h"
 #include "net/proxy_resolution/proxy_info.h"
+#include "net/proxy_resolution/proxy_rules.rs.h"
 
 namespace net {
 
@@ -33,21 +33,26 @@ void AddProxyListToValue(const char* name,
   }
 }
 
-// Split the |uri_list| on commas and add each entry to |proxy_list| in turn.
-void AddProxyURIListToProxyList(std::string_view uri_list,
-                                ProxyList* proxy_list,
-                                ProxyServer::Scheme default_scheme,
-                                bool allow_bracketed_proxy_chains,
-                                bool is_quic_allowed) {
-  base::StringViewTokenizer proxy_uri_list(uri_list, ",");
-  while (proxy_uri_list.GetNext()) {
-    proxy_list->AddProxyChain(
-        allow_bracketed_proxy_chains
-            ? MultiProxyUrisToProxyChain(proxy_uri_list.token(), default_scheme,
-                                         is_quic_allowed)
-            : ProxyUriToProxyChain(proxy_uri_list.token(), default_scheme,
-                                   is_quic_allowed));
+// Resolve Rust's list ID against the live lists, including those populated by
+// system proxy configuration without parsing a rule string.
+ProxyList ProxyConfig::ProxyRules::* GetProxyListMember(
+    proxy_rules::ListId id) {
+  using proxy_rules::ListId;
+  switch (id) {
+    case ListId::None:
+      return nullptr;
+    case ListId::Single:
+      return &ProxyConfig::ProxyRules::single_proxies;
+    case ListId::Http:
+      return &ProxyConfig::ProxyRules::proxies_for_http;
+    case ListId::Https:
+      return &ProxyConfig::ProxyRules::proxies_for_https;
+    case ListId::Ftp:
+      return &ProxyConfig::ProxyRules::proxies_for_ftp;
+    case ListId::Fallback:
+      return &ProxyConfig::ProxyRules::fallback_proxies;
   }
+  NOTREACHED();
 }
 
 }  // namespace
@@ -91,7 +96,7 @@ void ProxyConfig::ProxyRules::Apply(const GURL& url, ProxyInfo* result) const {
   }
 }
 
-void ProxyConfig::ProxyRules::ParseFromString(std::string_view proxy_rules,
+void ProxyConfig::ProxyRules::ParseFromString(std::string_view input,
                                               bool allow_bracketed_proxy_chains,
                                               bool is_quic_allowed) {
   // Reset.
@@ -111,75 +116,47 @@ void ProxyConfig::ProxyRules::ParseFromString(std::string_view proxy_rules,
   CHECK(!is_quic_allowed);
 #endif  // BUILDFLAG(ENABLE_QUIC_PROXY_SUPPORT)
 
-  base::StringViewTokenizer proxy_server_list(proxy_rules, ";");
-  while (proxy_server_list.GetNext()) {
-    // Have to use the constructor that takes iterators here (or copy the
-    // current token() on the stack), since StringViewTokenizer's constructor
-    // that takes a string_view doesn't make its own copy of the string_view,
-    // but instead holds onto iterators to it.
-    base::StringViewTokenizer proxy_server_for_scheme(
-        proxy_server_list.token_begin(), proxy_server_list.token_end(), "=");
-
-    while (proxy_server_for_scheme.GetNext()) {
-      std::string_view url_scheme = proxy_server_for_scheme.token();
-
-      // If we fail to get the proxy server here, it means that
-      // this is a regular proxy server configuration, i.e. proxies
-      // are not configured per protocol.
-      if (!proxy_server_for_scheme.GetNext()) {
-        if (type == Type::PROXY_LIST_PER_SCHEME) {
-          continue;  // Unexpected.
-        }
-        AddProxyURIListToProxyList(
-            url_scheme, &single_proxies, ProxyServer::SCHEME_HTTP,
-            allow_bracketed_proxy_chains, is_quic_allowed);
-        type = Type::PROXY_LIST;
-        return;
-      }
-
-      // Trim whitespace off the url scheme.
-      url_scheme = base::TrimWhitespaceASCII(url_scheme, base::TRIM_ALL);
-
-      // Add it to the per-scheme mappings (if supported scheme).
+  const auto parsed = proxy_rules::parse_proxy_rules(
+      base::SpanToRustSlice(base::as_byte_span(input)));
+  switch (parsed.kind) {
+    case proxy_rules::RuleType::Empty:
+      type = Type::EMPTY;
+      break;
+    case proxy_rules::RuleType::Single:
+      type = Type::PROXY_LIST;
+      break;
+    case proxy_rules::RuleType::PerScheme:
       type = Type::PROXY_LIST_PER_SCHEME;
-      ProxyList* entry = MapUrlSchemeToProxyListNoFallback(url_scheme);
-      ProxyServer::Scheme default_scheme = ProxyServer::SCHEME_HTTP;
+      break;
+  }
 
-      // socks=XXX is inconsistent with the other formats, since "socks"
-      // is not a URL scheme. Rather this means "for everything else, send
-      // it to the SOCKS proxy server XXX".
-      if (url_scheme == "socks") {
-        DCHECK(!entry);
-        entry = &fallback_proxies;
-        // Note that here 'socks' is understood to be SOCKS4, even though
-        // 'socks' maps to SOCKS5 in ProxyServer::GetSchemeFromURIInternal.
-        default_scheme = ProxyServer::SCHEME_SOCKS4;
-      }
-
-      if (entry) {
-        AddProxyURIListToProxyList(proxy_server_for_scheme.token(), entry,
-                                   default_scheme, allow_bracketed_proxy_chains,
-                                   is_quic_allowed);
-      }
-    }
+  for (const auto& entry : parsed.entries) {
+    const auto list = GetProxyListMember(entry.list);
+    CHECK(list);
+    const auto default_scheme =
+        entry.default_scheme == proxy_rules::DefaultScheme::Socks4
+            ? ProxyServer::SCHEME_SOCKS4
+            : ProxyServer::SCHEME_HTTP;
+    const std::string_view uri = input.substr(entry.offset, entry.length);
+    (this->*list)
+        .AddProxyChain(
+            allow_bracketed_proxy_chains
+                ? MultiProxyUrisToProxyChain(uri, default_scheme,
+                                             is_quic_allowed)
+                : ProxyUriToProxyChain(uri, default_scheme, is_quic_allowed));
   }
 }
 
 const ProxyList* ProxyConfig::ProxyRules::MapUrlSchemeToProxyList(
     const std::string& url_scheme) const {
-  const ProxyList* proxy_server_list =
-      const_cast<ProxyRules*>(this)->MapUrlSchemeToProxyListNoFallback(
-          url_scheme);
-  if (proxy_server_list && !proxy_server_list->IsEmpty()) {
-    return proxy_server_list;
-  }
-  if (url_scheme == "ws" || url_scheme == "wss") {
-    return GetProxyListForWebSocketScheme();
-  }
-  if (!fallback_proxies.IsEmpty()) {
-    return &fallback_proxies;
-  }
-  return nullptr;  // No mapping for this scheme. Use direct.
+  DCHECK_EQ(Type::PROXY_LIST_PER_SCHEME, type);
+  const auto list = GetProxyListMember(proxy_rules::select_proxy_list(
+      base::SpanToRustSlice(base::as_byte_span(url_scheme)),
+      {.http = !proxies_for_http.IsEmpty(),
+       .https = !proxies_for_https.IsEmpty(),
+       .ftp = !proxies_for_ftp.IsEmpty(),
+       .fallback = !fallback_proxies.IsEmpty()}));
+  return list ? &(this->*list) : nullptr;
 }
 
 bool ProxyConfig::ProxyRules::Equals(const ProxyRules& other) const {
@@ -190,56 +167,6 @@ bool ProxyConfig::ProxyRules::Equals(const ProxyRules& other) const {
          fallback_proxies.Equals(other.fallback_proxies) &&
          bypass_rules == other.bypass_rules &&
          reverse_bypass == other.reverse_bypass;
-}
-
-ProxyList* ProxyConfig::ProxyRules::MapUrlSchemeToProxyListNoFallback(
-    std::string_view scheme) {
-  DCHECK_EQ(Type::PROXY_LIST_PER_SCHEME, type);
-  if (scheme == "http") {
-    return &proxies_for_http;
-  }
-  if (scheme == "https") {
-    return &proxies_for_https;
-  }
-  if (scheme == "ftp") {
-    return &proxies_for_ftp;
-  }
-  return nullptr;  // No mapping for this scheme.
-}
-
-const ProxyList* ProxyConfig::ProxyRules::GetProxyListForWebSocketScheme()
-    const {
-  // Follow the recommendation from RFC 6455 section 4.1.3:
-  //
-  //       NOTE: Implementations that do not expose explicit UI for
-  //       selecting a proxy for WebSocket connections separate from other
-  //       proxies are encouraged to use a SOCKS5 [RFC1928] proxy for
-  //       WebSocket connections, if available, or failing that, to prefer
-  //       the proxy configured for HTTPS connections over the proxy
-  //       configured for HTTP connections.
-  //
-  // This interpretation is a bit different from the RFC, in
-  // that it favors both SOCKSv4 and SOCKSv5.
-  //
-  // When the net::ProxyRules came from system proxy settings,
-  // "fallback_proxies" will be empty, or a a single SOCKS
-  // proxy, making this ordering match the RFC.
-  //
-  // However for other configurations it is possible for
-  // "fallback_proxies" to be a list of any ProxyServer,
-  // including non-SOCKS. In this case "fallback_proxies" is
-  // still prioritized over proxies_for_http and
-  // proxies_for_https.
-  if (!fallback_proxies.IsEmpty()) {
-    return &fallback_proxies;
-  }
-  if (!proxies_for_https.IsEmpty()) {
-    return &proxies_for_https;
-  }
-  if (!proxies_for_http.IsEmpty()) {
-    return &proxies_for_http;
-  }
-  return nullptr;
 }
 
 ProxyConfig::ProxyOverrideRule::ProxyOverrideRule() = default;
