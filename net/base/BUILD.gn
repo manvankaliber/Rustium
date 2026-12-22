@@ -47,6 +47,14 @@ source_set("sockaddr_util") {
   deps = [ "//base" ]
 }
 
+rust_static_library("fixed_set_rust") {
+  crate_root = "fixed_set.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":registry_controlled_domains" ]
+}
+
 rust_static_library("ip_address_policy_rust") {
   crate_root = "ip_address_policy.rs"
   sources = [ crate_root ]
@@ -89,6 +97,7 @@ source_set("registry_controlled_domains") {
     "//net/base/registry_controlled_domains",
   ]
   deps = [
+    ":fixed_set_rust",
     ":host_port_rust_services",
     ":ip_address_policy_rust",
     ":url_policy_rust",
