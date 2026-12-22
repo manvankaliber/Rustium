@@ -472,6 +472,17 @@ rust_static_library("http_server_properties_impl_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("nel_report_rust") {
+  crate_root = "network_error_logging/nel_report.rs"
+  sources = [
+    "base/net_error_rust_ids.rs",
+    "network_error_logging/nel_report.rs",
+  ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2085,6 +2096,7 @@ component("net") {
     ":mime_policy_rust",
     ":mime_sniffer_parser",
     ":mime_type_parser",
+    ":nel_report_rust",
     ":net_deps",
     ":net_diagnostics_debug_formatting_rust",
     ":net_error_rust",
