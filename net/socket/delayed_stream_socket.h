@@ -13,7 +13,6 @@
 #include <string_view>
 
 #include "base/cancelable_callback.h"
-#include "base/containers/circular_deque.h"
 #include "base/containers/flat_set.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
@@ -22,10 +21,10 @@
 #include "net/base/completion_once_callback.h"
 #include "net/base/net_export.h"
 #include "net/socket/bandwidth_throttle.h"
-#include "net/socket/bottleneck_buffer.h"
 #include "net/socket/delayed_socket_config.h"
 #include "net/socket/stream_socket.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
 
@@ -33,13 +32,18 @@ class BandwidthThrottle;
 class IOBuffer;
 class IPEndPoint;
 
+namespace delayed_stream_socket {
+struct Pipeline;
+struct WritePlan;
+}  // namespace delayed_stream_socket
+
 // A StreamSocket wrapper that introduces realistic socket-level network delay
 // using an Intermediate Bottleneck Buffer model.
 //
 // ---- Architecture ----
 //
 // For READS (download):
-//   OS Socket --read--> [Download BottleneckBuffer] --pull--> Consumer
+//   OS Socket --read--> [Download buffer] --pull--> Consumer
 //
 //   Data is eagerly drained from the OS socket into a fixed-size intermediate
 //   buffer. Each chunk is tagged with TimeAvailable = now + half_RTT. If
@@ -52,7 +56,7 @@ class IPEndPoint;
 //   inner error thereafter), matching the Socket contract.
 //
 // For WRITES (upload):
-//   Producer --push--> [Upload BottleneckBuffer] --write--> OS Socket
+//   Producer --push--> [Upload buffer] --write--> OS Socket
 //
 //   Application writes are accepted into a fixed-size buffer. Each chunk is
 //   tagged with TimeAvailable = now + half_RTT. If upload throughput is finite,
@@ -74,7 +78,7 @@ class IPEndPoint;
 // - Every chunk entering the download buffer is tagged with half-RTT latency.
 // - Every chunk entering the upload buffer is tagged with half-RTT latency.
 // - Bandwidth limiting is handled by shared BandwidthThrottles, so bytes stay
-//   in the per-socket BottleneckBuffers until the shared link grants capacity.
+//   in the per-socket buffers until the shared link grants capacity.
 //   Finite stream throughput requires a shared throttle.
 //
 // When the inner socket completes synchronously but delay must be applied, the
@@ -93,7 +97,7 @@ class IPEndPoint;
 //   Socket contract (which would allow ERR_IO_PENDING followed by an
 //   async error) so callers don't wait on an operation that cannot
 //   complete. Buffered read-ahead bytes still drain after the inner has
-//   closed; the check gates on `download_buffer_.empty()` for that
+//   closed; the check gates on the download buffer being empty for that
 //   reason.
 // - When both `latency == 0` and the corresponding shared throttle is
 //   null, Read/Write become pure passthroughs to the inner socket: no
@@ -178,15 +182,16 @@ class NET_EXPORT DelayedStreamSocket : public StreamSocket {
   // then runs the consumer's Connect completion callback.
   void OnConnectTimerFired(CompletionOnceCallback callback, int result);
 
-  // (Re)binds the per-direction BottleneckBuffer notification callbacks to
-  // freshly-allocated WeakPtrs. Called from the constructor and on every
-  // Connect() so that a prior Disconnect() (which invalidates all weak
-  // pointers) does not permanently break the wakeup path.
-  void RebindBufferCallbacks();
+  // Native timers and posted notifications for the two Rust byte queues.
+  void ScheduleBufferTimer(bool upload, bool fired = false);
+  void OnBufferTimer(bool upload);
+  void DidPull(bool upload, int bytes, bool space_available);
 
-  // ---- Read pipeline helpers ----
   bool IsReadPassthrough() const;
-  bool IsInnerReadDone() const;
+  int ReadShaped(IOBuffer* buffer,
+                 int buffer_len,
+                 CompletionOnceCallback callback,
+                 bool readiness_only);
   void MaybeStartInnerRead();
   int ReadIntoCaller(IOBuffer* buffer, int buffer_len);
   void CompleteRead(int result);
@@ -207,50 +212,20 @@ class NET_EXPORT DelayedStreamSocket : public StreamSocket {
   void DispatchPendingCompletion(scoped_refptr<IOBuffer> keep_alive,
                                  CompletionOnceCallback callback,
                                  int result);
-  // Decrements `pending_read_throttle_grant_` by `bytes_consumed`, clamped
-  // at zero. Preserves any unconsumed grant so subsequent reads can use it
-  // instead of re-charging the shared throttle.
-  void ConsumeDownloadGrant(int bytes_consumed);
-  void StartInnerRead();
+  void StartInnerRead(bool allow_while_throttled = false);
   void OnInnerReadComplete(int result);
   void ProcessInnerReadResult(int result);
-  void OnDownloadDataReady();
   void OnDownloadSpaceAvailable();
   void TryFulfillRead();
-  void TryFulfillReadIfReady();
-  void TryFulfillPendingRead();
-  bool EnsureDownloadGrant(int max_bytes);
-  void RequestDownloadThrottle(int max_bytes);
   void OnDownloadThrottleReady(int granted_bytes);
 
-  // ---- Write pipeline helpers ----
-  // True while a Write()'s bytes are stashed in `pending_write_buffer_`
-  // waiting for upload-buffer space; OnUploadSpaceAvailable owns that
-  // completion. When false, every byte supplied to the pending Write() is
-  // already in `upload_buffer_`, so HandleInnerWriteResult fires the
-  // callback once the buffer drains. This is the single source of truth for
-  // that distinction: do not mirror it into a separate flag.
-  bool has_stashed_write() const { return pending_write_buffer_ != nullptr; }
-  void MaybeDrainUploadBuffer();
-  void RequestUploadThrottle();
-  void OnUploadThrottleReady(int granted_bytes);
-  // Issues an inner Write of `bytes` bytes pulled from `upload_buffer_` into
-  // `inner_write_buffer_`, using `annotation` as the inner Write's traffic
-  // annotation. The annotation is the one originally supplied by the
-  // Write() caller whose bytes are in this chunk (see `upload_annotations_`).
-  void IssueInnerWrite(int bytes,
-                       MutableNetworkTrafficAnnotationTag annotation);
-  // Consumes `bytes` from the front entry of `upload_annotations_` and
-  // returns its annotation. Pops the front entry if its `bytes_remaining`
-  // reaches zero. `bytes` must be > 0 and <= the front entry's
-  // `bytes_remaining` (the pull paths cap their pull to enforce this).
-  MutableNetworkTrafficAnnotationTag ConsumeUploadAnnotationFront(int bytes);
-  // Submits the still-unwritten portion of the current scratch chunk
-  // (`inner_write_pulled_ - inner_write_offset_` bytes starting at offset
-  // `inner_write_offset_`) to the inner socket. Returns the inner Write rv.
-  int SubmitCurrentInnerWriteChunk();
+  int PushUpload(IOBuffer* buffer, int buffer_len, int32_t annotation);
+  void MaybeDrainUploadBuffer(int granted_bytes = 0);
+  delayed_stream_socket::WritePlan PrepareUpload(int granted_bytes);
+  void RunUpload(delayed_stream_socket::WritePlan plan);
   void OnInnerWriteComplete(int result);
-  void HandleInnerWriteResult(int result);
+  void CompleteWrite(int result);
+  void OnUploadThrottleReady(int granted_bytes);
   void OnUploadDataReady();
   void OnUploadSpaceAvailable();
 
@@ -260,16 +235,14 @@ class NET_EXPORT DelayedStreamSocket : public StreamSocket {
   scoped_refptr<BandwidthThrottle> download_throttle_;
   scoped_refptr<BandwidthThrottle> upload_throttle_;
 
-  BottleneckBuffer download_buffer_;
-  BottleneckBuffer upload_buffer_;
+  rust::Box<delayed_stream_socket::Pipeline> pipeline_;
+  base::OneShotTimer download_timer_;
+  base::OneShotTimer upload_timer_;
   scoped_refptr<IOBuffer> inner_read_buffer_;
   scoped_refptr<IOBuffer> inner_write_buffer_;
 
-  // Inner-read pipeline state.
-  bool inner_read_pending_ = false;
+  // Prevent a synchronous completion from recursively entering the read pump.
   bool processing_inner_read_ = false;
-  bool inner_read_eof_ = false;
-  int inner_read_error_ = 0;
 
   // Pending Read state.
   scoped_refptr<IOBuffer> pending_read_buffer_;
@@ -285,9 +258,6 @@ class NET_EXPORT DelayedStreamSocket : public StreamSocket {
   // violating the Socket::CancelReadIfReady() contract.
   base::CancelableOnceClosure pending_read_if_ready_dispatch_;
 
-  // Download throttle state.
-  int pending_read_throttle_grant_ = 0;
-  bool download_throttle_pending_ = false;
   // Cancellation handle for the in-flight download RequestBytes() call.
   // Held so that destroying this socket cancels the request; otherwise
   // the pending request would charge tokens against the shared throttle,
@@ -295,40 +265,7 @@ class NET_EXPORT DelayedStreamSocket : public StreamSocket {
   // Cancellation releases the tokens to live sockets sharing the link.
   BandwidthThrottle::CancellationHandle download_throttle_cancellation_;
 
-  // Inner-write pipeline state.
-  bool inner_write_pending_ = false;
-  // Bytes pulled from `upload_buffer_` into `inner_write_buffer_` for the
-  // current write chunk, and how many of those have already been written to
-  // the OS socket (in case of partial-write retries).
-  int inner_write_pulled_ = 0;
-  int inner_write_offset_ = 0;
-  // Traffic annotation for the inner Write currently in flight. Set when
-  // bytes are pulled from `upload_buffer_` into `inner_write_buffer_`;
-  // partial-write retries (`SubmitCurrentInnerWriteChunk`) reuse this
-  // value so a chunk re-issued by `DrainableIOBuffer` keeps the same
-  // annotation as the original Write() that submitted the bytes.
-  MutableNetworkTrafficAnnotationTag current_inner_write_annotation_;
-
-  // FIFO record of the traffic annotation associated with each segment of
-  // bytes still sitting in `upload_buffer_`. Maintained in lockstep with
-  // Push()/Pull() of the buffer:
-  //   * Each successful Push() pushes one entry with the originating
-  //     Write()'s annotation and the bytes accepted.
-  //   * Each Pull() into `inner_write_buffer_` is capped at the front
-  //     entry's `bytes_remaining` and consumes those bytes (popping the
-  //     entry on zero).
-  // This guarantees that bytes from a Write() with annotation A never
-  // drain to the OS socket under a later Write()'s annotation B, which
-  // matters when a sync partial-accept lets a second Write() interleave
-  // before the first's queued bytes have actually been written.
-  struct PendingUploadAnnotation {
-    size_t bytes_remaining;
-    MutableNetworkTrafficAnnotationTag annotation;
-  };
-  base::circular_deque<PendingUploadAnnotation> upload_annotations_;
-  // Annotation for `pending_write_buffer_`, the IOBuffer stashed when
-  // Push() returned 0 (buffer full). Consumed by OnUploadSpaceAvailable()
-  // when room frees up and the stashed bytes are re-Push()ed.
+  // Annotation for the caller's write while it waits for upload buffer space.
   MutableNetworkTrafficAnnotationTag stashed_write_annotation_;
 
   // Pending Write state.
@@ -336,8 +273,6 @@ class NET_EXPORT DelayedStreamSocket : public StreamSocket {
   scoped_refptr<IOBuffer> pending_write_buffer_;
   int pending_write_buffer_len_ = 0;
 
-  // Upload throttle state.
-  bool upload_throttle_pending_ = false;
   // See `download_throttle_cancellation_`.
   BandwidthThrottle::CancellationHandle upload_throttle_cancellation_;
 
@@ -365,6 +300,8 @@ class NET_EXPORT DelayedStreamSocket : public StreamSocket {
   // per-session usage, not lifetime usage). Follows TCPClientSocket.
   bool previously_disconnected_ = false;
 
+  // An inner write failure invalidates upload buffer notifications only.
+  base::WeakPtrFactory<DelayedStreamSocket> upload_buffer_weak_factory_{this};
   base::WeakPtrFactory<DelayedStreamSocket> weak_factory_{this};
 };
 

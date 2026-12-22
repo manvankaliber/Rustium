@@ -4,29 +4,37 @@
 
 #include "net/socket/delayed_stream_socket.h"
 
-#include <algorithm>
 #include <limits>
 #include <memory>
-#include <set>
 #include <string>
 #include <utility>
 
 #include "base/auto_reset.h"
 #include "base/check.h"
+#include "base/check_op.h"
+#include "base/containers/span_rust.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/weak_ptr.h"
-#include "base/numerics/safe_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "net/base/io_buffer.h"
 #include "net/base/net_errors.h"
 #include "net/socket/bandwidth_throttle.h"
+#include "net/socket/delayed_stream_socket.rs.h"
 #include "net/socket/stream_socket.h"
 
 namespace net {
 
 namespace {
+
+using delayed_stream_socket::ReadAction;
+using delayed_stream_socket::WriteAction;
+using delayed_stream_socket::WritePlan;
+
+int64_t NowMicros() {
+  return base::TimeTicks::Now().since_origin().InMicroseconds();
+}
 
 // Size of the scratch buffer for reading from / writing to the inner socket.
 // 32KB is large enough for efficiency, small enough to avoid large transient
@@ -45,19 +53,12 @@ DelayedStreamSocket::DelayedStreamSocket(
       config_(config),
       download_throttle_(std::move(download_throttle)),
       upload_throttle_(std::move(upload_throttle)),
-      // BottleneckBuffer models propagation delay only; the shared
-      // BandwidthThrottle(s) above do the rate limiting. Config throughput
-      // only sizes buffer capacity (absent == unconstrained == 0 to
-      // BdpCapacity) and is intentionally separate from the throttle rate.
-      download_buffer_(
-          config_.rtt / 2,
-          BottleneckBuffer::BdpCapacity(
-              config_.download_throughput_bytes_per_sec.value_or(0),
-              config_.rtt / 2)),
-      upload_buffer_(config_.rtt / 2,
-                     BottleneckBuffer::BdpCapacity(
-                         config_.upload_throughput_bytes_per_sec.value_or(0),
-                         config_.rtt / 2)),
+      pipeline_(delayed_stream_socket::new_pipeline(
+          config.rtt.InMicroseconds(),
+          config.download_throughput_bytes_per_sec.value_or(0),
+          config.upload_throughput_bytes_per_sec.value_or(0),
+          !!download_throttle_,
+          !!upload_throttle_)),
       inner_read_buffer_(
           base::MakeRefCounted<IOBufferWithSize>(kInnerReadBufferSize)),
       inner_write_buffer_(
@@ -68,21 +69,47 @@ DelayedStreamSocket::DelayedStreamSocket(
         !config_.download_throughput_bytes_per_sec.has_value());
   CHECK(upload_throttle_ ||
         !config_.upload_throughput_bytes_per_sec.has_value());
-
-  RebindBufferCallbacks();
 }
 
-void DelayedStreamSocket::RebindBufferCallbacks() {
-  download_buffer_.SetCallbacks(
-      base::BindRepeating(&DelayedStreamSocket::OnDownloadDataReady,
-                          weak_factory_.GetWeakPtr()),
-      base::BindRepeating(&DelayedStreamSocket::OnDownloadSpaceAvailable,
-                          weak_factory_.GetWeakPtr()));
-  upload_buffer_.SetCallbacks(
-      base::BindRepeating(&DelayedStreamSocket::OnUploadDataReady,
-                          weak_factory_.GetWeakPtr()),
-      base::BindRepeating(&DelayedStreamSocket::OnUploadSpaceAvailable,
-                          weak_factory_.GetWeakPtr()));
+void DelayedStreamSocket::ScheduleBufferTimer(bool upload, bool fired) {
+  auto& timer = upload ? upload_timer_ : download_timer_;
+  if (timer.IsRunning()) {
+    return;
+  }
+  auto plan = pipeline_->timer_plan(upload, NowMicros(), fired);
+  auto weak = upload ? upload_buffer_weak_factory_.GetWeakPtr()
+                     : weak_factory_.GetWeakPtr();
+  if (plan.notify) {
+    auto callback = upload ? &DelayedStreamSocket::OnUploadDataReady
+                           : &DelayedStreamSocket::TryFulfillRead;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(callback, std::move(weak)));
+  } else if (plan.delay_us >= 0) {
+    timer.Start(FROM_HERE, base::Microseconds(plan.delay_us),
+                base::BindOnce(&DelayedStreamSocket::OnBufferTimer,
+                               std::move(weak), upload));
+  }
+}
+
+void DelayedStreamSocket::OnBufferTimer(bool upload) {
+  ScheduleBufferTimer(upload, /*fired=*/true);
+}
+
+void DelayedStreamSocket::DidPull(bool upload,
+                                  int bytes,
+                                  bool space_available) {
+  if (space_available) {
+    auto callback =
+        upload ? base::BindOnce(&DelayedStreamSocket::OnUploadSpaceAvailable,
+                                upload_buffer_weak_factory_.GetWeakPtr())
+               : base::BindOnce(&DelayedStreamSocket::OnDownloadSpaceAvailable,
+                                weak_factory_.GetWeakPtr());
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, std::move(callback));
+  }
+  if (bytes > 0) {
+    ScheduleBufferTimer(upload);
+  }
 }
 
 DelayedStreamSocket::~DelayedStreamSocket() = default;
@@ -102,11 +129,6 @@ int DelayedStreamSocket::Connect(CompletionOnceCallback callback) {
     was_ever_used_ = false;
     previously_disconnected_ = false;
   }
-
-  // StreamSocket allows reconnecting after Disconnect(); refresh the buffer
-  // callbacks so they bind to the *current* WeakPtr (a prior Disconnect()
-  // invalidates all existing weak pointers, including the buffer's).
-  RebindBufferCallbacks();
 
   // Sync passthrough when no latency is configured. Skip
   // `connect_pending_` here: the wrapped socket owns the pending state
@@ -142,15 +164,8 @@ void DelayedStreamSocket::ScheduleConnectCompletion(
     base::TimeTicks connect_started,
     int result) {
   CHECK(config_.rtt.is_positive());
-  // Model a full-RTT connect (SYN + SYN-ACK) measured from Connect() entry.
-  // The inner connect already consumed real time; subtract it so the total
-  // modelled connect latency is `config_.rtt`, not `config_.rtt`
-  // plus the inner connect duration. Clamp at zero so an inner connect that
-  // already exceeded the modelled RTT still completes asynchronously, as
-  // soon as possible.
-  const base::TimeDelta delay =
-      std::max(config_.rtt - (base::TimeTicks::Now() - connect_started),
-               base::TimeDelta());
+  const base::TimeDelta delay = base::Microseconds(pipeline_->connect_delay(
+      (base::TimeTicks::Now() - connect_started).InMicroseconds()));
   connect_timer_.Start(
       FROM_HERE, delay,
       base::BindOnce(&DelayedStreamSocket::OnConnectTimerFired,
@@ -184,45 +199,8 @@ int DelayedStreamSocket::Read(IOBuffer* buffer,
     return rv;
   }
 
-  // Fast path: bytes are ready and we either have no shared throttle or a
-  // previous request already granted bytes that we haven't fully consumed.
-  if (download_buffer_.has_ready_data() &&
-      (!download_throttle_ || pending_read_throttle_grant_ > 0)) {
-    int bytes_read = ReadIntoCaller(buffer, buffer_len);
-    if (bytes_read > 0) {
-      ConsumeDownloadGrant(bytes_read);
-      MaybeStartInnerRead();
-      was_ever_used_ = true;
-      return bytes_read;
-    }
-  }
-
-  if (IsInnerReadDone()) {
-    return inner_read_error_;
-  }
-
-  // Reject Read on a disconnected socket synchronously (matches
-  // Socket::Read's ERR_SOCKET_NOT_CONNECTED contract) rather than pending
-  // and then failing async. Preserve leftover reads: the fast path above
-  // has already drained any ready bytes, and IsInnerReadDone reported
-  // false so `download_buffer_` may still hold not-yet-ready bytes we
-  // should still deliver. Only bail when the buffer is fully empty AND
-  // the inner has never surfaced an error/EOF yet (so we can't already
-  // return `inner_read_error_`).
-  if (!wrapped_socket_->IsConnected() && download_buffer_.empty() &&
-      !inner_read_eof_) {
-    return ERR_SOCKET_NOT_CONNECTED;
-  }
-
-  pending_read_buffer_ = buffer;
-  pending_read_buffer_len_ = buffer_len;
-  pending_read_callback_ = std::move(callback);
-
-  // Either bytes are ready and need a shared-throttle grant, or we need to
-  // pull more from the inner socket. TryFulfillRead handles both.
-  TryFulfillRead();
-  MaybeStartInnerRead();
-  return ERR_IO_PENDING;
+  return ReadShaped(buffer, buffer_len, std::move(callback),
+                    /*readiness_only=*/false);
 }
 
 int DelayedStreamSocket::ReadIfReady(IOBuffer* buffer,
@@ -244,33 +222,37 @@ int DelayedStreamSocket::ReadIfReady(IOBuffer* buffer,
     return rv;
   }
 
-  // Fast path: data is ready and either no throttle is required or one has
-  // already granted bandwidth.
-  if (download_buffer_.has_ready_data() &&
-      (!download_throttle_ || pending_read_throttle_grant_ > 0)) {
-    int bytes_read = ReadIntoCaller(buffer, buffer_len);
-    if (bytes_read > 0) {
-      ConsumeDownloadGrant(bytes_read);
+  return ReadShaped(buffer, buffer_len, std::move(callback),
+                    /*readiness_only=*/true);
+}
+
+int DelayedStreamSocket::ReadShaped(IOBuffer* buffer,
+                                    int buffer_len,
+                                    CompletionOnceCallback callback,
+                                    bool readiness_only) {
+  auto plan = pipeline_->plan_read(NowMicros(), buffer_len, readiness_only,
+                                   /*pending=*/false);
+  if (plan.action == ReadAction::Copy) {
+    const int bytes = ReadIntoCaller(buffer, buffer_len);
+    if (bytes > 0) {
       MaybeStartInnerRead();
       was_ever_used_ = true;
-      return bytes_read;
+      return bytes;
     }
   }
-
-  if (IsInnerReadDone()) {
-    return inner_read_error_;
+  if (plan.action == ReadAction::Complete) {
+    return plan.value;
   }
-
-  // Reject on disconnected inner socket for the same reasons as Read().
-  if (!wrapped_socket_->IsConnected() && download_buffer_.empty() &&
-      !inner_read_eof_) {
+  if (!wrapped_socket_->IsConnected() && pipeline_->download_empty()) {
     return ERR_SOCKET_NOT_CONNECTED;
   }
-
-  // ReadIfReady never holds the caller's IOBuffer; we just need a callback
-  // to signal readiness with OK once data is available (and bandwidth is
-  // granted, if a shared throttle is in use).
-  pending_read_if_ready_callback_ = std::move(callback);
+  if (readiness_only) {
+    pending_read_if_ready_callback_ = std::move(callback);
+  } else {
+    pending_read_buffer_ = buffer;
+    pending_read_buffer_len_ = buffer_len;
+    pending_read_callback_ = std::move(callback);
+  }
   TryFulfillRead();
   MaybeStartInnerRead();
   return ERR_IO_PENDING;
@@ -287,17 +269,8 @@ int DelayedStreamSocket::CancelReadIfReady() {
   // Cancel any already-posted trampoline so the consumer's callback does
   // not fire after this returns (Socket::CancelReadIfReady contract).
   pending_read_if_ready_dispatch_.Cancel();
-  // Drop any leftover throttle grant so a subsequent Read can't absorb
-  // bytes the cancelled caller already paid for (the tokens have already
-  // been deducted from the shared throttle, but they were earmarked for
-  // this cancelled request).
-  pending_read_throttle_grant_ = 0;
-  // Cancel any in-flight throttle request so it doesn't keep tokens
-  // charged against the shared link on behalf of a request the caller
-  // already cancelled, and can't later grant bytes to a no-longer-pending
-  // read.
+  pipeline_->cancel_download();
   download_throttle_cancellation_ = BandwidthThrottle::CancellationHandle();
-  download_throttle_pending_ = false;
   // We deliberately do not cancel inner reads on the pipeline path: data in
   // the buffer is kept for future reads.
   return OK;
@@ -308,39 +281,18 @@ bool DelayedStreamSocket::IsReadPassthrough() const {
   return !config_.rtt.is_positive() && !download_throttle_;
 }
 
-bool DelayedStreamSocket::IsInnerReadDone() const {
-  return download_buffer_.empty() && inner_read_eof_;
-}
-
 void DelayedStreamSocket::MaybeStartInnerRead() {
-  // `!download_throttle_pending_` mirrors the sync loop guard in
-  // StartInnerRead: while the consumer is waiting for a shared
-  // download-throttle grant, don't issue another inner Read behind its
-  // back or read-ahead would proceed uncapped and defeat backpressure.
-  // Reads resume when OnDownloadThrottleReady clears the flag and calls
-  // back into MaybeStartInnerRead.
-  if (!processing_inner_read_ && !inner_read_pending_ && !inner_read_eof_ &&
-      !download_throttle_pending_ && !download_buffer_.full()) {
+  if (!processing_inner_read_) {
     StartInnerRead();
   }
 }
 
-// Copies as many ready bytes as possible from the download buffer into the
-// caller's IOBuffer, returning the byte count (the value Read() would
-// report). Returns 0 if the front chunk isn't ready yet.
-//
-// `BottleneckBuffer::Pull` in kStream mode concatenates ready chunks across
-// boundaries, so if a shared throttle is in use we MUST cap the destination
-// span to `pending_read_throttle_grant_` or we would charge the throttle
-// for fewer bytes than we hand to the caller and bypass the link's rate
-// limit.
 int DelayedStreamSocket::ReadIntoCaller(IOBuffer* buffer, int buffer_len) {
-  int max_to_read = buffer_len;
-  if (download_throttle_) {
-    max_to_read = std::min(max_to_read, pending_read_throttle_grant_);
-  }
-  auto dest = buffer->span().first(static_cast<size_t>(max_to_read));
-  return download_buffer_.Pull(dest);
+  auto dest = buffer->span().first(static_cast<size_t>(buffer_len));
+  auto transfer =
+      pipeline_->pull_download(NowMicros(), {dest.data(), dest.size()});
+  DidPull(/*upload=*/false, transfer.bytes, transfer.space_available);
+  return transfer.bytes;
 }
 
 void DelayedStreamSocket::CompleteRead(int result) {
@@ -356,22 +308,12 @@ void DelayedStreamSocket::CompleteRead(int result) {
   //     as the `keep_alive` parameter).
   scoped_refptr<IOBuffer> held_buffer = std::move(pending_read_buffer_);
   pending_read_buffer_len_ = 0;
-  if (result > 0) {
-    ConsumeDownloadGrant(result);
-  } else {
-    pending_read_throttle_grant_ = 0;
-  }
   CompletionOnceCallback callback = std::move(pending_read_callback_);
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE,
       base::BindOnce(&DelayedStreamSocket::DispatchPendingCompletion,
                      weak_factory_.GetWeakPtr(), std::move(held_buffer),
                      std::move(callback), result));
-}
-
-void DelayedStreamSocket::ConsumeDownloadGrant(int bytes_consumed) {
-  pending_read_throttle_grant_ =
-      std::max(0, pending_read_throttle_grant_ - bytes_consumed);
 }
 
 void DelayedStreamSocket::CompleteReadIfReady(int result) {
@@ -418,162 +360,88 @@ void DelayedStreamSocket::DidCompletePassthroughIO(
   std::move(callback).Run(result);
 }
 
-void DelayedStreamSocket::StartInnerRead() {
-  CHECK(!inner_read_pending_);
-  CHECK(!inner_read_eof_);
-
-  base::AutoReset<bool> auto_reset(&processing_inner_read_, true);
-
-  while (true) {
-    // free_space() returns size_t; Socket::Read takes int.
-    int read_size = base::checked_cast<int>(
-        std::min<size_t>(kInnerReadBufferSize, download_buffer_.free_space()));
-    if (read_size == 0) {
-      return;
-    }
-    inner_read_pending_ = true;
+void DelayedStreamSocket::StartInnerRead(bool allow_while_throttled) {
+  base::AutoReset<bool> pumping(&processing_inner_read_, true);
+  while (const int read_size = pipeline_->start_inner_read(
+             kInnerReadBufferSize, allow_while_throttled)) {
+    // A space notification may start one read while a grant is pending.
+    allow_while_throttled = false;
     int rv = wrapped_socket_->Read(
         inner_read_buffer_.get(), read_size,
         base::BindOnce(&DelayedStreamSocket::OnInnerReadComplete,
                        weak_factory_.GetWeakPtr()));
     if (rv == ERR_IO_PENDING) {
-      return;  // Will continue in OnInnerReadComplete.
-    }
-    ProcessInnerReadResult(rv);
-
-    // If the consumer is waiting for the shared throttle, keep buffered
-    // bytes in place to preserve backpressure. Pending reads that are only
-    // waiting for latency do not block read-ahead.
-    if (inner_read_eof_ || download_throttle_pending_) {
       return;
     }
+    ProcessInnerReadResult(rv);
   }
 }
 
 void DelayedStreamSocket::OnInnerReadComplete(int result) {
   ProcessInnerReadResult(result);
-  // ProcessInnerReadResult may have synchronously fulfilled a pending
-  // read and re-entered MaybeStartInnerRead(). Go through
-  // MaybeStartInnerRead here too so we don't try to overlap two inner
-  // reads on the same socket.
   MaybeStartInnerRead();
 }
 
-// Common handling for sync and async inner-read completions. Updates EOF /
-// error state, pushes bytes into the buffer, and tries to wake any pending
-// reader.
 void DelayedStreamSocket::ProcessInnerReadResult(int result) {
-  inner_read_pending_ = false;
-  if (result <= 0) {
-    inner_read_eof_ = true;
-    inner_read_error_ = result;
-    if (download_buffer_.empty()) {
-      TryFulfillRead();
-    }
-    return;
+  base::span<const uint8_t> data;
+  if (result > 0) {
+    data = inner_read_buffer_->span().first(static_cast<size_t>(result));
   }
-  int accepted = download_buffer_.Push(
-      inner_read_buffer_->span().first(static_cast<size_t>(result)));
-  CHECK_EQ(accepted, result);
-  TryFulfillRead();
-}
-
-void DelayedStreamSocket::OnDownloadDataReady() {
-  TryFulfillRead();
+  const bool wake = pipeline_->finish_inner_read(
+      result > 0 ? NowMicros() : 0, result, base::SpanToRustSlice(data));
+  if (result > 0) {
+    ScheduleBufferTimer(/*upload=*/false);
+  }
+  if (wake) {
+    TryFulfillRead();
+  }
 }
 
 void DelayedStreamSocket::OnDownloadSpaceAvailable() {
-  // Buffer freed space; resume reading from OS socket.
-  if (!inner_read_pending_ && !inner_read_eof_) {
-    StartInnerRead();
-  }
+  StartInnerRead(/*allow_while_throttled=*/true);
 }
 
-// Dispatches to whichever read (if any) is pending. Either:
-//   - a ReadIfReady waiting only for a readiness signal, or
-//   - a Read waiting to actually copy bytes into the caller's buffer.
 void DelayedStreamSocket::TryFulfillRead() {
-  if (pending_read_if_ready_callback_) {
-    TryFulfillReadIfReady();
-  } else if (pending_read_callback_) {
-    TryFulfillPendingRead();
-  }
-}
-
-void DelayedStreamSocket::TryFulfillReadIfReady() {
-  if (download_buffer_.has_ready_data()) {
-    if (!EnsureDownloadGrant(std::numeric_limits<int>::max())) {
-      return;  // Waiting for shared throttle.
-    }
-    // ReadIfReady contract: completion only signals readiness; the caller
-    // re-enters ReadIfReady to copy bytes from the buffer.
-    CompleteReadIfReady(OK);
+  if (!pending_read_if_ready_callback_ && !pending_read_callback_) {
     return;
   }
-  if (IsInnerReadDone()) {
-    CompleteReadIfReady(inner_read_error_);
-  }
-}
-
-void DelayedStreamSocket::TryFulfillPendingRead() {
-  if (download_buffer_.has_ready_data()) {
-    if (!EnsureDownloadGrant(pending_read_buffer_len_)) {
-      return;  // Waiting for shared throttle.
-    }
-    int bytes_read =
-        ReadIntoCaller(pending_read_buffer_.get(), pending_read_buffer_len_);
-    if (bytes_read > 0) {
-      // CompleteRead posts the consumer's callback, so any subsequent
-      // member access here is safe even if the callback would have
-      // destroyed `this` had it run synchronously.
-      CompleteRead(bytes_read);
-      MaybeStartInnerRead();
+  const bool readiness_only = !!pending_read_if_ready_callback_;
+  auto plan =
+      pipeline_->plan_read(NowMicros(),
+                           readiness_only ? std::numeric_limits<int>::max()
+                                          : pending_read_buffer_len_,
+                           readiness_only, /*pending=*/true);
+  switch (plan.action) {
+    case ReadAction::Wait:
+      return;
+    case ReadAction::Throttle:
+      download_throttle_cancellation_ = download_throttle_->RequestBytes(
+          plan.value,
+          base::BindOnce(&DelayedStreamSocket::OnDownloadThrottleReady,
+                         weak_factory_.GetWeakPtr(), plan.value));
+      return;
+    case ReadAction::Copy: {
+      int bytes =
+          ReadIntoCaller(pending_read_buffer_.get(), pending_read_buffer_len_);
+      if (bytes > 0) {
+        CompleteRead(bytes);
+        MaybeStartInnerRead();
+      }
       return;
     }
+    case ReadAction::Complete:
+      if (readiness_only) {
+        CompleteReadIfReady(plan.value);
+      } else {
+        CompleteRead(plan.value);
+      }
+      return;
   }
-  if (IsInnerReadDone()) {
-    CompleteRead(inner_read_error_);
-  }
-}
-
-// Returns true if we may consume from the download buffer right now: either
-// there is no shared throttle, or a previous request already granted bytes.
-// Otherwise issues a throttle request (if not already pending) and returns
-// false.
-bool DelayedStreamSocket::EnsureDownloadGrant(int max_bytes) {
-  if (!download_throttle_ || pending_read_throttle_grant_ > 0) {
-    return true;
-  }
-  RequestDownloadThrottle(max_bytes);
-  return false;
-}
-
-void DelayedStreamSocket::RequestDownloadThrottle(int max_bytes) {
-  if (download_throttle_pending_) {
-    return;
-  }
-  // GetReadyBytesAtFront returns size_t; RequestBytes takes int.
-  int ready =
-      base::checked_cast<int>(download_buffer_.GetReadyBytesAtFront(max_bytes));
-  if (ready == 0) {
-    return;
-  }
-  download_throttle_pending_ = true;
-  download_throttle_cancellation_ = download_throttle_->RequestBytes(
-      ready, base::BindOnce(&DelayedStreamSocket::OnDownloadThrottleReady,
-                            weak_factory_.GetWeakPtr(), ready));
 }
 
 void DelayedStreamSocket::OnDownloadThrottleReady(int granted_bytes) {
-  download_throttle_pending_ = false;
-  pending_read_throttle_grant_ = granted_bytes;
+  pipeline_->grant_download(granted_bytes);
   TryFulfillRead();
-  // Resume read-ahead if it was suppressed by `download_throttle_pending_`
-  // in MaybeStartInnerRead(). TryFulfillRead()'s success paths call
-  // MaybeStartInnerRead() for the pending-Read case, but the
-  // pending-ReadIfReady and no-pending-read cases do not, so a bare
-  // call here covers the gap without needing to reason about which
-  // caller branch we came from.
   MaybeStartInnerRead();
 }
 
@@ -608,25 +476,9 @@ int DelayedStreamSocket::Write(
     return ERR_SOCKET_NOT_CONNECTED;
   }
 
-  auto data = buffer->span().first(static_cast<size_t>(buffer_len));
-  int accepted = upload_buffer_.Push(data);
-
-  // Queue this Write's annotation alongside the bytes it added to the
-  // upload buffer. The drain path consumes the queue front-first and
-  // never crosses an annotation boundary in a single inner Write, so a
-  // partial-accept-then-second-Write sequence still drains each segment
-  // under its originating caller's annotation.
-  if (accepted > 0) {
-    upload_annotations_.push_back(
-        {static_cast<size_t>(accepted),
-         MutableNetworkTrafficAnnotationTag(traffic_annotation)});
-  }
-
+  int accepted =
+      PushUpload(buffer, buffer_len, traffic_annotation.unique_id_hash_code);
   if (accepted == 0) {
-    // Buffer full. Stash the IOBuffer and retry when space frees up. Keep
-    // the annotation so OnUploadSpaceAvailable applies the originating
-    // Write's annotation when it re-Push()es the stashed bytes (rather
-    // than whichever annotation happened to be set last).
     pending_write_callback_ = std::move(callback);
     pending_write_buffer_ = buffer;
     pending_write_buffer_len_ = buffer_len;
@@ -634,309 +486,142 @@ int DelayedStreamSocket::Write(
         MutableNetworkTrafficAnnotationTag(traffic_annotation);
     return ERR_IO_PENDING;
   }
-
   if (accepted < buffer_len) {
-    // Partial accept: report what we took. The caller will retry the rest.
     MaybeDrainUploadBuffer();
     was_ever_used_ = true;
     return accepted;
   }
 
-  // All data accepted. Caller's Write completes only after the buffer drains
-  // to the underlying socket. Store the pending state before starting the
-  // drain so HandleInnerWriteResult can see the pending callback (and the
-  // total accepted byte count) when the chunk finishes draining.
-  //
-  // Note: we deliberately do NOT retain `buffer` here even though
-  // Socket::Write documents that the socket "acquires a reference to the
-  // provided buffer" while the operation is pending. BottleneckBuffer::Push
-  // has already copied the bytes into its own storage, so this wrapper
-  // never re-reads from the caller's IOBuffer after Push returns. Callers
-  // are still expected to hold their own ref per the contract, but nothing
-  // in this implementation depends on it. The buffer-full path above DOES
-  // retain the IOBuffer because OnUploadSpaceAvailable re-Push()es from it.
-  //
-  // Leaving `pending_write_buffer_` null here is load-bearing:
-  // has_stashed_write() (used by HandleInnerWriteResult) keys off it to
-  // decide whether all supplied bytes are already buffered. Do NOT set
-  // `pending_write_buffer_ = buffer` here or that signal breaks.
+  // The bytes are owned by the pipeline. Retain the callback until they drain.
   pending_write_callback_ = std::move(callback);
-  pending_write_buffer_ = nullptr;
   pending_write_buffer_len_ = accepted;
   MaybeDrainUploadBuffer();
   return ERR_IO_PENDING;
 }
 
-void DelayedStreamSocket::MaybeDrainUploadBuffer() {
-  if (inner_write_pending_ || !upload_buffer_.has_ready_data()) {
-    return;
+int DelayedStreamSocket::PushUpload(IOBuffer* buffer,
+                                    int buffer_len,
+                                    int32_t annotation) {
+  auto data = buffer->span().first(static_cast<size_t>(buffer_len));
+  int accepted = pipeline_->push_upload(
+      NowMicros(), base::SpanToRustSlice(data), annotation);
+  if (accepted > 0) {
+    ScheduleBufferTimer(/*upload=*/true);
   }
-  if (upload_throttle_) {
-    RequestUploadThrottle();
-    return;
-  }
-  // Unlimited upload throughput: pull and write as much as fits. Cap the
-  // pull at the front annotation entry's bytes_remaining so the inner
-  // Write never aggregates bytes from two different Write() callers'
-  // annotations into one inner Write.
-  CHECK(!upload_annotations_.empty());
-  size_t max_pull = std::min(static_cast<size_t>(kInnerWriteBufferSize),
-                             upload_annotations_.front().bytes_remaining);
-  auto dest = inner_write_buffer_->span().first(max_pull);
-  int pulled = upload_buffer_.Pull(dest);
-  if (pulled > 0) {
-    MutableNetworkTrafficAnnotationTag annotation =
-        ConsumeUploadAnnotationFront(pulled);
-    IssueInnerWrite(pulled, std::move(annotation));
-  }
+  return accepted;
 }
 
-void DelayedStreamSocket::RequestUploadThrottle() {
-  if (upload_throttle_pending_) {
-    return;
-  }
-  // Cap the request at the front annotation entry's bytes_remaining so the
-  // throttle grant we eventually receive corresponds to bytes covered by
-  // a single Write() caller's annotation; see MaybeDrainUploadBuffer().
-  CHECK(!upload_annotations_.empty());
-  size_t max_ready = std::min(static_cast<size_t>(kInnerWriteBufferSize),
-                              upload_annotations_.front().bytes_remaining);
-  // GetReadyBytesAtFront returns size_t; RequestBytes takes int.
-  int ready =
-      base::checked_cast<int>(upload_buffer_.GetReadyBytesAtFront(max_ready));
-  if (ready == 0) {
-    return;
-  }
-  upload_throttle_pending_ = true;
-  upload_throttle_cancellation_ = upload_throttle_->RequestBytes(
-      ready, base::BindOnce(&DelayedStreamSocket::OnUploadThrottleReady,
-                            weak_factory_.GetWeakPtr(), ready));
+WritePlan DelayedStreamSocket::PrepareUpload(int granted_bytes) {
+  auto dest = inner_write_buffer_->span();
+  return pipeline_->prepare_upload(NowMicros(), {dest.data(), dest.size()},
+                                   granted_bytes);
+}
+
+void DelayedStreamSocket::MaybeDrainUploadBuffer(int granted_bytes) {
+  RunUpload(PrepareUpload(granted_bytes));
 }
 
 void DelayedStreamSocket::OnUploadThrottleReady(int granted_bytes) {
-  upload_throttle_pending_ = false;
-  auto dest =
-      inner_write_buffer_->span().first(static_cast<size_t>(granted_bytes));
-  int pulled = upload_buffer_.Pull(dest);
-  if (pulled > 0) {
-    MutableNetworkTrafficAnnotationTag annotation =
-        ConsumeUploadAnnotationFront(pulled);
-    IssueInnerWrite(pulled, std::move(annotation));
-  }
+  MaybeDrainUploadBuffer(granted_bytes);
 }
 
-MutableNetworkTrafficAnnotationTag
-DelayedStreamSocket::ConsumeUploadAnnotationFront(int bytes) {
-  CHECK_GT(bytes, 0);
-  CHECK(!upload_annotations_.empty());
-  PendingUploadAnnotation& front = upload_annotations_.front();
-  CHECK_GE(front.bytes_remaining, static_cast<size_t>(bytes));
-  MutableNetworkTrafficAnnotationTag annotation = front.annotation;
-  front.bytes_remaining -= static_cast<size_t>(bytes);
-  if (front.bytes_remaining == 0) {
-    upload_annotations_.pop_front();
-  }
-  return annotation;
-}
-
-// Issues an inner write of `bytes` bytes from `inner_write_buffer_`. Handles
-// partial writes by advancing `inner_write_offset_` and re-issuing until the
-// chunk completes (or goes async). The scratch buffer is wrapped in a
-// DrainableIOBuffer so partial writes do not copy. `annotation` is the
-// traffic annotation of the originating Write() call whose bytes are in
-// this chunk; it is retained for partial-write retries.
-void DelayedStreamSocket::IssueInnerWrite(
-    int bytes,
-    MutableNetworkTrafficAnnotationTag annotation) {
-  CHECK_GT(bytes, 0);
-  inner_write_pulled_ = bytes;
-  inner_write_offset_ = 0;
-  current_inner_write_annotation_ = std::move(annotation);
-  int rv = SubmitCurrentInnerWriteChunk();
-  if (rv != ERR_IO_PENDING) {
-    HandleInnerWriteResult(rv);
-  }
-}
-
-int DelayedStreamSocket::SubmitCurrentInnerWriteChunk() {
-  int remaining = inner_write_pulled_ - inner_write_offset_;
-  CHECK_GT(remaining, 0);
-  inner_write_pending_ = true;
-  // DrainableIOBuffer wraps the scratch buffer with the current offset, so
-  // we can re-issue the remainder without copying.
-  auto chunk = base::MakeRefCounted<DrainableIOBuffer>(
-      inner_write_buffer_, static_cast<size_t>(inner_write_pulled_));
-  if (inner_write_offset_ > 0) {
-    chunk->DidConsume(inner_write_offset_);
-  }
-  return wrapped_socket_->Write(
-      chunk.get(), remaining,
-      base::BindOnce(&DelayedStreamSocket::OnInnerWriteComplete,
-                     weak_factory_.GetWeakPtr()),
-      NetworkTrafficAnnotationTag(current_inner_write_annotation_));
-}
-
-void DelayedStreamSocket::OnInnerWriteComplete(int result) {
-  HandleInnerWriteResult(result);
-}
-
-// Drives the upload pipeline forward after each inner-write completion.
-// Loops to handle partial writes and sync drain continuation without
-// recursion.
-void DelayedStreamSocket::HandleInnerWriteResult(int result) {
-  while (true) {
-    inner_write_pending_ = false;
-
-    int remaining = inner_write_pulled_ - inner_write_offset_;
-    // An inner-socket Write that returns 0 for a positive-length chunk means
-    // the socket is closed; without this guard the loop would re-issue the
-    // same chunk forever. Map it to ERR_CONNECTION_CLOSED so the error path
-    // below tears the pipeline down.
-    // Zero bytes written for a non-zero buffer indicates connection closure.
-    if (result == 0 && remaining > 0) {
-      result = ERR_CONNECTION_CLOSED;
-    }
-
-    // Inner write failed. Surface the error to the caller (if any) and drop
-    // any buffered upload; the socket is no longer writable.
-    if (result < 0) {
-      upload_buffer_.Reset();
-      upload_annotations_.clear();
-      inner_write_pulled_ = 0;
-      inner_write_offset_ = 0;
-      if (pending_write_callback_) {
-        pending_write_buffer_ = nullptr;
-        pending_write_buffer_len_ = 0;
-        // Route through the WeakPtr-bound trampoline so Disconnect()/dtor
-        // cancels this pending completion per the Socket contract
-        // (consistent with the read paths).
-        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-            FROM_HERE,
-            base::BindOnce(&DelayedStreamSocket::DispatchPendingCompletion,
-                           weak_factory_.GetWeakPtr(),
-                           /*keep_alive=*/scoped_refptr<IOBuffer>(),
-                           std::move(pending_write_callback_), result));
-      }
-      return;
-    }
-
-    if (result < remaining) {
-      // Partial write: advance the offset and re-issue from there.
-      inner_write_offset_ += result;
-      int rv = SubmitCurrentInnerWriteChunk();
-      if (rv == ERR_IO_PENDING) {
+void DelayedStreamSocket::RunUpload(WritePlan plan) {
+  for (;;) {
+    switch (plan.action) {
+      case WriteAction::Wait:
         return;
-      }
-      result = rv;
-      continue;
+      case WriteAction::Throttle:
+        upload_throttle_cancellation_ = upload_throttle_->RequestBytes(
+            plan.value,
+            base::BindOnce(&DelayedStreamSocket::OnUploadThrottleReady,
+                           weak_factory_.GetWeakPtr(), plan.value));
+        return;
+      case WriteAction::Fail:
+        upload_timer_.Stop();
+        upload_buffer_weak_factory_.InvalidateWeakPtrs();
+        if (pending_write_callback_) {
+          CompleteWrite(plan.value);
+        }
+        return;
+      case WriteAction::Complete:
+        CompleteWrite(plan.value);
+        return;
+      case WriteAction::Drain:
+        plan = PrepareUpload(/*granted_bytes=*/0);
+        continue;
+      case WriteAction::Submit:
+        break;
     }
 
-    // Full chunk written. Reset offset state for the next chunk.
-    inner_write_pulled_ = 0;
-    inner_write_offset_ = 0;
-
-    // If the buffer is drained and a Write was waiting for completion, fire
-    // its callback now. Post the invocation so this completion never lands
-    // on the consumer's stack while we are still inside Write() or any
-    // other method on `this`.
-    if (upload_buffer_.empty() && pending_write_callback_ &&
-        !has_stashed_write()) {
-      int write_result = pending_write_buffer_len_;
-      pending_write_buffer_len_ = 0;
-      // Route through the WeakPtr-bound trampoline so Disconnect()/dtor
-      // cancels this pending completion per the Socket contract.
-      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-          FROM_HERE,
-          base::BindOnce(&DelayedStreamSocket::DispatchPendingCompletion,
-                         weak_factory_.GetWeakPtr(),
-                         /*keep_alive=*/scoped_refptr<IOBuffer>(),
-                         std::move(pending_write_callback_), write_result));
-      return;
+    // Rust has committed the chunk before we call into the wrapped socket.
+    // Reusing the scratch buffer for partial writes avoids copying on retries.
+    if (plan.offset == 0) {
+      DidPull(/*upload=*/true, plan.chunk_size, plan.space_available);
     }
-
-    if (!upload_buffer_.has_ready_data()) {
-      return;
+    auto chunk = base::MakeRefCounted<DrainableIOBuffer>(
+        inner_write_buffer_, static_cast<size_t>(plan.chunk_size));
+    if (plan.offset > 0) {
+      chunk->DidConsume(plan.offset);
     }
-
-    // More data ready. Throttle path is async; let MaybeDrainUploadBuffer
-    // handle it. Unlimited-throughput path can pull and write inline.
-    if (upload_throttle_) {
-      MaybeDrainUploadBuffer();
-      return;
-    }
-    // Cap the next pull at the front annotation's bytes_remaining (same
-    // reason as MaybeDrainUploadBuffer): never aggregate two callers'
-    // annotations into a single inner Write.
-    CHECK(!upload_annotations_.empty());
-    size_t max_pull = std::min(static_cast<size_t>(kInnerWriteBufferSize),
-                               upload_annotations_.front().bytes_remaining);
-    auto dest = inner_write_buffer_->span().first(max_pull);
-    int pulled = upload_buffer_.Pull(dest);
-    if (pulled == 0) {
-      return;
-    }
-    current_inner_write_annotation_ = ConsumeUploadAnnotationFront(pulled);
-    inner_write_pulled_ = pulled;
-    inner_write_offset_ = 0;
-    int rv = SubmitCurrentInnerWriteChunk();
+    int rv = wrapped_socket_->Write(
+        chunk.get(), plan.value,
+        base::BindOnce(&DelayedStreamSocket::OnInnerWriteComplete,
+                       weak_factory_.GetWeakPtr()),
+        NetworkTrafficAnnotationTag(
+            CreateMutableNetworkTrafficAnnotationTag(plan.annotation)));
     if (rv == ERR_IO_PENDING) {
       return;
     }
-    result = rv;
+    plan = pipeline_->finish_inner_write(
+        rv,
+        pending_write_callback_ && !pending_write_buffer_
+            ? pending_write_buffer_len_
+            : 0,
+        ERR_CONNECTION_CLOSED);
   }
 }
 
-void DelayedStreamSocket::OnUploadDataReady() {
-  if (!inner_write_pending_) {
-    MaybeDrainUploadBuffer();
-  }
+void DelayedStreamSocket::OnInnerWriteComplete(int result) {
+  RunUpload(pipeline_->finish_inner_write(
+      result,
+      pending_write_callback_ && !pending_write_buffer_
+          ? pending_write_buffer_len_
+          : 0,
+      ERR_CONNECTION_CLOSED));
 }
 
-void DelayedStreamSocket::OnUploadSpaceAvailable() {
-  // Buffer freed space; retry the stashed write.
-  if (!pending_write_callback_ || !has_stashed_write()) {
-    return;
-  }
-
-  auto data = pending_write_buffer_->span().first(
-      static_cast<size_t>(pending_write_buffer_len_));
-  int accepted = upload_buffer_.Push(data);
-  if (accepted == 0) {
-    return;  // Still full; wait for more draining.
-  }
-  // Queue the stashed write's annotation alongside the just-Push()ed bytes.
-  upload_annotations_.push_back(
-      {static_cast<size_t>(accepted), stashed_write_annotation_});
-
-  // Drain synchronously while keeping `pending_write_buffer_` non-null.
-  // HandleInnerWriteResult's success branch is gated on
-  // `!pending_write_buffer_`, so it will NOT consume our callback and
-  // mis-report a full-accept completion. Its error branch, however, does
-  // not check `pending_write_buffer_`, so a synchronous inner-write error
-  // during this drain still routes through `pending_write_callback_` and
-  // reports the failure to the original Write() caller.
-  MaybeDrainUploadBuffer();
-
-  if (!pending_write_callback_) {
-    // Sync drain hit an error and HandleInnerWriteResult already fired
-    // our callback with the error code; nothing more to do.
-    return;
-  }
-
-  // Drain completed (or went async) without error. Move state out and
-  // post the partial-accept completion. The freshly-pushed bytes will be
-  // throttled (and timed) during their actual drain to the OS socket;
-  // don't double-charge the throttle by re-timing the caller's completion
-  // here. Route through the WeakPtr-bound trampoline so Disconnect()/dtor
-  // cancels this pending completion per the Socket contract.
-  CompletionOnceCallback callback = std::move(pending_write_callback_);
+void DelayedStreamSocket::CompleteWrite(int result) {
   pending_write_buffer_ = nullptr;
   pending_write_buffer_len_ = 0;
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-      FROM_HERE, base::BindOnce(&DelayedStreamSocket::DispatchPendingCompletion,
-                                weak_factory_.GetWeakPtr(),
-                                /*keep_alive=*/scoped_refptr<IOBuffer>(),
-                                std::move(callback), accepted));
+      FROM_HERE,
+      base::BindOnce(&DelayedStreamSocket::DispatchPendingCompletion,
+                     weak_factory_.GetWeakPtr(), scoped_refptr<IOBuffer>(),
+                     std::move(pending_write_callback_), result));
+}
+
+void DelayedStreamSocket::OnUploadDataReady() {
+  MaybeDrainUploadBuffer();
+}
+
+void DelayedStreamSocket::OnUploadSpaceAvailable() {
+  if (!pending_write_callback_ || !pending_write_buffer_) {
+    return;
+  }
+  int accepted =
+      PushUpload(pending_write_buffer_.get(), pending_write_buffer_len_,
+                 stashed_write_annotation_.unique_id_hash_code);
+  if (accepted == 0) {
+    return;
+  }
+
+  // Keep the stashed buffer in place during the drain so a synchronous
+  // failure can complete this write, while a successful drain leaves its
+  // completion to this method.
+  MaybeDrainUploadBuffer();
+  if (pending_write_callback_) {
+    CompleteWrite(accepted);
+  }
 }
 
 // --- Passthrough methods ---
@@ -961,41 +646,22 @@ void DelayedStreamSocket::Disconnect() {
   connect_timer_.Stop();
   connect_pending_ = false;
 
-  download_buffer_.Reset();
-  upload_buffer_.Reset();
-  inner_read_pending_ = false;
+  download_timer_.Stop();
+  upload_timer_.Stop();
+  pipeline_->reset();
   processing_inner_read_ = false;
-  inner_read_eof_ = false;
-  inner_read_error_ = 0;
   pending_read_callback_.Reset();
   pending_read_buffer_ = nullptr;
   pending_read_buffer_len_ = 0;
   pending_read_if_ready_callback_.Reset();
-  // Cancel() is needed *in addition to* InvalidateWeakPtrs() below: the
-  // posted trampoline binds both a WeakPtr and the consumer's callback.
-  // InvalidateWeakPtrs() stops the trampoline from running, but the bound
-  // CompletionOnceCallback would still hold a (cancelled) reference until
-  // the closure's natural lifetime expires. Cancel() releases it now.
   pending_read_if_ready_dispatch_.Cancel();
-  pending_read_throttle_grant_ = 0;
-  download_throttle_pending_ = false;
-  // Cancel any in-flight throttle requests so a Disconnect-then-
-  // Connect cycle doesn't leave tokens charged against the shared
-  // throttle on behalf of a request whose completion we'll never honor.
   download_throttle_cancellation_ = BandwidthThrottle::CancellationHandle();
-  inner_write_pending_ = false;
-  inner_write_pulled_ = 0;
-  inner_write_offset_ = 0;
-  // Drop the queued/stashed annotations so a subsequent reconnect's first
-  // inner write does not inherit the previous session's tag.
-  current_inner_write_annotation_ = MutableNetworkTrafficAnnotationTag();
   stashed_write_annotation_ = MutableNetworkTrafficAnnotationTag();
-  upload_annotations_.clear();
   pending_write_callback_.Reset();
   pending_write_buffer_ = nullptr;
   pending_write_buffer_len_ = 0;
-  upload_throttle_pending_ = false;
   upload_throttle_cancellation_ = BandwidthThrottle::CancellationHandle();
+  upload_buffer_weak_factory_.InvalidateWeakPtrs();
 
   // Consumed by the next `Connect()` to reset `was_ever_used_`, matching
   // TCPClientSocket's `previously_disconnected_` pattern.
@@ -1018,10 +684,10 @@ bool DelayedStreamSocket::IsConnected() const {
   }
   // Per StreamSocket::IsConnected: "True is returned if the connection
   // was terminated, but there is unread data in the incoming buffer."
-  // The read-ahead sitting in `download_buffer_` counts as unread data,
+  // The read-ahead sitting in the download queue counts as unread data,
   // so keep reporting connected until it drains, even after the wrapped
   // socket has closed.
-  return wrapped_socket_->IsConnected() || !download_buffer_.empty();
+  return wrapped_socket_->IsConnected() || !pipeline_->download_empty();
 }
 
 bool DelayedStreamSocket::IsConnectedAndIdle() const {
@@ -1034,7 +700,7 @@ bool DelayedStreamSocket::IsConnectedAndIdle() const {
   // pending data on this StreamSocket; if we reported "idle" with those
   // bytes still sitting in our buffer a socket-pool reuse would deliver
   // stale data to the next transaction.
-  return wrapped_socket_->IsConnectedAndIdle() && download_buffer_.empty();
+  return wrapped_socket_->IsConnectedAndIdle() && pipeline_->download_empty();
 }
 
 int DelayedStreamSocket::GetPeerAddress(IPEndPoint* address) const {

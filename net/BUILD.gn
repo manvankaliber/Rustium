@@ -607,6 +607,30 @@ rust_static_library("upload_readers_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("delayed_datagram_socket_rust") {
+  crate_root = "socket/delayed_datagram_socket.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("delayed_stream_socket_rust") {
+  crate_root = "socket/delayed_stream_socket.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("websocket_protocol_rust") {
+  crate_root = "websockets/websocket_protocol.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2194,6 +2218,8 @@ component("net") {
     ":cookie_storage_family_rust",
     ":cronet_buildflags",
     ":data_url_parser_rust",
+    ":delayed_datagram_socket_rust",
+    ":delayed_stream_socket_rust",
     ":disk_index_policy_rust",
     ":disk_simple_index_rust",
     ":factory_job_policy_rust",
@@ -2272,6 +2298,7 @@ component("net") {
     ":websocket_extension_rust",
     ":websocket_frame_rust",
     ":websocket_negotiation_rust",
+    ":websocket_protocol_rust",
     "//components/network_time/time_tracker",
     "//components/unexportable_keys",
     "//net/http:transport_security_state_generated_files",
