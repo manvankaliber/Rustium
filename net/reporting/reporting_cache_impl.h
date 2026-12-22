@@ -193,6 +193,9 @@ class ReportingCacheImpl : public ReportingCache {
 
   ReportSet::const_iterator FindReportToEvict() const;
 
+  std::vector<raw_ptr<const ReportingReport, VectorExperimental>>
+  GetReportsToDeliverImpl(const base::UnguessableToken* reporting_source);
+
   // Consistency-checks the entire data structure of clients, groups, and
   // endpoints, if DCHECK is on. The cached clients should pass this consistency
   // check after completely parsing a header (i.e. not after the intermediate
@@ -290,15 +293,12 @@ class ReportingCacheImpl : public ReportingCache {
   // Removes the endpoint group at the given iterator (which must exist in the
   // cache). Also takes iterator to the client to avoid repeated lookups. May
   // cause the client to be removed if it becomes empty, which would
-  // invalidate |client_it|. If |num_endpoints_removed| is not null, then
-  // |*num_endpoints_removed| is incremented by the number of endpoints
-  // removed.
+  // invalidate |client_it|.
   // Returns the iterator following the endpoint group removed, or std::nullopt
   // if |client_it| was invalidated.
   std::optional<EndpointGroupMap::iterator> RemoveEndpointGroupInternal(
       ClientMap::iterator client_it,
-      EndpointGroupMap::iterator group_it,
-      size_t* num_endpoints_removed = nullptr);
+      EndpointGroupMap::iterator group_it);
 
   // Removes the client at the given iterator (which must exist in the cache),
   // along with all of its endpoint groups and endpoints. Invalidates
@@ -314,7 +314,7 @@ class ReportingCacheImpl : public ReportingCache {
   // stalest group (which has not been accessed for a delivery in the longest
   // time) with the most endpoints, and evict the least important endpoints from
   // that group.
-  // To evict globally: Find the stalest client with the most endpoints and do
+  // To evict globally: Find the stalest client and do
   // the above.
   void EnforcePerClientAndGlobalEndpointLimits(ClientMap::iterator client_it);
 
@@ -324,19 +324,6 @@ class ReportingCacheImpl : public ReportingCache {
   // evicts the least important endpoints from it.
   void EvictEndpointsFromClient(ClientMap::iterator client_it,
                                 size_t endpoints_to_evict);
-
-  // Evicts the least important endpoint from a group (the endpoint with lowest
-  // priority and lowest weight). May cause the group and/or client to be
-  // deleted and the iterators invalidated.
-  void EvictEndpointFromGroup(ClientMap::iterator client_it,
-                              EndpointGroupMap::iterator group_it);
-
-  // Removes all expired or stale groups from the given client. May delete the
-  // client and invalidate |client_it| if it becomes empty.
-  // Increments |*num_endpoints_removed| by the number of endpoints removed.
-  // Returns true if |client_it| was invalidated.
-  bool RemoveExpiredOrStaleGroups(ClientMap::iterator client_it,
-                                  size_t* num_endpoints_removed);
 
   // Adds/removes (if it exists) |endpoint_it| from |endpoint_its_by_url_|.
   void AddEndpointItToIndex(EndpointMap::iterator endpoint_it);

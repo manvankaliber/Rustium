@@ -591,6 +591,22 @@ rust_static_library("simple_entry_impl_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("reporting_cache_impl_rust") {
+  crate_root = "reporting/reporting_cache_impl.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("upload_readers_rust") {
+  crate_root = "base/upload_readers.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2228,6 +2244,7 @@ component("net") {
     ":quality_parameters_rust",
     ":redirect_policy_rust",
     ":referrer_policy_parser",
+    ":reporting_cache_impl_rust",
     ":reporting_delivery_agent_rust",
     ":reporting_endpoint_manager_rust",
     ":reporting_header_parser_rust",
@@ -2248,6 +2265,7 @@ component("net") {
     ":transport_client_socket_pool_idle_rust",
     ":retained_request_order_rust",
     ":transport_client_socket_pool_scheduling_rust",
+    ":upload_readers_rust",
     ":web_socket_server_frames_rust",
     ":websocket_assembly_rust",
     ":websocket_compression_rust",

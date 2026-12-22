@@ -5,6 +5,7 @@
 #include "net/reporting/reporting_cache_impl.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -17,9 +18,34 @@
 #include "net/base/network_anonymization_key.h"
 #include "net/base/url_util.h"
 #include "net/log/net_log.h"
+#include "net/reporting/reporting_cache_impl.rs.h"
 #include "net/reporting/reporting_target_type.h"
 
 namespace net {
+
+namespace {
+
+using reporting_cache_impl::ReportEvent;
+using reporting_cache_impl::ReportStatus;
+
+static_assert(static_cast<uint8_t>(ReportingReport::Status::QUEUED) ==
+              static_cast<uint8_t>(ReportStatus::Queued));
+static_assert(static_cast<uint8_t>(ReportingReport::Status::PENDING) ==
+              static_cast<uint8_t>(ReportStatus::Pending));
+static_assert(static_cast<uint8_t>(ReportingReport::Status::DOOMED) ==
+              static_cast<uint8_t>(ReportStatus::Doomed));
+static_assert(static_cast<uint8_t>(ReportingReport::Status::SUCCESS) ==
+              static_cast<uint8_t>(ReportStatus::Success));
+
+reporting_cache_impl::ReportTransition GetReportTransition(
+    ReportingReport::Status status,
+    ReportEvent event,
+    bool delivery_success = false) {
+  return reporting_cache_impl::report_transition(
+      static_cast<ReportStatus>(status), event, delivery_success);
+}
+
+}  // namespace
 
 ReportingCacheImpl::ReportingCacheImpl(ReportingContext* context)
     : context_(context) {
@@ -134,30 +160,32 @@ base::Value ReportingCacheImpl::GetReportsAsValue() const {
 
 std::vector<raw_ptr<const ReportingReport, VectorExperimental>>
 ReportingCacheImpl::GetReportsToDeliver() {
-  std::vector<raw_ptr<const ReportingReport, VectorExperimental>> reports_out;
-  for (const auto& report : reports_) {
-    if (report->IsUploadPending())
-      continue;
-    report->status = ReportingReport::Status::PENDING;
-    context_->NotifyReportUpdated(report.get());
-    reports_out.push_back(report.get());
-  }
-  return reports_out;
+  return GetReportsToDeliverImpl(nullptr);
 }
 
 std::vector<raw_ptr<const ReportingReport, VectorExperimental>>
 ReportingCacheImpl::GetReportsToDeliverForSource(
     const base::UnguessableToken& reporting_source) {
   DCHECK(!reporting_source.is_empty());
+  return GetReportsToDeliverImpl(&reporting_source);
+}
+
+std::vector<raw_ptr<const ReportingReport, VectorExperimental>>
+ReportingCacheImpl::GetReportsToDeliverImpl(
+    const base::UnguessableToken* reporting_source) {
   std::vector<raw_ptr<const ReportingReport, VectorExperimental>> reports_out;
   for (const auto& report : reports_) {
-    if (report->reporting_source == reporting_source) {
-      if (report->IsUploadPending())
-        continue;
-      report->status = ReportingReport::Status::PENDING;
-      context_->NotifyReportUpdated(report.get());
-      reports_out.push_back(report.get());
+    if (reporting_source && report->reporting_source != *reporting_source) {
+      continue;
     }
+    const auto transition =
+        GetReportTransition(report->status, ReportEvent::BeginDelivery);
+    if (!transition.notify) {
+      continue;
+    }
+    report->status = static_cast<ReportingReport::Status>(transition.status);
+    context_->NotifyReportUpdated(report.get());
+    reports_out.push_back(report.get());
   }
   return reports_out;
 }
@@ -168,12 +196,14 @@ void ReportingCacheImpl::ClearReportsPending(
   for (const ReportingReport* report : reports) {
     auto it = reports_.find(report);
     CHECK(it != reports_.end());
-    if (it->get()->status == ReportingReport::Status::DOOMED ||
-        it->get()->status == ReportingReport::Status::SUCCESS) {
+    const auto transition =
+        GetReportTransition(it->get()->status, ReportEvent::ClearPending);
+    if (transition.erase) {
       reports_.erase(it);
     } else {
       DCHECK_EQ(ReportingReport::Status::PENDING, it->get()->status);
-      it->get()->status = ReportingReport::Status::QUEUED;
+      it->get()->status =
+          static_cast<ReportingReport::Status>(transition.status);
       context_->NotifyReportUpdated(it->get());
     }
   }
@@ -249,22 +279,25 @@ ReportingEndpoint::Statistics* ReportingCacheImpl::GetEndpointStats(
     // The reporting source may have been removed while the upload was in
     // progress. In that case, we no longer care about the stats for the
     // endpoint associated with the destroyed reporting source.
-    if (document_endpoints_source_it == document_endpoints_.end())
+    if (document_endpoints_source_it == document_endpoints_.end()) {
       return nullptr;
+    }
     const auto document_endpoint_it =
         std::ranges::find(document_endpoints_source_it->second, group_key,
                           &ReportingEndpoint::group_key);
     // The endpoint may have been removed while the upload was in progress. In
     // that case, we no longer care about the stats for the removed endpoint.
-    if (document_endpoint_it == document_endpoints_source_it->second.end())
+    if (document_endpoint_it == document_endpoints_source_it->second.end()) {
       return nullptr;
+    }
     return &document_endpoint_it->stats;
   } else {
     EndpointMap::iterator endpoint_it = FindEndpointIt(group_key, url);
     // The endpoint may have been removed while the upload was in progress. In
     // that case, we no longer care about the stats for the removed endpoint.
-    if (endpoint_it == endpoints_.end())
+    if (endpoint_it == endpoints_.end()) {
       return nullptr;
+    }
     return &endpoint_it->second.stats;
   }
 }
@@ -275,8 +308,9 @@ void ReportingCacheImpl::IncrementEndpointDeliveries(
     int reports_delivered,
     bool successful) {
   ReportingEndpoint::Statistics* stats = GetEndpointStats(group_key, url);
-  if (!stats)
+  if (!stats) {
     return;
+  }
 
   ++stats->attempted_uploads;
   stats->attempted_reports += reports_delivered;
@@ -311,26 +345,15 @@ void ReportingCacheImpl::RemoveReports(
     auto it = reports_.find(report);
     CHECK(it != reports_.end());
 
-    switch (it->get()->status) {
-      case ReportingReport::Status::DOOMED:
-        if (delivery_success) {
-          it->get()->status = ReportingReport::Status::SUCCESS;
-          context_->NotifyReportUpdated(it->get());
-        }
-        break;
-      case ReportingReport::Status::PENDING:
-        it->get()->status = delivery_success ? ReportingReport::Status::SUCCESS
-                                             : ReportingReport::Status::DOOMED;
-        context_->NotifyReportUpdated(it->get());
-        break;
-      case ReportingReport::Status::QUEUED:
-        it->get()->status = delivery_success ? ReportingReport::Status::SUCCESS
-                                             : ReportingReport::Status::DOOMED;
-        context_->NotifyReportUpdated(it->get());
-        reports_.erase(it);
-        break;
-      case ReportingReport::Status::SUCCESS:
-        break;
+    const auto transition = GetReportTransition(
+        it->get()->status, ReportEvent::Remove, delivery_success);
+    if (transition.notify) {
+      it->get()->status =
+          static_cast<ReportingReport::Status>(transition.status);
+      context_->NotifyReportUpdated(it->get());
+    }
+    if (transition.erase) {
+      reports_.erase(it);
     }
   }
   context_->NotifyCachedReportsUpdated();
@@ -351,8 +374,9 @@ size_t ReportingCacheImpl::GetReportCountWithStatusForTesting(
     ReportingReport::Status status) const {
   size_t count = 0;
   for (const auto& report : reports_) {
-    if (report->status == status)
+    if (report->status == status) {
       ++count;
+    }
   }
   return count;
 }
@@ -497,8 +521,9 @@ void ReportingCacheImpl::RemoveClient(
   ConsistencyCheckClients();
   ClientMap::iterator client_it =
       FindClientIt(network_anonymization_key, origin);
-  if (client_it == clients_.end())
+  if (client_it == clients_.end()) {
     return;
+  }
   RemoveClientInternal(client_it);
   ConsistencyCheckClients();
   context_->NotifyCachedClientsUpdated();
@@ -540,8 +565,9 @@ void ReportingCacheImpl::RemoveEndpointGroup(
     const ReportingEndpointGroupKey& group_key) {
   ConsistencyCheckClients();
   EndpointGroupMap::iterator group_it = FindEndpointGroupIt(group_key);
-  if (group_it == endpoint_groups_.end())
+  if (group_it == endpoint_groups_.end()) {
     return;
+  }
   ClientMap::iterator client_it = FindClientIt(group_key);
   CHECK(client_it != clients_.end());
 
@@ -554,8 +580,9 @@ void ReportingCacheImpl::RemoveEndpointsForUrl(const GURL& url) {
   ConsistencyCheckClients();
 
   auto url_range = endpoint_its_by_url_.equal_range(url);
-  if (url_range.first == url_range.second)
+  if (url_range.first == url_range.second) {
     return;
+  }
 
   // Make a copy of the EndpointMap::iterators matching |url|, to avoid deleting
   // while iterating
@@ -748,10 +775,13 @@ ReportingCacheImpl::GetCandidateEndpointsForDelivery(
       group_key.network_anonymization_key, group_key.origin.value(),
       group_key.group_name, group_key.target_type);
 
-  // Look for an exact origin match for |origin| and |group|.
+  // Check the exact match before looking up wildcard groups.
   EndpointGroupMap::iterator group_it =
       FindEndpointGroupIt(v0_lookup_group_key);
-  if (group_it != endpoint_groups_.end() && group_it->second.expires > now) {
+  const int64_t now_us = now.since_origin().InMicroseconds();
+  if (group_it != endpoint_groups_.end() &&
+      reporting_cache_impl::is_delivery_group_usable(
+          group_it->second.expires.since_origin().InMicroseconds(), now_us)) {
     ClientMap::iterator client_it = FindClientIt(v0_lookup_group_key);
     MarkEndpointGroupAndClientUsed(client_it, group_it, now);
     ConsistencyCheckClients();
@@ -759,43 +789,55 @@ ReportingCacheImpl::GetCandidateEndpointsForDelivery(
     return GetEndpointsInGroup(group_it->first);
   }
 
-  // If no endpoints were found for an exact match, look for superdomain matches
+  // Keep the native host, NAK, and origin lookup order. Rust selects the
+  // first qualifying group from that ordered list.
   // TODO(chlily): Limit the number of labels to go through when looking for a
   // superdomain match.
-  // V0 endpoints should have an origin.
   DCHECK(v0_lookup_group_key.origin.has_value());
-  std::string domain = v0_lookup_group_key.origin.value().host();
-  while (!domain.empty()) {
+  std::vector<reporting_cache_impl::DeliveryGroup> groups;
+  std::vector<std::pair<ClientMap::iterator, EndpointGroupMap::iterator>>
+      group_its;
+  for (std::string domain = v0_lookup_group_key.origin.value().host();
+       !domain.empty(); domain = GetSuperdomain(domain)) {
     const auto domain_range = clients_.equal_range(domain);
     for (auto client_it = domain_range.first; client_it != domain_range.second;
          ++client_it) {
-      // Client for a superdomain of |origin|
       const Client& client = client_it->second;
       if (client.network_anonymization_key !=
           v0_lookup_group_key.network_anonymization_key) {
         continue;
       }
-      ReportingEndpointGroupKey superdomain_lookup_group_key(
+      ReportingEndpointGroupKey lookup_key(
           v0_lookup_group_key.network_anonymization_key, client.origin,
           v0_lookup_group_key.group_name, v0_lookup_group_key.target_type);
-      group_it = FindEndpointGroupIt(superdomain_lookup_group_key);
-
-      if (group_it == endpoint_groups_.end())
+      group_it = FindEndpointGroupIt(lookup_key);
+      if (group_it == endpoint_groups_.end()) {
         continue;
-
-      const CachedReportingEndpointGroup& endpoint_group = group_it->second;
-      // Check if the group is valid (unexpired and includes subdomains).
-      if (endpoint_group.include_subdomains == OriginSubdomains::INCLUDE &&
-          endpoint_group.expires > now) {
-        MarkEndpointGroupAndClientUsed(client_it, group_it, now);
-        ConsistencyCheckClients();
-        context_->NotifyCachedClientsUpdated();
-        return GetEndpointsInGroup(superdomain_lookup_group_key);
       }
+      const auto& group = group_it->second;
+      groups.push_back({group.expires.since_origin().InMicroseconds(),
+                        group.include_subdomains == OriginSubdomains::INCLUDE});
+      group_its.emplace_back(client_it, group_it);
     }
-    domain = GetSuperdomain(domain);
   }
-  return std::vector<ReportingEndpoint>();
+
+  if (groups.empty()) {
+    return {};
+  }
+  const size_t selected = reporting_cache_impl::select_subdomain_group(
+      rust::Slice<const reporting_cache_impl::DeliveryGroup>(groups.data(),
+                                                             groups.size()),
+      now_us);
+  if (selected == groups.size()) {
+    return {};
+  }
+
+  const auto [client_it, selected_group_it] = group_its[selected];
+  const ReportingEndpointGroupKey selected_key = selected_group_it->first;
+  MarkEndpointGroupAndClientUsed(client_it, selected_group_it, now);
+  ConsistencyCheckClients();
+  context_->NotifyCachedClientsUpdated();
+  return GetEndpointsInGroup(selected_key);
 }
 
 base::Value ReportingCacheImpl::GetClientsAsValue() const {
@@ -813,8 +855,9 @@ size_t ReportingCacheImpl::GetEndpointCount() const {
 }
 
 void ReportingCacheImpl::Flush() {
-  if (context_->IsClientDataPersisted())
+  if (context_->IsClientDataPersisted()) {
     store()->Flush();
+  }
 }
 
 ReportingEndpoint ReportingCacheImpl::GetV1EndpointForTesting(
@@ -824,8 +867,9 @@ ReportingEndpoint ReportingCacheImpl::GetV1EndpointForTesting(
   const auto it = document_endpoints_.find(reporting_source);
   if (it != document_endpoints_.end()) {
     for (const ReportingEndpoint& endpoint : it->second) {
-      if (endpoint_name == endpoint.group_key.group_name)
+      if (endpoint_name == endpoint.group_key.group_name) {
         return endpoint;
+      }
     }
   }
   return ReportingEndpoint();
@@ -837,8 +881,9 @@ ReportingEndpoint ReportingCacheImpl::GetEndpointForTesting(
   ConsistencyCheckClients();
   for (const auto& group_key_and_endpoint : endpoints_) {
     const ReportingEndpoint& endpoint = group_key_and_endpoint.second;
-    if (endpoint.group_key == group_key && endpoint.info.url == url)
+    if (endpoint.group_key == group_key && endpoint.info.url == url) {
       return endpoint;
+    }
   }
   return ReportingEndpoint();
 }
@@ -852,8 +897,9 @@ bool ReportingCacheImpl::EndpointGroupExistsForTesting(
     const CachedReportingEndpointGroup& endpoint_group = key_and_group.second;
     if (endpoint_group.group_key == group_key &&
         endpoint_group.include_subdomains == include_subdomains) {
-      if (expires != base::Time())
+      if (expires != base::Time()) {
         return endpoint_group.expires == expires;
+      }
       return true;
     }
   }
@@ -1036,19 +1082,16 @@ ReportingCacheImpl::Client::~Client() = default;
 
 ReportingCacheImpl::ReportSet::const_iterator
 ReportingCacheImpl::FindReportToEvict() const {
-  ReportSet::const_iterator to_evict = reports_.end();
-
-  for (auto it = reports_.begin(); it != reports_.end(); ++it) {
-    // Don't evict pending or doomed reports.
-    if (it->get()->IsUploadPending())
-      continue;
-    if (to_evict == reports_.end() ||
-        it->get()->queued < to_evict->get()->queued) {
-      to_evict = it;
-    }
+  std::vector<reporting_cache_impl::ReportEvictionCandidate> candidates;
+  candidates.reserve(reports_.size());
+  for (const auto& report : reports_) {
+    candidates.push_back({report->queued.since_origin().InMicroseconds(),
+                          report->IsUploadPending()});
   }
-
-  return to_evict;
+  const size_t selected = reporting_cache_impl::select_report_to_evict(
+      rust::Slice<const reporting_cache_impl::ReportEvictionCandidate>(
+          candidates.data(), candidates.size()));
+  return reports_.begin() + selected;
 }
 
 void ReportingCacheImpl::ConsistencyCheckClients() const {
@@ -1221,8 +1264,9 @@ ReportingCacheImpl::EndpointMap::iterator ReportingCacheImpl::FindEndpointIt(
     const GURL& url) {
   const auto group_range = endpoints_.equal_range(group_key);
   for (auto it = group_range.first; it != group_range.second; ++it) {
-    if (it->second.info.url == url)
+    if (it->second.info.url == url) {
       return it;
+    }
   }
   return endpoints_.end();
 }
@@ -1257,8 +1301,9 @@ void ReportingCacheImpl::AddOrUpdateEndpointGroup(
 
   // Add a new endpoint group for this origin and group name.
   if (group_it == endpoint_groups_.end()) {
-    if (context_->IsClientDataPersisted())
+    if (context_->IsClientDataPersisted()) {
       store()->AddReportingEndpointGroup(new_group);
+    }
 
     endpoint_groups_.emplace(new_group.group_key, std::move(new_group));
     return;
@@ -1270,8 +1315,9 @@ void ReportingCacheImpl::AddOrUpdateEndpointGroup(
   old_group.expires = new_group.expires;
   old_group.last_used = new_group.last_used;
 
-  if (context_->IsClientDataPersisted())
+  if (context_->IsClientDataPersisted()) {
     store()->UpdateReportingEndpointGroupDetails(new_group);
+  }
 
   // Note: ConsistencyCheckClients() may fail here because we have not yet
   // added/updated the Client yet.
@@ -1283,8 +1329,9 @@ void ReportingCacheImpl::AddOrUpdateEndpoint(ReportingEndpoint new_endpoint) {
 
   // Add a new endpoint for this origin, group, and url.
   if (endpoint_it == endpoints_.end()) {
-    if (context_->IsClientDataPersisted())
+    if (context_->IsClientDataPersisted()) {
       store()->AddReportingEndpoint(new_endpoint);
+    }
 
     endpoint_it =
         endpoints_.emplace(new_endpoint.group_key, std::move(new_endpoint));
@@ -1292,8 +1339,9 @@ void ReportingCacheImpl::AddOrUpdateEndpoint(ReportingEndpoint new_endpoint) {
 
     // If the client already exists, update its endpoint count.
     ClientMap::iterator client_it = FindClientIt(endpoint_it->second.group_key);
-    if (client_it != clients_.end())
+    if (client_it != clients_.end()) {
       ++client_it->second.endpoint_count;
+    }
     return;
   }
 
@@ -1303,8 +1351,9 @@ void ReportingCacheImpl::AddOrUpdateEndpoint(ReportingEndpoint new_endpoint) {
   old_endpoint.info.weight = new_endpoint.info.weight;
   // |old_endpoint.stats| stays the same.
 
-  if (context_->IsClientDataPersisted())
+  if (context_->IsClientDataPersisted()) {
     store()->UpdateReportingEndpointDetails(new_endpoint);
+  }
 
   // Note: ConsistencyCheckClients() may fail here because we have not yet
   // added/updated the Client yet.
@@ -1314,16 +1363,18 @@ void ReportingCacheImpl::RemoveEndpointsInGroupOtherThan(
     const ReportingEndpointGroupKey& group_key,
     const std::set<GURL>& endpoints_to_keep_urls) {
   EndpointGroupMap::iterator group_it = FindEndpointGroupIt(group_key);
-  if (group_it == endpoint_groups_.end())
+  if (group_it == endpoint_groups_.end()) {
     return;
+  }
   ClientMap::iterator client_it = FindClientIt(group_key);
   // Normally a group would not exist without a client for that origin, but
   // this can actually happen during header parsing if a header for an origin
   // without a pre-existing configuration erroneously contains multiple groups
   // with the same name. In that case, we assume here that they meant to set all
   // of those same-name groups as one group, so we don't remove anything.
-  if (client_it == clients_.end())
+  if (client_it == clients_.end()) {
     return;
+  }
 
   const auto group_range = endpoints_.equal_range(group_key);
   for (auto it = group_range.first; it != group_range.second;) {
@@ -1336,8 +1387,9 @@ void ReportingCacheImpl::RemoveEndpointsInGroupOtherThan(
     // if we are processing the last remaining endpoint in the group.
     std::optional<EndpointMap::iterator> next_it =
         RemoveEndpointInternal(client_it, group_it, it);
-    if (!next_it.has_value())
+    if (!next_it.has_value()) {
       return;
+    }
     it = next_it.value();
   }
 }
@@ -1348,8 +1400,9 @@ void ReportingCacheImpl::RemoveEndpointGroupsForClientOtherThan(
     const std::set<std::string>& groups_to_keep_names) {
   ClientMap::iterator client_it =
       FindClientIt(network_anonymization_key, origin);
-  if (client_it == clients_.end())
+  if (client_it == clients_.end()) {
     return;
+  }
 
   std::set<std::string>& old_group_names =
       client_it->second.endpoint_group_names;
@@ -1388,8 +1441,9 @@ void ReportingCacheImpl::MarkEndpointGroupAndClientUsed(
     base::Time now) {
   group_it->second.last_used = now;
   client_it->second.last_used = now;
-  if (context_->IsClientDataPersisted())
+  if (context_->IsClientDataPersisted()) {
     store()->UpdateReportingEndpointGroupAccessTime(group_it->second);
+  }
 }
 
 std::optional<ReportingCacheImpl::EndpointMap::iterator>
@@ -1414,16 +1468,16 @@ ReportingCacheImpl::RemoveEndpointInternal(ClientMap::iterator client_it,
   DCHECK_GT(client_it->second.endpoint_count, 1u);
   RemoveEndpointItFromIndex(endpoint_it);
   --client_it->second.endpoint_count;
-  if (context_->IsClientDataPersisted())
+  if (context_->IsClientDataPersisted()) {
     store()->DeleteReportingEndpoint(endpoint_it->second);
+  }
   return endpoints_.erase(endpoint_it);
 }
 
 std::optional<ReportingCacheImpl::EndpointGroupMap::iterator>
 ReportingCacheImpl::RemoveEndpointGroupInternal(
     ClientMap::iterator client_it,
-    EndpointGroupMap::iterator group_it,
-    size_t* num_endpoints_removed) {
+    EndpointGroupMap::iterator group_it) {
   CHECK(client_it != clients_.end());
   CHECK(group_it != endpoint_groups_.end());
   const ReportingEndpointGroupKey& group_key = group_it->first;
@@ -1433,11 +1487,10 @@ ReportingCacheImpl::RemoveEndpointGroupInternal(
   size_t endpoints_removed =
       std::distance(group_range.first, group_range.second);
   DCHECK_GT(endpoints_removed, 0u);
-  if (num_endpoints_removed)
-    *num_endpoints_removed += endpoints_removed;
   for (auto it = group_range.first; it != group_range.second; ++it) {
-    if (context_->IsClientDataPersisted())
+    if (context_->IsClientDataPersisted()) {
       store()->DeleteReportingEndpoint(it->second);
+    }
 
     RemoveEndpointItFromIndex(it);
   }
@@ -1452,8 +1505,9 @@ ReportingCacheImpl::RemoveEndpointGroupInternal(
       client.endpoint_group_names.erase(group_key.group_name);
   DCHECK_EQ(1u, erased_from_client);
 
-  if (context_->IsClientDataPersisted())
+  if (context_->IsClientDataPersisted()) {
     store()->DeleteReportingEndpointGroup(group_it->second);
+  }
 
   EndpointGroupMap::iterator rv = endpoint_groups_.erase(group_it);
 
@@ -1479,14 +1533,16 @@ ReportingCacheImpl::RemoveClientInternal(ClientMap::iterator client_it) {
                                         client.origin, group_name,
                                         ReportingTargetType::kDeveloper);
     EndpointGroupMap::iterator group_it = FindEndpointGroupIt(group_key);
-    if (context_->IsClientDataPersisted())
+    if (context_->IsClientDataPersisted()) {
       store()->DeleteReportingEndpointGroup(group_it->second);
+    }
     endpoint_groups_.erase(group_it);
 
     const auto group_range = endpoints_.equal_range(group_key);
     for (auto it = group_range.first; it != group_range.second; ++it) {
-      if (context_->IsClientDataPersisted())
+      if (context_->IsClientDataPersisted()) {
         store()->DeleteReportingEndpoint(it->second);
+      }
 
       RemoveEndpointItFromIndex(it);
     }
@@ -1499,35 +1555,37 @@ ReportingCacheImpl::RemoveClientInternal(ClientMap::iterator client_it) {
 void ReportingCacheImpl::EnforcePerClientAndGlobalEndpointLimits(
     ClientMap::iterator client_it) {
   CHECK(client_it != clients_.end());
-  size_t client_endpoint_count = client_it->second.endpoint_count;
-  // TODO(chlily): This is actually a limit on the endpoints for a given client
-  // (for a NAK, origin pair). Rename this.
-  size_t max_endpoints_per_origin = context_->policy().max_endpoints_per_origin;
-  if (client_endpoint_count > max_endpoints_per_origin) {
-    EvictEndpointsFromClient(client_it,
-                             client_endpoint_count - max_endpoints_per_origin);
+  const size_t client_endpoint_count = client_it->second.endpoint_count;
+  const size_t client_limit = context_->policy().max_endpoints_per_origin;
+  if (client_endpoint_count > client_limit) {
+    EvictEndpointsFromClient(client_it, client_endpoint_count - client_limit);
   }
 
-  size_t max_endpoint_count = context_->policy().max_endpoint_count;
-  while (GetEndpointCount() > max_endpoint_count) {
-    // Find the stalest client (arbitrarily pick the first one if there are
-    // multiple).
-    ClientMap::iterator to_evict = clients_.end();
-    for (auto it = clients_.begin(); it != clients_.end(); ++it) {
-      const Client& client = it->second;
-      if (to_evict == clients_.end() ||
-          client.last_used < to_evict->second.last_used) {
-        to_evict = it;
-      }
-    }
-
-    CHECK(to_evict != clients_.end());
-
-    // Evict endpoints from the chosen client.
-    size_t num_to_evict = GetEndpointCount() - max_endpoint_count;
-    EvictEndpointsFromClient(
-        to_evict, std::min(to_evict->second.endpoint_count, num_to_evict));
+  const size_t endpoint_count = GetEndpointCount();
+  const size_t global_limit = context_->policy().max_endpoint_count;
+  if (endpoint_count <= global_limit) {
+    return;
   }
+
+  std::vector<ClientMap::iterator> client_its;
+  std::vector<reporting_cache_impl::ClientEvictionCandidate> candidates;
+  client_its.reserve(clients_.size());
+  candidates.reserve(clients_.size());
+  for (auto it = clients_.begin(); it != clients_.end(); ++it) {
+    client_its.push_back(it);
+    candidates.push_back({it->second.last_used.since_origin().InMicroseconds(),
+                          it->second.endpoint_count});
+  }
+
+  // Whole-client evictions leave other clients' map iterators valid.
+  const auto plan = reporting_cache_impl::plan_global_eviction(
+      rust::Slice<const reporting_cache_impl::ClientEvictionCandidate>(
+          candidates.data(), candidates.size()),
+      endpoint_count, global_limit);
+  for (const auto& eviction : plan) {
+    EvictEndpointsFromClient(client_its[eviction.client], eviction.count);
+  }
+  CHECK_LE(GetEndpointCount(), global_limit);
 }
 
 void ReportingCacheImpl::EvictEndpointsFromClient(ClientMap::iterator client_it,
@@ -1535,111 +1593,60 @@ void ReportingCacheImpl::EvictEndpointsFromClient(ClientMap::iterator client_it,
   DCHECK_GT(endpoints_to_evict, 0u);
   CHECK(client_it != clients_.end());
   const Client& client = client_it->second;
-  // Cache this value as |client| may be deleted.
-  size_t client_endpoint_count = client.endpoint_count;
-  const NetworkAnonymizationKey& network_anonymization_key =
-      client.network_anonymization_key;
-  const url::Origin& origin = client.origin;
-
-  DCHECK_GE(client_endpoint_count, endpoints_to_evict);
-  if (endpoints_to_evict == client_endpoint_count) {
+  DCHECK_GE(client.endpoint_count, endpoints_to_evict);
+  // Whole-client removal deletes persisted groups before their endpoints.
+  if (endpoints_to_evict == client.endpoint_count) {
     RemoveClientInternal(client_it);
     return;
   }
 
-  size_t endpoints_removed = 0;
-  bool client_deleted =
-      RemoveExpiredOrStaleGroups(client_it, &endpoints_removed);
-  // If we deleted the whole client, there is nothing left to do.
-  if (client_deleted) {
-    DCHECK_EQ(endpoints_removed, client_endpoint_count);
-    return;
-  }
-
-  DCHECK(!client.endpoint_group_names.empty());
-
-  while (endpoints_removed < endpoints_to_evict) {
-    DCHECK_GT(client_it->second.endpoint_count, 0u);
-    // Find the stalest group with the most endpoints.
-    EndpointGroupMap::iterator stalest_group_it = endpoint_groups_.end();
-    size_t stalest_group_endpoint_count = 0;
-    for (const std::string& group_name : client.endpoint_group_names) {
-      // The target_type is set to kDeveloper because enterprise endpoints
-      // follow a different path.
-      ReportingEndpointGroupKey group_key(network_anonymization_key, origin,
-                                          group_name,
-                                          ReportingTargetType::kDeveloper);
-      EndpointGroupMap::iterator group_it = FindEndpointGroupIt(group_key);
-      size_t group_endpoint_count = GetEndpointCountInGroup(group_key);
-
-      const CachedReportingEndpointGroup& group = group_it->second;
-      if (stalest_group_it == endpoint_groups_.end() ||
-          group.last_used < stalest_group_it->second.last_used ||
-          (group.last_used == stalest_group_it->second.last_used &&
-           group_endpoint_count > stalest_group_endpoint_count)) {
-        stalest_group_it = group_it;
-        stalest_group_endpoint_count = group_endpoint_count;
-      }
-    }
-    CHECK(stalest_group_it != endpoint_groups_.end());
-
-    // Evict the least important (lowest priority, lowest weight) endpoint.
-    EvictEndpointFromGroup(client_it, stalest_group_it);
-    ++endpoints_removed;
-  }
-}
-
-void ReportingCacheImpl::EvictEndpointFromGroup(
-    ClientMap::iterator client_it,
-    EndpointGroupMap::iterator group_it) {
-  const ReportingEndpointGroupKey& group_key = group_it->first;
-  const auto group_range = endpoints_.equal_range(group_key);
-  EndpointMap::iterator endpoint_to_evict_it = endpoints_.end();
-  for (auto it = group_range.first; it != group_range.second; ++it) {
-    const ReportingEndpoint& endpoint = it->second;
-    if (endpoint_to_evict_it == endpoints_.end() ||
-        // Lower priority = higher numerical value of |priority|.
-        endpoint.info.priority > endpoint_to_evict_it->second.info.priority ||
-        (endpoint.info.priority == endpoint_to_evict_it->second.info.priority &&
-         endpoint.info.weight < endpoint_to_evict_it->second.info.weight)) {
-      endpoint_to_evict_it = it;
-    }
-  }
-  CHECK(endpoint_to_evict_it != endpoints_.end());
-
-  RemoveEndpointInternal(client_it, group_it, endpoint_to_evict_it);
-}
-
-bool ReportingCacheImpl::RemoveExpiredOrStaleGroups(
-    ClientMap::iterator client_it,
-    size_t* num_endpoints_removed) {
-  base::Time now = clock().Now();
-  // Make a copy of this because |client_it| may be invalidated.
-  std::set<std::string> groups_in_client_names(
-      client_it->second.endpoint_group_names);
-
-  for (const std::string& group_name : groups_in_client_names) {
-    // The target_type is set to kDeveloper because enterprise endpoints
-    // follow a different path.
-    EndpointGroupMap::iterator group_it = FindEndpointGroupIt(
-        ReportingEndpointGroupKey(client_it->second.network_anonymization_key,
-                                  client_it->second.origin, group_name,
-                                  ReportingTargetType::kDeveloper));
+  const base::Time now = clock().Now();
+  std::vector<EndpointGroupMap::iterator> group_its;
+  std::vector<EndpointMap::iterator> endpoint_its;
+  std::vector<reporting_cache_impl::GroupEvictionCandidate> groups;
+  std::vector<reporting_cache_impl::EndpointEvictionCandidate> endpoints;
+  group_its.reserve(client.endpoint_group_names.size());
+  groups.reserve(client.endpoint_group_names.size());
+  endpoint_its.reserve(client.endpoint_count);
+  endpoints.reserve(client.endpoint_count);
+  for (const std::string& group_name : client.endpoint_group_names) {
+    ReportingEndpointGroupKey key(client.network_anonymization_key,
+                                  client.origin, group_name,
+                                  ReportingTargetType::kDeveloper);
+    auto group_it = FindEndpointGroupIt(key);
     CHECK(group_it != endpoint_groups_.end());
-    const CachedReportingEndpointGroup& group = group_it->second;
-    if (group.expires < now ||
-        now - group.last_used > context_->policy().max_group_staleness) {
-      // May delete the client, invalidating |client_it|, but only if we are
-      // processing the last remaining group.
-      if (!RemoveEndpointGroupInternal(client_it, group_it,
-                                       num_endpoints_removed)
-               .has_value()) {
-        return true;
-      }
+    const auto& group = group_it->second;
+    const size_t first_endpoint = endpoints.size();
+    const auto [begin, end] = endpoints_.equal_range(key);
+    for (auto it = begin; it != end; ++it) {
+      endpoint_its.push_back(it);
+      endpoints.push_back({it->second.info.priority, it->second.info.weight});
     }
+    group_its.push_back(group_it);
+    groups.push_back({group.expires.since_origin().InMicroseconds(),
+                      group.last_used.since_origin().InMicroseconds(),
+                      (now - group.last_used).InMicroseconds(), first_endpoint,
+                      endpoints.size() - first_endpoint});
   }
 
-  return false;
+  const auto plan = reporting_cache_impl::plan_client_eviction(
+      rust::Slice<const reporting_cache_impl::GroupEvictionCandidate>(
+          groups.data(), groups.size()),
+      rust::Slice<const reporting_cache_impl::EndpointEvictionCandidate>(
+          endpoints.data(), endpoints.size()),
+      endpoints_to_evict, now.since_origin().InMicroseconds(),
+      context_->policy().max_group_staleness.InMicroseconds());
+  for (size_t group : plan.stale_groups) {
+    if (!RemoveEndpointGroupInternal(client_it, group_its[group]).has_value()) {
+      return;
+    }
+  }
+  // A group iterator is used for the last time when its last endpoint is
+  // erased.
+  for (const auto& eviction : plan.endpoints) {
+    RemoveEndpointInternal(client_it, group_its[eviction.group],
+                           endpoint_its[eviction.endpoint]);
+  }
 }
 
 void ReportingCacheImpl::AddEndpointItToIndex(
