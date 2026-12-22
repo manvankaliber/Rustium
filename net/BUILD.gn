@@ -539,6 +539,22 @@ rust_static_library("simple_synchronous_entry_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("server_request_rust") {
+  crate_root = "server/server_request.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("web_socket_server_frames_rust") {
+  crate_root = "server/web_socket_server_frames.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2179,6 +2195,7 @@ component("net") {
     ":reporting_header_parser_rust",
     ":request_http_job_rust",
     ":request_lifecycle_rust",
+    ":server_request_rust",
     ":simple_synchronous_entry_rust",
     ":socks_handshake_rust",
     ":stream_job_policy_rust",
@@ -2191,6 +2208,7 @@ component("net") {
     ":transport_client_socket_pool_idle_rust",
     ":retained_request_order_rust",
     ":transport_client_socket_pool_scheduling_rust",
+    ":web_socket_server_frames_rust",
     ":websocket_assembly_rust",
     ":websocket_compression_rust",
     ":websocket_extension_rust",

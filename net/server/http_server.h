@@ -14,6 +14,7 @@
 #include <string_view>
 #include <vector>
 
+#include "base/containers/span.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "net/base/net_export.h"
@@ -115,11 +116,8 @@ class NET_EXPORT HttpServer {
                         int rv);
   int HandleWriteResult(HttpConnection* connection, int rv);
 
-  // Expects the raw data to be stored in recv_data_. If parsing is successful,
-  // will remove the data parsed from recv_data_, leaving only the unused
-  // recv data. If all data has been consumed successfully, but the headers are
-  // not fully parsed, *pos will be set to zero. Returns false if an error is
-  // encountered while parsing, true otherwise.
+  // Parses headers starting at *pos. On success, *pos is the body offset or
+  // zero if more data is needed. On failure, *pos is the offending offset.
   bool ParseHeaders(base::span<const uint8_t> data,
                     HttpServerRequestInfo* info,
                     size_t* pos);

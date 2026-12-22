@@ -5,14 +5,29 @@
 #include "net/server/http_server_response_info.h"
 
 #include <string_view>
+#include <vector>
 
 #include "base/check.h"
-#include "base/format_macros.h"
-#include "base/strings/strcat.h"
-#include "base/strings/stringprintf.h"
+#include "base/compiler_specific.h"
+#include "base/containers/span.h"
 #include "net/http/http_request_headers.h"
+#include "net/server/server_request.rs.h"
 
 namespace net {
+
+namespace {
+
+rust::Slice<const uint8_t> Bytes(std::string_view value) {
+  return rust::Slice<const uint8_t>(base::as_byte_span(value));
+}
+
+std::string_view View(const rust::Vec<uint8_t>& bytes) {
+  // SAFETY: The Rust vector owns bytes.size() contiguous bytes.
+  return UNSAFE_BUFFERS(std::string_view(
+      reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+}
+
+}  // namespace
 
 HttpServerResponseInfo::HttpServerResponseInfo() : status_code_(HTTP_OK) {}
 
@@ -53,19 +68,21 @@ void HttpServerResponseInfo::SetBody(std::string_view body,
 
 void HttpServerResponseInfo::SetContentHeaders(size_t content_length,
                                                std::string_view content_type) {
-  AddHeader(HttpRequestHeaders::kContentLength,
-            base::StringPrintf("%" PRIuS, content_length));
+  const auto length = server_request::format_content_length(content_length);
+  AddHeader(HttpRequestHeaders::kContentLength, View(length));
   AddHeader(HttpRequestHeaders::kContentType, content_type);
 }
 
 std::string HttpServerResponseInfo::Serialize() const {
-  std::string response = base::StringPrintf(
-      "HTTP/1.1 %d %s\r\n", status_code_, GetHttpReasonPhrase(status_code_));
-  for (const std::pair<std::string, std::string>& header : headers_) {
-    base::StrAppend(&response, {header.first, ":", header.second, "\r\n"});
+  std::vector<server_request::ResponseHeader> headers;
+  headers.reserve(headers_.size());
+  for (const auto& [name, value] : headers_) {
+    headers.push_back({Bytes(name), Bytes(value)});
   }
-
-  return base::StrCat({response, "\r\n", body_});
+  const auto response = server_request::serialize_response(
+      static_cast<int>(status_code_), Bytes(GetHttpReasonPhrase(status_code_)),
+      rust::Slice<const server_request::ResponseHeader>(headers), Bytes(body_));
+  return std::string(View(response));
 }
 
 HttpStatusCode HttpServerResponseInfo::status_code() const {
