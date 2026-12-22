@@ -23,24 +23,25 @@
 #include "net/http/http_request_info.h"
 #include "net/http/http_response_headers.h"
 #include "net/http/http_response_info.h"
-#include "net/http/http_status_code.h"
 #include "net/spdy/spdy_http_utils.h"
 #include "net/spdy/spdy_session.h"
 #include "net/spdy/spdy_stream.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
+#include "net/websockets/websocket_basic_handshake_stream.h"
 #include "net/websockets/websocket_basic_stream.h"
 #include "net/websockets/websocket_deflate_predictor_impl.h"
 #include "net/websockets/websocket_deflate_stream.h"
 #include "net/websockets/websocket_handshake_constants.h"
 #include "net/websockets/websocket_handshake_request_info.h"
+#include "net/websockets/websocket_negotiation.rs.h"
 
 namespace net {
 
 namespace {
 
-bool ValidateStatus(const HttpResponseHeaders* headers) {
-  return headers->GetStatusLine() == "HTTP/1.1 200";
-}
+using websocket_negotiation::ResponseAction;
+using websocket_negotiation::ResponseMode;
+using websocket_negotiation::UpgradeOutcome;
 
 }  // namespace
 
@@ -155,11 +156,13 @@ int WebSocketHttp2HandshakeStream::SendRequest(
 
 int WebSocketHttp2HandshakeStream::ReadResponseHeaders(
     CompletionOnceCallback callback) {
-  if (stream_closed_)
+  if (stream_closed_) {
     return stream_error_;
+  }
 
-  if (response_headers_complete_)
+  if (response_headers_complete_) {
     return ValidateResponse();
+  }
 
   callback_ = std::move(callback);
   return ERR_IO_PENDING;
@@ -217,13 +220,15 @@ bool WebSocketHttp2HandshakeStream::GetLoadTimingInfo(
 }
 
 void WebSocketHttp2HandshakeStream::GetSSLInfo(SSLInfo* ssl_info) {
-  if (stream_)
+  if (stream_) {
     stream_->GetSSLInfo(ssl_info);
+  }
 }
 
 int WebSocketHttp2HandshakeStream::GetRemoteEndpoint(IPEndPoint* endpoint) {
-  if (!session_)
+  if (!session_) {
     return ERR_SOCKET_NOT_CONNECTED;
+  }
 
   return session_->GetRemoteEndpoint(endpoint);
 }
@@ -239,8 +244,9 @@ void WebSocketHttp2HandshakeStream::Drain(HttpNetworkSession* session) {
 
 void WebSocketHttp2HandshakeStream::SetPriority(RequestPriority priority) {
   priority_ = priority;
-  if (stream_)
+  if (stream_) {
     stream_->SetPriority(priority_);
+  }
 }
 
 std::unique_ptr<HttpStream>
@@ -276,8 +282,9 @@ std::unique_ptr<WebSocketStream> WebSocketHttp2HandshakeStream::Upgrade() {
                                              nullptr, sub_protocol_,
                                              extensions_, net_log_);
 
-  if (!extension_params_->deflate_enabled)
+  if (!extension_params_->deflate_enabled) {
     return basic_stream;
+  }
 
   return std::make_unique<WebSocketDeflateStream>(
       std::move(basic_stream), extension_params_->deflate_parameters,
@@ -318,8 +325,9 @@ void WebSocketHttp2HandshakeStream::OnHeadersReceived(
   http_response_info_->alpn_negotiated_protocol =
       HttpConnectionInfoToString(http_response_info_->connection_info);
 
-  if (callback_)
+  if (callback_) {
     std::move(callback_).Run(ValidateResponse());
+  }
 }
 
 void WebSocketHttp2HandshakeStream::OnClose(int status) {
@@ -334,14 +342,16 @@ void WebSocketHttp2HandshakeStream::OnClose(int status) {
 
   // If response headers have already been received,
   // then ValidateResponse() sets |result_|.
-  if (!response_headers_complete_)
+  if (!response_headers_complete_) {
     result_ = HandshakeResult::HTTP2_FAILED;
+  }
 
   OnFailure(base::StrCat({"Stream closed with error: ", ErrorToString(status)}),
             status, std::nullopt);
 
-  if (callback_)
+  if (callback_) {
     std::move(callback_).Run(status);
+  }
 }
 
 void WebSocketHttp2HandshakeStream::StartRequestCallback(int rv) {
@@ -366,49 +376,53 @@ int WebSocketHttp2HandshakeStream::ValidateResponse() {
   DCHECK(http_response_info_);
   const HttpResponseHeaders* headers = http_response_info_->headers.get();
   const int response_code = headers->response_code();
-  switch (response_code) {
-    case HTTP_OK:
+  switch (websocket_negotiation::classify_response(
+      ResponseMode::ExtendedConnect, response_code, false)) {
+    case ResponseAction::ValidateUpgrade:
       return ValidateUpgradeResponse(headers);
-
-    // We need to pass these through for authentication to work.
-    case HTTP_UNAUTHORIZED:
-    case HTTP_PROXY_AUTHENTICATION_REQUIRED:
+    case ResponseAction::Authenticate:
       return OK;
-
-    // Other status codes are potentially risky (see the warnings in the
-    // WHATWG WebSocket API spec) and so are dropped by default.
-    default:
+    case ResponseAction::UnexpectedStatus:
       OnFailure(
           base::StringPrintf(
               "Error during WebSocket handshake: Unexpected response code: %d",
-              headers->response_code()),
-          ERR_FAILED, headers->response_code());
+              response_code),
+          ERR_FAILED, response_code);
       result_ = HandshakeResult::HTTP2_INVALID_STATUS;
       return ERR_INVALID_RESPONSE;
+    case ResponseAction::InvalidStatusLine:
+      NOTREACHED();
   }
+  NOTREACHED();
 }
 
 int WebSocketHttp2HandshakeStream::ValidateUpgradeResponse(
     const HttpResponseHeaders* headers) {
   extension_params_ = std::make_unique<WebSocketExtensionParams>();
   std::string failure_message;
-  if (!ValidateStatus(headers)) {
-    result_ = HandshakeResult::HTTP2_INVALID_STATUS;
-  } else if (!ValidateSubProtocol(headers, requested_sub_protocols_,
-                                  &sub_protocol_, &failure_message)) {
-    result_ = HandshakeResult::HTTP2_FAILED_SUBPROTO;
-  } else if (!ValidateExtensions(headers, &extensions_, &failure_message,
-                                 extension_params_.get())) {
-    result_ = HandshakeResult::HTTP2_FAILED_EXTENSIONS;
-  } else {
-    result_ = HandshakeResult::HTTP2_CONNECTED;
-    return OK;
+  switch (WebSocketBasicHandshakeStream::ValidateUpgradeHeaders(
+      ResponseMode::ExtendedConnect, *headers, {}, requested_sub_protocols_,
+      sub_protocol_, extensions_, *extension_params_, failure_message)) {
+    case UpgradeOutcome::Connected:
+      result_ = HandshakeResult::HTTP2_CONNECTED;
+      return OK;
+    case UpgradeOutcome::InvalidStatusLine:
+      result_ = HandshakeResult::HTTP2_INVALID_STATUS;
+      break;
+    case UpgradeOutcome::FailedSubprotocol:
+      result_ = HandshakeResult::HTTP2_FAILED_SUBPROTO;
+      break;
+    case UpgradeOutcome::FailedExtensions:
+      result_ = HandshakeResult::HTTP2_FAILED_EXTENSIONS;
+      break;
+    case UpgradeOutcome::FailedUpgrade:
+    case UpgradeOutcome::FailedAccept:
+    case UpgradeOutcome::FailedConnection:
+      NOTREACHED();
   }
-
-  const int rv = ERR_INVALID_RESPONSE;
-  OnFailure("Error during WebSocket handshake: " + failure_message, rv,
-            std::nullopt);
-  return rv;
+  OnFailure("Error during WebSocket handshake: " + failure_message,
+            ERR_INVALID_RESPONSE, std::nullopt);
+  return ERR_INVALID_RESPONSE;
 }
 
 void WebSocketHttp2HandshakeStream::OnFailure(

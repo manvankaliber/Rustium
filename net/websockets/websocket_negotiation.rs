@@ -8,8 +8,45 @@ mod websocket_extension_rust_core;
 
 #[cxx::bridge(namespace = "net::websocket_negotiation")]
 mod ffi {
+    #[repr(u8)]
+    #[derive(PartialEq, Eq)]
+    enum ResponseMode {
+        Http1,
+        ExtendedConnect,
+    }
+
+    enum ResponseAction {
+        ValidateUpgrade,
+        Authenticate,
+        InvalidStatusLine,
+        UnexpectedStatus,
+    }
+
+    #[repr(u8)]
+    enum UpgradeOutcome {
+        Connected,
+        InvalidStatusLine,
+        FailedUpgrade,
+        FailedAccept,
+        FailedConnection,
+        FailedSubprotocol,
+        FailedExtensions,
+    }
+
     struct HeaderValue<'a> {
         bytes: &'a [u8],
+    }
+
+    struct UpgradeInput<'a> {
+        mode: ResponseMode,
+        status_line: &'a [u8],
+        upgrade: &'a [HeaderValue<'a>],
+        accept: &'a [HeaderValue<'a>],
+        connection: &'a [HeaderValue<'a>],
+        expected_accept: &'a [u8],
+        received_protocols: &'a [HeaderValue<'a>],
+        requested_protocols: &'a [HeaderValue<'a>],
+        received_extensions: &'a [HeaderValue<'a>],
     }
 
     struct Parameter<'a> {
@@ -55,6 +92,15 @@ mod ffi {
         deflate: DeflateState,
     }
 
+    struct UpgradeResult {
+        outcome: UpgradeOutcome,
+        failure: Vec<u8>,
+        subprotocol: Vec<u8>,
+        extensions: Vec<u8>,
+        update_deflate: bool,
+        deflate: DeflateState,
+    }
+
     extern "Rust" {
         fn is_valid_window_bits(bits: i32) -> bool;
         fn initialize_deflate(
@@ -72,12 +118,15 @@ mod ffi {
             requested: &[HeaderValue],
         ) -> HeaderResult;
         fn validate_extensions(received: &[HeaderValue]) -> ExtensionsResult;
+        fn classify_response(mode: ResponseMode, status: i32, is_http_0_9: bool) -> ResponseAction;
+        fn validate_upgrade(input: &UpgradeInput) -> UpgradeResult;
     }
 }
 
 use ffi::{
-    DeflateState, ExtensionsResult, HeaderResult, HeaderValue, Parameter, SerializedDeflate,
-    SerializedParameter, WindowBits,
+    DeflateState, ExtensionsResult, HeaderResult, HeaderValue, Parameter, ResponseAction,
+    ResponseMode, SerializedDeflate, SerializedParameter, UpgradeInput, UpgradeOutcome,
+    UpgradeResult, WindowBits,
 };
 
 const DEFLATE: &str = "permessage-deflate";
@@ -308,6 +357,105 @@ fn validate_extensions(received: &[HeaderValue<'_>]) -> ExtensionsResult {
         }
     }
     result.header.value = join_header_values(received);
+    result
+}
+
+fn classify_response(mode: ResponseMode, status: i32, is_http_0_9: bool) -> ResponseAction {
+    match (mode, status) {
+        (ResponseMode::Http1, 101) | (ResponseMode::ExtendedConnect, 200) => {
+            ResponseAction::ValidateUpgrade
+        }
+        // Authentication challenges must reach the HTTP transaction. Other responses are rejected.
+        (_, 401 | 407) => ResponseAction::Authenticate,
+        // HTTP/0.9 represents an invalid status line rather than a real response code.
+        (ResponseMode::Http1, _) if is_http_0_9 => ResponseAction::InvalidStatusLine,
+        _ => ResponseAction::UnexpectedStatus,
+    }
+}
+
+fn missing_header_message(name: &[u8]) -> Vec<u8> {
+    [b"'", name, b"' header is missing"].concat()
+}
+
+fn single_header_value<'a>(values: &[HeaderValue<'a>], name: &[u8]) -> Result<&'a [u8], Vec<u8>> {
+    match values {
+        [] => Err(missing_header_message(name)),
+        [value] => Ok(value.bytes),
+        _ => Err(multiple_header_values_message(name)),
+    }
+}
+
+fn validate_http1_headers(input: &UpgradeInput<'_>) -> Result<(), (UpgradeOutcome, Vec<u8>)> {
+    let upgrade = single_header_value(input.upgrade, b"Upgrade")
+        .map_err(|failure| (UpgradeOutcome::FailedUpgrade, failure))?;
+    if !upgrade.eq_ignore_ascii_case(b"websocket") {
+        return Err((
+            UpgradeOutcome::FailedUpgrade,
+            [&b"'Upgrade' header value is not 'WebSocket': "[..], upgrade].concat(),
+        ));
+    }
+
+    let accept = single_header_value(input.accept, b"Sec-WebSocket-Accept")
+        .map_err(|failure| (UpgradeOutcome::FailedAccept, failure))?;
+    if accept != input.expected_accept {
+        return Err((
+            UpgradeOutcome::FailedAccept,
+            b"Incorrect 'Sec-WebSocket-Accept' header value".to_vec(),
+        ));
+    }
+
+    if input.connection.is_empty() {
+        return Err((UpgradeOutcome::FailedConnection, missing_header_message(b"Connection")));
+    }
+    // Chromium enumerates the tokens in each Connection field in wire order.
+    if !input.connection.iter().any(|value| value.bytes.eq_ignore_ascii_case(b"Upgrade")) {
+        return Err((
+            UpgradeOutcome::FailedConnection,
+            b"'Connection' header value must contain 'Upgrade'".to_vec(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_upgrade(input: &UpgradeInput<'_>) -> UpgradeResult {
+    let mut result = UpgradeResult {
+        outcome: UpgradeOutcome::Connected,
+        failure: Vec::new(),
+        subprotocol: Vec::new(),
+        extensions: Vec::new(),
+        update_deflate: false,
+        deflate: DeflateState::default(),
+    };
+
+    if input.mode == ResponseMode::Http1 {
+        if let Err((outcome, failure)) = validate_http1_headers(input) {
+            result.outcome = outcome;
+            result.failure = failure;
+            return result;
+        }
+    } else if input.status_line != b"HTTP/1.1 200" {
+        // HTTP/2 and HTTP/3 use a synthesized HTTP/1.1 status line. The caller
+        // reports the handshake error prefix with an empty detail here.
+        result.outcome = UpgradeOutcome::InvalidStatusLine;
+        return result;
+    }
+
+    let subprotocol = validate_subprotocol(input.received_protocols, input.requested_protocols);
+    if !subprotocol.failure.is_empty() {
+        result.outcome = UpgradeOutcome::FailedSubprotocol;
+        result.failure = subprotocol.failure;
+        return result;
+    }
+    result.subprotocol = subprotocol.value;
+
+    let extensions = validate_extensions(input.received_extensions);
+    result.extensions = extensions.header.value;
+    result.update_deflate = extensions.update_deflate;
+    result.deflate = extensions.deflate;
+    if !extensions.header.failure.is_empty() {
+        result.outcome = UpgradeOutcome::FailedExtensions;
+        result.failure = extensions.header.failure;
+    }
     result
 }
 
