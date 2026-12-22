@@ -16,7 +16,6 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/threading/thread_restrictions.h"
 #include "build/build_config.h"
-#include "net/base/filename_util_internal.h"
 #include "net/base/net_string_util.h"
 #include "net/base/url_util.h"
 #include "net/http/http_content_disposition.h"
@@ -162,28 +161,6 @@ bool FileURLToFilePath(const GURL& url, base::FilePath* file_path) {
 #endif  // !BUILDFLAG(IS_WIN)
 
   return !file_path_str.empty();
-}
-
-void GenerateSafeFileName(const std::string& mime_type,
-                          bool ignore_extension,
-                          base::FilePath* file_path) {
-  // Make sure we get the right file extension
-  EnsureSafeExtension(mime_type, ignore_extension, file_path);
-
-#if BUILDFLAG(IS_WIN)
-  // Prepend "_" to the file name if it's a reserved name
-  base::FilePath::StringType leaf_name = file_path->BaseName().value();
-  DCHECK(!leaf_name.empty());
-  if (base::IsReservedNameOnWindows(leaf_name)) {
-    leaf_name = base::FilePath::StringType(FILE_PATH_LITERAL("_")) + leaf_name;
-    *file_path = file_path->DirName();
-    if (file_path->value() == base::FilePath::kCurrentDirectory) {
-      *file_path = base::FilePath(leaf_name);
-    } else {
-      *file_path = file_path->Append(leaf_name);
-    }
-  }
-#endif
 }
 
 }  // namespace net

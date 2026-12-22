@@ -655,6 +655,14 @@ rust_static_library("websocket_connection_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("filename_policy_rust") {
+  crate_root = "base/filename_policy.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2248,6 +2256,7 @@ component("net") {
     ":disk_simple_index_rust",
     ":factory_job_policy_rust",
     ":file_net_log_state_rust",
+    ":filename_policy_rust",
     ":gzip_header_parser",
     ":header_coalescer_rust",
     ":host_mapping_rust",
