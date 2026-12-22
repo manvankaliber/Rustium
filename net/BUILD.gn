@@ -408,6 +408,14 @@ rust_static_library("redirect_policy_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("transaction_policy_rust") {
+  crate_root = "http/transaction_policy.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2040,6 +2048,7 @@ component("net") {
     ":tcp_client_socket_rust",
     ":throughput_policy_rust",
     ":tls_session_cache_rust",
+    ":transaction_policy_rust",
     ":transport_client_socket_pool_idle_rust",
     ":retained_request_order_rust",
     ":transport_client_socket_pool_scheduling_rust",
