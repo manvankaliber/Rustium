@@ -555,6 +555,14 @@ rust_static_library("web_socket_server_frames_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("network_change_notifier_policy_rust") {
+  crate_root = "base/network_change_notifier_policy.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2175,6 +2183,7 @@ component("net") {
     ":net_diagnostics_debug_formatting_rust",
     ":net_error_rust",
     ":net_log_values_rust",
+    ":network_change_notifier_policy_rust",
     ":no_vary_search_cache_rust",
     ":no_vary_search_rust",
     ":pac_decider_rust",
