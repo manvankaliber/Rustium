@@ -31,6 +31,7 @@
 #include "net/cert/cert_verifier.h"
 #include "net/dns/public/secure_dns_policy.h"
 #include "net/http/bidirectional_stream_impl.h"
+#include "net/http/factory_job_policy.rs.h"
 #include "net/http/http_basic_stream.h"
 #include "net/http/http_connection_info.h"
 #include "net/http/http_network_session.h"
@@ -63,6 +64,20 @@
 namespace net {
 
 namespace {
+
+using factory_job_policy::JobKind;
+
+static_assert(static_cast<int>(JobKind::Main) == HttpStreamFactory::MAIN);
+static_assert(static_cast<int>(JobKind::Alternative) ==
+              HttpStreamFactory::ALTERNATIVE);
+static_assert(static_cast<int>(JobKind::DnsAlpnH3) ==
+              HttpStreamFactory::DNS_ALPN_H3);
+static_assert(static_cast<int>(JobKind::Preconnect) ==
+              HttpStreamFactory::PRECONNECT);
+static_assert(static_cast<int>(JobKind::PreconnectDnsAlpnH3) ==
+              HttpStreamFactory::PRECONNECT_DNS_ALPN_H3);
+static_assert(static_cast<int>(JobKind::WebSocketH3) ==
+              HttpStreamFactory::WS_OVER_H3);
 
 // Experiment to preconnect only one connection if HttpServerProperties is
 // not supported or initialized.
@@ -142,11 +157,12 @@ HttpStreamFactory::Job::Job(
       job_type_(job_type),
       using_ssl_(request_info_.url.SchemeIs(url::kHttpsScheme) ||
                  request_info_.url.SchemeIs(url::kWssScheme)),
-      using_quic_(
+      using_quic_(factory_job_policy::use_quic(
+          static_cast<JobKind>(job_type),
           alternative_protocol == NextProto::kProtoQUIC ||
-          session->ShouldForceQuic(destination_, proxy_info, is_websocket_) ||
-          job_type == DNS_ALPN_H3 || job_type == PRECONNECT_DNS_ALPN_H3 ||
-          job_type == WS_OVER_H3),
+              session->ShouldForceQuic(destination_,
+                                       proxy_info,
+                                       is_websocket_))),
       quic_version_(quic_version),
       expect_spdy_(alternative_protocol == NextProto::kProtoHTTP2 &&
                    !using_quic_),
@@ -336,8 +352,8 @@ bool HttpStreamFactory::Job::HasAvailableQuicSession() const {
   if (!using_quic_) {
     return false;
   }
-  bool require_dns_https_alpn =
-      (job_type_ == DNS_ALPN_H3) || (job_type_ == PRECONNECT_DNS_ALPN_H3);
+  bool require_dns_https_alpn = factory_job_policy::require_dns_https_alpn(
+      static_cast<JobKind>(job_type_));
 
   QuicSessionKey quic_session_key(
       HostPortPair::FromURL(request_info_.url), request_info_.privacy_mode,
@@ -380,7 +396,7 @@ bool HttpStreamFactory::Job::using_spdy() const {
 }
 
 bool HttpStreamFactory::Job::is_preconnect() const {
-  return job_type_ == PRECONNECT || job_type_ == PRECONNECT_DNS_ALPN_H3;
+  return factory_job_policy::is_preconnect(static_cast<JobKind>(job_type_));
 }
 
 url::SchemeHostPort HttpStreamFactory::Job::SchemeHostPortForSupportsSpdy()
@@ -410,7 +426,8 @@ void HttpStreamFactory::Job::GetSSLInfo(SSLInfo* ssl_info) {
 }
 
 bool HttpStreamFactory::Job::UsingHttpProxyWithoutTunnel() const {
-  return !using_quic_ && !using_ssl_ && !is_websocket_ &&
+  return factory_job_policy::allows_untunneled_proxy(using_quic_, using_ssl_,
+                                                     is_websocket_) &&
          proxy_info_.proxy_chain().is_get_to_proxy_allowed();
 }
 
@@ -423,28 +440,21 @@ bool HttpStreamFactory::Job::CanUseExistingSpdySession() const {
     return false;
   }
 
-  if (is_websocket_) {
-    return try_websocket_over_http2_;
+  if (!is_websocket_) {
+    DCHECK(request_info_.url.SchemeIsHTTPOrHTTPS());
   }
-
-  DCHECK(request_info_.url.SchemeIsHTTPOrHTTPS());
-
-  // We need to make sure that if a HTTP/2 session was created for
-  // https://somehost/ then we do not use that session for http://somehost:443/.
-  // The only time we can use an existing session is if the request URL is
-  // https (the normal case) or if we are connecting to an HTTPS proxy to make
-  // a GET request for an HTTP destination. https://crbug.com/133176
-  if (request_info_.url.SchemeIs(url::kHttpsScheme)) {
-    return true;
-  }
-  if (!proxy_info_.is_empty()) {
+  const bool https = request_info_.url.SchemeIs(url::kHttpsScheme);
+  bool https_get_proxy = false;
+  if (!is_websocket_ && !https && !proxy_info_.is_empty()) {
     const ProxyChain& proxy_chain = proxy_info_.proxy_chain();
-    if (!proxy_chain.is_direct() && proxy_chain.is_get_to_proxy_allowed() &&
-        proxy_chain.Last().is_https()) {
-      return true;
-    }
+    https_get_proxy = !proxy_chain.is_direct() &&
+                      proxy_chain.is_get_to_proxy_allowed() &&
+                      proxy_chain.Last().is_https();
   }
-  return false;
+  // An HTTP origin cannot use the session for an HTTPS origin on the same
+  // host and port. The exception is a GET to an HTTPS proxy.
+  return factory_job_policy::can_reuse_http2(
+      is_websocket_, try_websocket_over_http2_, https, https_get_proxy);
 }
 
 void HttpStreamFactory::Job::OnStreamReadyCallback(
@@ -560,70 +570,69 @@ void HttpStreamFactory::Job::RunLoop(int result) {
   // Record histograms which are required for the end of session creation.
   RecordCompletionHistograms(result);
 
-  if (is_preconnect()) {
-    TaskRunner(priority_)->PostTask(
-        FROM_HERE,
-        base::BindOnce(&HttpStreamFactory::Job::OnPreconnectsComplete,
-                       ptr_factory_.GetWeakPtr(), result));
-    return;
-  }
-
-  if (IsCertificateError(result)) {
-    // Retrieve SSL information from the socket.
-    SSLInfo ssl_info;
-    GetSSLInfo(&ssl_info);
-
-    next_state_ = STATE_WAITING_USER_ACTION;
-    TaskRunner(priority_)->PostTask(
-        FROM_HERE,
-        base::BindOnce(&HttpStreamFactory::Job::OnCertificateErrorCallback,
-                       ptr_factory_.GetWeakPtr(), result, ssl_info));
-    return;
-  }
-
-  switch (result) {
-    case ERR_SSL_CLIENT_AUTH_CERT_NEEDED:
+  using factory_job_policy::Completion;
+  const bool preconnect = is_preconnect();
+  switch (factory_job_policy::completion(
+      preconnect, !preconnect && IsCertificateError(result),
+      result == ERR_SSL_CLIENT_AUTH_CERT_NEEDED, result == OK, is_websocket_,
+      stream_type_ == HttpStreamRequest::BIDIRECTIONAL_STREAM,
+      bidirectional_stream_impl_ != nullptr)) {
+    case Completion::Preconnect:
+      TaskRunner(priority_)->PostTask(
+          FROM_HERE, base::BindOnce(&Job::OnPreconnectsComplete,
+                                    ptr_factory_.GetWeakPtr(), result));
+      return;
+    case Completion::CertificateError: {
+      SSLInfo ssl_info;
+      GetSSLInfo(&ssl_info);
+      next_state_ = STATE_WAITING_USER_ACTION;
+      TaskRunner(priority_)->PostTask(
+          FROM_HERE,
+          base::BindOnce(&Job::OnCertificateErrorCallback,
+                         ptr_factory_.GetWeakPtr(), result, ssl_info));
+      return;
+    }
+    case Completion::ClientAuth:
       TaskRunner(priority_)->PostTask(
           FROM_HERE,
           base::BindOnce(
               &Job::OnNeedsClientAuthCallback, ptr_factory_.GetWeakPtr(),
               base::RetainedRef(connection_->ssl_cert_request_info())));
       return;
-
-    case OK:
+    case Completion::WebSocket:
       next_state_ = STATE_DONE;
-      if (is_websocket_) {
-        DCHECK(websocket_stream_);
-        TaskRunner(priority_)->PostTask(
-            FROM_HERE,
-            base::BindOnce(&Job::OnWebSocketHandshakeStreamReadyCallback,
-                           ptr_factory_.GetWeakPtr()));
-      } else if (stream_type_ == HttpStreamRequest::BIDIRECTIONAL_STREAM) {
-        if (!bidirectional_stream_impl_) {
-          TaskRunner(priority_)->PostTask(
-              FROM_HERE, base::BindOnce(&Job::OnStreamFailedCallback,
-                                        ptr_factory_.GetWeakPtr(), ERR_FAILED));
-        } else {
-          TaskRunner(priority_)->PostTask(
-              FROM_HERE,
-              base::BindOnce(&Job::OnBidirectionalStreamImplReadyCallback,
-                             ptr_factory_.GetWeakPtr()));
-        }
-      } else {
-        DCHECK(stream_.get());
-        TaskRunner(priority_)->PostTask(
-            FROM_HERE,
-            base::BindOnce(&Job::OnStreamReadyCallback,
-                           ptr_factory_.GetWeakPtr(), base::TimeTicks::Now()));
-      }
+      DCHECK(websocket_stream_);
+      TaskRunner(priority_)->PostTask(
+          FROM_HERE,
+          base::BindOnce(&Job::OnWebSocketHandshakeStreamReadyCallback,
+                         ptr_factory_.GetWeakPtr()));
       return;
-
-    default:
+    case Completion::Bidirectional:
+      next_state_ = STATE_DONE;
+      TaskRunner(priority_)->PostTask(
+          FROM_HERE,
+          base::BindOnce(&Job::OnBidirectionalStreamImplReadyCallback,
+                         ptr_factory_.GetWeakPtr()));
+      return;
+    case Completion::MissingBidirectional:
+      next_state_ = STATE_DONE;
+      result = ERR_FAILED;
+      [[fallthrough]];
+    case Completion::Failed:
       TaskRunner(priority_)->PostTask(
           FROM_HERE, base::BindOnce(&Job::OnStreamFailedCallback,
                                     ptr_factory_.GetWeakPtr(), result));
       return;
+    case Completion::Http:
+      next_state_ = STATE_DONE;
+      DCHECK(stream_.get());
+      TaskRunner(priority_)->PostTask(
+          FROM_HERE,
+          base::BindOnce(&Job::OnStreamReadyCallback, ptr_factory_.GetWeakPtr(),
+                         base::TimeTicks::Now()));
+      return;
   }
+  NOTREACHED();
 }
 
 int HttpStreamFactory::Job::DoLoop(int result) {
@@ -757,44 +766,46 @@ int HttpStreamFactory::Job::DoInitConnectionImpl() {
   // connection this request can pool to.  If so, then go straight to using
   // that.
   if (CanUseExistingSpdySession()) {
-    if (!existing_spdy_session_) {
-      if (!spdy_session_request_) {
-        // If not currently watching for an H2 session, use
-        // SpdySessionPool::RequestSession() to check for a session, and start
-        // watching for one.
-        bool should_throttle_connect = ShouldThrottleConnectForSpdy();
-        base::RepeatingClosure resume_callback =
-            should_throttle_connect
-                ? base::BindRepeating(
-                      &HttpStreamFactory::Job::ResumeInitConnection,
-                      ptr_factory_.GetWeakPtr())
-                : base::RepeatingClosure();
+    using factory_job_policy::Http2Lookup;
+    const auto lookup = factory_job_policy::http2_lookup(
+        existing_spdy_session_ != nullptr, spdy_session_request_ != nullptr,
+        enable_ip_based_pooling_for_h2_);
+    if (lookup == Http2Lookup::Watch) {
+      // If not currently watching for an H2 session, use
+      // SpdySessionPool::RequestSession() to check for a session, and start
+      // watching for one.
+      bool should_throttle_connect = ShouldThrottleConnectForSpdy();
+      base::RepeatingClosure resume_callback =
+          should_throttle_connect
+              ? base::BindRepeating(
+                    &HttpStreamFactory::Job::ResumeInitConnection,
+                    ptr_factory_.GetWeakPtr())
+              : base::RepeatingClosure();
 
-        bool is_blocking_request_for_session;
-        existing_spdy_session_ = session_->spdy_session_pool()->RequestSession(
-            spdy_session_key_, enable_ip_based_pooling_for_h2_, is_websocket_,
-            net_log_, resume_callback, this, &spdy_session_request_,
-            &is_blocking_request_for_session);
-        if (!existing_spdy_session_ && should_throttle_connect &&
-            !is_blocking_request_for_session) {
-          net_log_.AddEvent(NetLogEventType::HTTP_STREAM_JOB_THROTTLED);
-          next_state_ = STATE_INIT_CONNECTION;
-          TaskRunner(priority_)->PostDelayedTask(
-              FROM_HERE, resume_callback, base::Milliseconds(kHTTP2ThrottleMs));
-          return ERR_IO_PENDING;
-        }
-      } else if (enable_ip_based_pooling_for_h2_) {
-        // If already watching for an H2 session, still need to check for an
-        // existing connection that can be reused through IP pooling, as those
-        // don't post session available notifications.
-        //
-        // TODO(mmenke):  Make sessions created through IP pooling invoke the
-        // callback.
-        existing_spdy_session_ =
-            session_->spdy_session_pool()->FindAvailableSession(
-                spdy_session_key_, enable_ip_based_pooling_for_h2_,
-                is_websocket_, net_log_);
+      bool is_blocking_request_for_session;
+      existing_spdy_session_ = session_->spdy_session_pool()->RequestSession(
+          spdy_session_key_, enable_ip_based_pooling_for_h2_, is_websocket_,
+          net_log_, resume_callback, this, &spdy_session_request_,
+          &is_blocking_request_for_session);
+      if (!existing_spdy_session_ && should_throttle_connect &&
+          !is_blocking_request_for_session) {
+        net_log_.AddEvent(NetLogEventType::HTTP_STREAM_JOB_THROTTLED);
+        next_state_ = STATE_INIT_CONNECTION;
+        TaskRunner(priority_)->PostDelayedTask(
+            FROM_HERE, resume_callback, base::Milliseconds(kHTTP2ThrottleMs));
+        return ERR_IO_PENDING;
       }
+    } else if (lookup == Http2Lookup::ProbeIpPool) {
+      // If already watching for an H2 session, still need to check for an
+      // existing connection that can be reused through IP pooling, as those
+      // don't post session available notifications.
+      //
+      // TODO(mmenke):  Make sessions created through IP pooling invoke the
+      // callback.
+      existing_spdy_session_ =
+          session_->spdy_session_pool()->FindAvailableSession(
+              spdy_session_key_, enable_ip_based_pooling_for_h2_, is_websocket_,
+              net_log_);
     }
     if (existing_spdy_session_) {
       // If we have a session, and we have a connection management config, add
@@ -819,7 +830,10 @@ int HttpStreamFactory::Job::DoInitConnectionImpl() {
 
   establishing_tunnel_ = !UsingHttpProxyWithoutTunnel();
 
-  if (job_type_ == PRECONNECT) {
+  using factory_job_policy::SocketAction;
+  const auto action = factory_job_policy::socket_action(
+      static_cast<JobKind>(job_type_), is_websocket_);
+  if (action == SocketAction::Preconnect) {
     DCHECK(!is_websocket_);
     DCHECK(request_info_.socket_tag == SocketTag());
 
@@ -840,7 +854,7 @@ int HttpStreamFactory::Job::DoInitConnectionImpl() {
   ClientSocketPool::ProxyAuthCallback proxy_auth_callback =
       base::BindRepeating(&HttpStreamFactory::Job::OnNeedsProxyAuthCallback,
                           base::Unretained(this));
-  if (is_websocket_) {
+  if (action == SocketAction::WebSocket) {
     DCHECK(request_info_.socket_tag == SocketTag());
     DCHECK_EQ(SecureDnsPolicy::kAllow, request_info_.secure_dns_policy);
     return InitSocketHandleForWebSocketRequest(
@@ -861,8 +875,8 @@ int HttpStreamFactory::Job::DoInitConnectionImpl() {
 int HttpStreamFactory::Job::DoInitConnectionImplQuic() {
   url::SchemeHostPort destination;
 
-  bool require_dns_https_alpn =
-      (job_type_ == DNS_ALPN_H3) || (job_type_ == PRECONNECT_DNS_ALPN_H3);
+  bool require_dns_https_alpn = factory_job_policy::require_dns_https_alpn(
+      static_cast<JobKind>(job_type_));
 
   ProxyChain proxy_chain = proxy_info_.proxy_chain();
   if (!proxy_chain.is_direct()) {
@@ -985,173 +999,129 @@ int HttpStreamFactory::Job::DoInitConnectionComplete(int result) {
     spdy_session_request_.reset();
   }
 
-  // Determine the protocol (HTTP/1.1, HTTP/2, or HTTP/3) first so that
-  // negotiated_protocol_ is populated before observers are notified.
-  if (result == OK) {
-    if (using_quic_) {
-      // TODO(davidben): Record these values consistently between QUIC and TCP
-      // below. In the QUIC case, we only record it for origin connections. In
-      // the TCP case, we also record it for non-tunneled, proxied requests.
-      if (using_ssl_) {
-        negotiated_protocol_ = NextProto::kProtoQUIC;
-      }
-    } else if (connection_ && connection_->socket() &&
-               connection_->socket()->GetNegotiatedProtocol() !=
-                   NextProto::kProtoUnknown) {
-      // Only connections that use TLS (either to the origin or via a GET to a
-      // secure proxy) can negotiate ALPN.
-      bool get_to_secure_proxy =
-          IsGetToProxy(proxy_info_.proxy_chain(), request_info_.url) &&
-          proxy_info_.proxy_chain().Last().is_secure_http_like();
-      DCHECK(using_ssl_ || get_to_secure_proxy);
-      negotiated_protocol_ = connection_->socket()->GetNegotiatedProtocol();
-      net_log_.AddEvent(NetLogEventType::HTTP_STREAM_REQUEST_PROTO, [&] {
-        return NetLogHttpStreamProtoParams(negotiated_protocol_);
-      });
-      if (using_spdy()) {
-        if (is_websocket_) {
-          // WebSocket is not supported over a fresh HTTP/2 connection. This
-          // should not be reachable. For the origin, we do not request HTTP/2
-          // on fresh WebSockets connections, because not all HTTP/2 servers
-          // implement RFC 8441. For proxies, WebSockets are always tunneled.
-          //
-          // TODO(davidben): This isn't a CHECK() because, previously, it was
-          // reachable in https://crbug.com/828865. However, if reachable, it
-          // means a bug in the socket pools. The socket pools have since been
-          // cleaned up, so this may no longer be reachable. Restore the CHECK
-          // and see if this is still needed.
-          return ERR_NOT_IMPLEMENTED;
+  // Populate the negotiated protocol before notifying observers. Only the
+  // TCP path records the ALPN event, including for GET to a secure proxy.
+  using factory_job_policy::Negotiation;
+  switch (
+      factory_job_policy::negotiation(result == OK, using_quic_, using_ssl_)) {
+    case Negotiation::Keep:
+      break;
+    case Negotiation::Quic:
+      negotiated_protocol_ = NextProto::kProtoQUIC;
+      break;
+    case Negotiation::SocketAlpn:
+      if (connection_ && connection_->socket()) {
+        const auto protocol = connection_->socket()->GetNegotiatedProtocol();
+        if (protocol != NextProto::kProtoUnknown) {
+          bool get_to_secure_proxy =
+              IsGetToProxy(proxy_info_.proxy_chain(), request_info_.url) &&
+              proxy_info_.proxy_chain().Last().is_secure_http_like();
+          DCHECK(using_ssl_ || get_to_secure_proxy);
+          negotiated_protocol_ = protocol;
+          net_log_.AddEvent(NetLogEventType::HTTP_STREAM_REQUEST_PROTO, [&] {
+            return NetLogHttpStreamProtoParams(negotiated_protocol_);
+          });
+          // WebSocket over H2 can only use an existing session.
+          if (factory_job_policy::reject_fresh_http2(using_spdy(),
+                                                     is_websocket_)) {
+            return ERR_NOT_IMPLEMENTED;
+          }
         }
       }
-    }
+      break;
   }
 
   MaybeNotifyOfConnectionEstablished(result);
 
   if (is_preconnect()) {
-    if (using_quic_) {
-      return result;
-    }
-    // When the feature is enabled, the result of preconnect may not be OK.
-    if (!base::FeatureList::IsEnabled(
-            net::features::kEnableErrorCodePropagationForPreconnect)) {
-      DCHECK_EQ(OK, result);
-      return OK;
-    }
-
-    // If we have a session already, this means that the preconnect succeeded,
-    // but the connection was used immediately for a different request that came
-    // in later but was prioritized over the preconnect. In this case, we
-    // proceed to `DoCreateStream`.
-    if (existing_spdy_session_) {
-      CHECK_EQ(OK, result);
-      next_state_ = STATE_CREATE_STREAM;
-      return OK;
-    }
-
-    // Check if the result was not OK (i.e. preconnect failed), or if the
-    // connection was not initialized (i.e. the preconnect succeeded, but was
-    // immediately used for a different request that came in later but was
-    // prioritized over the preconnect. Since we already handle H2 cases above,
-    // we handle H1 cases here).
-    if (result != OK || !connection_->is_initialized()) {
-      // If we do not have a session, then we should notify the
-      // ConnectionChangeObserver that the connection establishment has
-      // failed.
-      if (base::FeatureList::IsEnabled(
-              net::features::kConnectionKeepAliveForHttp2) &&
-          management_config_.has_value() &&
-          management_config_->connection_change_observer) {
-        management_config_->connection_change_observer->OnConnectionFailed();
-      }
-      return result;
+    // Preserve the short-circuit order for the feature and socket queries.
+    const bool propagate_errors =
+        !using_quic_ &&
+        base::FeatureList::IsEnabled(
+            net::features::kEnableErrorCodePropagationForPreconnect);
+    const bool already_has_session = propagate_errors && existing_spdy_session_;
+    using factory_job_policy::PreconnectAction;
+    switch (factory_job_policy::preconnect_action(
+        using_quic_, propagate_errors, already_has_session, result == OK,
+        propagate_errors && !already_has_session && result == OK &&
+            connection_->is_initialized())) {
+      case PreconnectAction::ReturnResult:
+        return result;
+      case PreconnectAction::ReturnOk:
+        DCHECK_EQ(OK, result);
+        return OK;
+      case PreconnectAction::CreateStream:
+        CHECK_EQ(OK, result);
+        next_state_ = STATE_CREATE_STREAM;
+        return OK;
+      case PreconnectAction::NotifyFailure:
+        if (base::FeatureList::IsEnabled(
+                net::features::kConnectionKeepAliveForHttp2) &&
+            management_config_.has_value() &&
+            management_config_->connection_change_observer) {
+          management_config_->connection_change_observer->OnConnectionFailed();
+        }
+        return result;
+      case PreconnectAction::Continue:
+        break;
     }
   }
 
   resolve_error_info_ = connection_->resolve_error_info();
 
-  if (using_quic_ && result < 0 && !proxy_info_.is_direct() &&
-      proxy_info_.proxy_chain().Last().is_quic()) {
-    return ReconsiderProxyAfterError(result);
-  }
+  // A socket or an explicit SSL error indicates the TLS handshake ran.
+  // Read these only for paths which previously evaluated SSL progress.
+  const bool failed_quic_proxy = using_quic_ && result < 0 &&
+                                 !proxy_info_.is_direct() &&
+                                 proxy_info_.proxy_chain().Last().is_quic();
+  const bool missing_expected_http2 = expect_spdy_ && !using_spdy();
+  const bool ssl_started =
+      !failed_quic_proxy && !missing_expected_http2 && using_ssl_ &&
+      (result == OK || connection_->socket() || connection_->is_ssl_error());
 
-  if (expect_spdy_ && !using_spdy()) {
-    return ERR_ALPN_NEGOTIATION_FAILED;
-  }
-
-  // |result| may be the result of any of the stacked protocols. The following
-  // logic is used when determining how to interpret an error.
-  // If |result| < 0:
-  //   and connection_->socket() != NULL, then the SSL handshake ran and it
-  //     is a potentially recoverable error.
-  //   and connection_->socket == NULL and connection_->is_ssl_error() is true,
-  //     then the SSL handshake ran with an unrecoverable error.
-  //   otherwise, the error came from one of the other protocols.
-  bool ssl_started = using_ssl_ && (result == OK || connection_->socket() ||
-                                    connection_->is_ssl_error());
-  if (!ssl_started && result < 0 && (expect_spdy_ || using_quic_)) {
-    return result;
-  }
-
-  if (using_quic_) {
-    if (result < 0) {
+  using factory_job_policy::ConnectionAction;
+  switch (factory_job_policy::connection_action(
+      failed_quic_proxy, missing_expected_http2, result < 0, ssl_started,
+      expect_spdy_, using_quic_)) {
+    case ConnectionAction::ReconsiderProxy:
+      return ReconsiderProxyAfterError(result);
+    case ConnectionAction::AlpnFailure:
+      return ERR_ALPN_NEGOTIATION_FAILED;
+    case ConnectionAction::ReturnResult:
       return result;
-    }
+    case ConnectionAction::CreateTcpStream:
+      next_state_ = STATE_CREATE_STREAM;
+      return OK;
+    case ConnectionAction::CreateQuicStream:
+      break;
+  }
 
-    // Create a WebSocket handshake stream over the existing QUIC session using
-    // Extended CONNECT.
-    if (is_websocket_) {
-      CHECK_EQ(job_type_, WS_OVER_H3);
-      std::unique_ptr<QuicChromiumClientSession::Handle> session =
-          quic_request_.ReleaseSessionHandle();
-      if (!session) {
-        // QUIC session closed before stream could be created.
-        return ERR_CONNECTION_CLOSED;
-      }
-      auto dns_aliases =
-          session->GetDnsAliasesForSessionKey(quic_request_.session_key());
-      // Use the existing CreateHttp3Stream helper which creates a
-      // WebSocketHttp3HandshakeStream wrapping the QUIC session.
+  using factory_job_policy::StreamAction;
+  const auto stream_action = factory_job_policy::multiplexed_stream_action(
+      is_websocket_, stream_type_ == HttpStreamRequest::BIDIRECTIONAL_STREAM);
+  if (stream_action == StreamAction::WebSocket) {
+    CHECK_EQ(job_type_, WS_OVER_H3);
+  }
+  auto session = quic_request_.ReleaseSessionHandle();
+  if (!session) {
+    return ERR_CONNECTION_CLOSED;
+  }
+  if (stream_action == StreamAction::Bidirectional) {
+    bidirectional_stream_impl_ =
+        std::make_unique<BidirectionalStreamQuicImpl>(std::move(session));
+  } else {
+    auto dns_aliases =
+        session->GetDnsAliasesForSessionKey(quic_request_.session_key());
+    if (stream_action == StreamAction::WebSocket) {
       websocket_stream_ =
           delegate_->websocket_handshake_stream_create_helper()
               ->CreateHttp3Stream(std::move(session), std::move(dns_aliases));
-      next_state_ = STATE_CREATE_STREAM_COMPLETE;
-      return OK;
-    }
-
-    if (stream_type_ == HttpStreamRequest::BIDIRECTIONAL_STREAM) {
-      std::unique_ptr<QuicChromiumClientSession::Handle> session =
-          quic_request_.ReleaseSessionHandle();
-      if (!session) {
-        // Quic session is closed before stream can be created.
-        return ERR_CONNECTION_CLOSED;
-      }
-      bidirectional_stream_impl_ =
-          std::make_unique<BidirectionalStreamQuicImpl>(std::move(session));
     } else {
-      std::unique_ptr<QuicChromiumClientSession::Handle> session =
-          quic_request_.ReleaseSessionHandle();
-      if (!session) {
-        // Quic session is closed before stream can be created.
-        return ERR_CONNECTION_CLOSED;
-      }
-      auto dns_aliases =
-          session->GetDnsAliasesForSessionKey(quic_request_.session_key());
       stream_ = std::make_unique<QuicHttpStream>(std::move(session),
                                                  std::move(dns_aliases));
     }
-    next_state_ = STATE_CREATE_STREAM_COMPLETE;
-    return OK;
   }
-
-  if (result < 0) {
-    if (!ssl_started) {
-      return ReconsiderProxyAfterError(result);
-    }
-    return result;
-  }
-
-  next_state_ = STATE_CREATE_STREAM;
+  next_state_ = STATE_CREATE_STREAM_COMPLETE;
   return OK;
 }
 
@@ -1200,12 +1170,17 @@ int HttpStreamFactory::Job::SetSpdyHttpStreamOrBidirectionalStreamImpl(
 
   used_existing_spdy_session_ = existing_spdy_session_ != nullptr;
 
-  if (is_websocket_) {
+  using factory_job_policy::StreamAction;
+  const auto action = factory_job_policy::http2_stream_action(
+      is_websocket_, try_websocket_over_http2_,
+      stream_type_ == HttpStreamRequest::BIDIRECTIONAL_STREAM);
+  if (action == StreamAction::WebSocket ||
+      action == StreamAction::RejectWebSocket) {
     DCHECK_NE(job_type_, PRECONNECT);
     DCHECK_NE(job_type_, PRECONNECT_DNS_ALPN_H3);
     DCHECK(delegate_->websocket_handshake_stream_create_helper());
 
-    if (!try_websocket_over_http2_) {
+    if (action == StreamAction::RejectWebSocket) {
       // TODO(davidben): Is this reachable? We shouldn't receive a SpdySession
       // if not requested.
       return ERR_NOT_IMPLEMENTED;
@@ -1216,7 +1191,7 @@ int HttpStreamFactory::Job::SetSpdyHttpStreamOrBidirectionalStreamImpl(
             ->CreateHttp2Stream(session, std::move(dns_aliases));
     return OK;
   }
-  if (stream_type_ == HttpStreamRequest::BIDIRECTIONAL_STREAM) {
+  if (action == StreamAction::Bidirectional) {
     bidirectional_stream_impl_ = std::make_unique<BidirectionalStreamSpdyImpl>(
         session, net_log_.source());
     return OK;
@@ -1239,13 +1214,14 @@ int HttpStreamFactory::Job::DoCreateStream() {
 
   if (!using_spdy()) {
     DCHECK(!expect_spdy_);
-    // If this is a preconnect, we do not want to create a stream since there is
-    // no request associated with the connection. Hence, we return early.
-    if (is_preconnect()) {
+    using factory_job_policy::StreamAction;
+    const auto action = factory_job_policy::http1_stream_action(
+        is_preconnect(), is_websocket_, request_info_.is_http1_allowed);
+    if (action == StreamAction::Preconnect) {
       return OK;
     }
     bool is_for_get_to_http_proxy = UsingHttpProxyWithoutTunnel();
-    if (is_websocket_) {
+    if (action == StreamAction::WebSocket) {
       DCHECK_NE(job_type_, PRECONNECT);
       DCHECK_NE(job_type_, PRECONNECT_DNS_ALPN_H3);
       DCHECK(delegate_->websocket_handshake_stream_create_helper());
@@ -1254,10 +1230,9 @@ int HttpStreamFactory::Job::DoCreateStream() {
               ->CreateBasicStream(std::move(connection_),
                                   is_for_get_to_http_proxy,
                                   session_->websocket_endpoint_lock_manager());
+    } else if (action == StreamAction::RejectHttp1) {
+      return ERR_ALPN_NEGOTIATION_FAILED;
     } else {
-      if (!request_info_.is_http1_allowed) {
-        return ERR_ALPN_NEGOTIATION_FAILED;
-      }
       stream_ = std::make_unique<HttpBasicStream>(std::move(connection_),
                                                   is_for_get_to_http_proxy);
     }
