@@ -29,6 +29,10 @@
 
 namespace net {
 
+namespace proxy_tunnel {
+enum class Http1Step : uint8_t;
+}
+
 class GrowableIOBuffer;
 class HttpStreamParser;
 class IOBuffer;
@@ -94,31 +98,13 @@ class NET_EXPORT_PRIVATE HttpProxyClientSocket : public ProxyClientSocket {
   int GetLocalAddress(IPEndPoint* address) const override;
 
  private:
-  enum State {
-    STATE_NONE,
-    STATE_GENERATE_AUTH_TOKEN,
-    STATE_GENERATE_AUTH_TOKEN_COMPLETE,
-    STATE_CALCULATE_HEADERS,
-    STATE_CALCULATE_HEADERS_COMPLETE,
-    STATE_SEND_REQUEST,
-    STATE_SEND_REQUEST_COMPLETE,
-    STATE_READ_HEADERS,
-    STATE_READ_HEADERS_COMPLETE,
-    STATE_PROCESS_RESPONSE_HEADERS,
-    STATE_PROCESS_RESPONSE_HEADERS_COMPLETE,
-    STATE_PROCESS_RESPONSE_CODE,
-    STATE_DRAIN_BODY,
-    STATE_DRAIN_BODY_COMPLETE,
-    STATE_DONE,
-  };
-
   // The size in bytes of the buffer we use to drain the response body that
   // we want to throw away.  The response body is typically a small error
   // page just a few hundred bytes long.
   static const int kDrainBodyBufferSize = 1024;
 
   int PrepareForAuthRestart();
-  int DidDrainBodyForAuthRestart();
+  int ReuseSocketForAuth();
 
   void DoCallback(int result);
   void OnIOComplete(int result);
@@ -127,25 +113,18 @@ class NET_EXPORT_PRIVATE HttpProxyClientSocket : public ProxyClientSocket {
   void OnBeforeTunnelRequestComplete(
       base::expected<HttpRequestHeaders, Error> result);
 
-  int DoLoop(int last_io_result);
+  int Drive();
+  void Complete(int result);
   int DoGenerateAuthToken();
-  int DoGenerateAuthTokenComplete(int result);
   int DoCalculateHeaders();
-  int DoCalculateHeadersComplete(int result);
   int DoSendRequest();
-  int DoSendRequestComplete(int result);
   int DoReadHeaders();
-  int DoReadHeadersComplete(int result);
   int DoProcessResponseHeaders();
-  int DoProcessResponseHeadersComplete(int result);
-  int DoProcessResponseCode();
   int DoDrainBody();
-  int DoDrainBodyComplete(int result);
 
-  // Returns whether |next_state_| is STATE_DONE.
   bool CheckDone();
 
-  State next_state_ = STATE_NONE;
+  proxy_tunnel::Http1Step step_;
 
   // Stores the callback provided by the caller of async operations.
   CompletionOnceCallback user_callback_;

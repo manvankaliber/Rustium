@@ -35,6 +35,8 @@
 
 namespace net {
 
+using proxy_tunnel::Http1Step;
+
 const int HttpProxyClientSocket::kDrainBodyBufferSize;
 
 HttpProxyClientSocket::HttpProxyClientSocket(
@@ -46,7 +48,8 @@ HttpProxyClientSocket::HttpProxyClientSocket(
     scoped_refptr<HttpAuthController> http_auth_controller,
     ProxyDelegate* proxy_delegate,
     const NetworkTrafficAnnotationTag& traffic_annotation)
-    : user_agent_(user_agent),
+    : step_(Http1Step::Idle),
+      user_agent_(user_agent),
       socket_(std::move(socket)),
       endpoint_(endpoint),
       auth_(std::move(http_auth_controller)),
@@ -65,17 +68,19 @@ HttpProxyClientSocket::~HttpProxyClientSocket() {
 }
 
 int HttpProxyClientSocket::RestartWithAuth(CompletionOnceCallback callback) {
-  DCHECK_EQ(STATE_NONE, next_state_);
+  DCHECK_EQ(Http1Step::Idle, step_);
   DCHECK(user_callback_.is_null());
 
   int rv = PrepareForAuthRestart();
-  if (rv != OK)
+  if (rv != OK) {
     return rv;
+  }
 
-  rv = DoLoop(OK);
+  rv = Drive();
   if (rv == ERR_IO_PENDING) {
-    if (!callback.is_null())
+    if (!callback.is_null()) {
       user_callback_ = std::move(callback);
+    }
   }
 
   return rv;
@@ -94,34 +99,37 @@ int HttpProxyClientSocket::Connect(CompletionOnceCallback callback) {
   DCHECK(socket_);
   DCHECK(user_callback_.is_null());
 
-  if (next_state_ == STATE_DONE)
+  if (step_ == Http1Step::Established) {
     return OK;
+  }
 
-  DCHECK_EQ(STATE_NONE, next_state_);
-  next_state_ = STATE_GENERATE_AUTH_TOKEN;
+  DCHECK_EQ(Http1Step::Idle, step_);
+  step_ = Http1Step::GenerateToken;
 
-  int rv = DoLoop(OK);
-  if (rv == ERR_IO_PENDING)
+  int rv = Drive();
+  if (rv == ERR_IO_PENDING) {
     user_callback_ = std::move(callback);
+  }
   return rv;
 }
 
 void HttpProxyClientSocket::Disconnect() {
-  if (socket_)
+  if (socket_) {
     socket_->Disconnect();
+  }
 
   // Reset other states to make sure they aren't mistakenly used later.
   // These are the states initialized by Connect().
-  next_state_ = STATE_NONE;
+  step_ = Http1Step::Idle;
   user_callback_.Reset();
 }
 
 bool HttpProxyClientSocket::IsConnected() const {
-  return next_state_ == STATE_DONE && socket_->IsConnected();
+  return step_ == Http1Step::Established && socket_->IsConnected();
 }
 
 bool HttpProxyClientSocket::IsConnectedAndIdle() const {
-  return next_state_ == STATE_DONE && socket_->IsConnectedAndIdle();
+  return step_ == Http1Step::Established && socket_->IsConnectedAndIdle();
 }
 
 const NetLogWithSource& HttpProxyClientSocket::NetLog() const {
@@ -129,8 +137,9 @@ const NetLogWithSource& HttpProxyClientSocket::NetLog() const {
 }
 
 bool HttpProxyClientSocket::WasEverUsed() const {
-  if (socket_)
+  if (socket_) {
     return socket_->WasEverUsed();
+  }
   NOTREACHED();
 }
 
@@ -158,8 +167,9 @@ int HttpProxyClientSocket::Read(IOBuffer* buf,
                                 int buf_len,
                                 CompletionOnceCallback callback) {
   DCHECK(user_callback_.is_null());
-  if (!CheckDone())
+  if (!CheckDone()) {
     return ERR_TUNNEL_CONNECTION_FAILED;
+  }
 
   return socket_->Read(buf, buf_len, std::move(callback));
 }
@@ -168,8 +178,9 @@ int HttpProxyClientSocket::ReadIfReady(IOBuffer* buf,
                                        int buf_len,
                                        CompletionOnceCallback callback) {
   DCHECK(user_callback_.is_null());
-  if (!CheckDone())
+  if (!CheckDone()) {
     return ERR_TUNNEL_CONNECTION_FAILED;
+  }
 
   return socket_->ReadIfReady(buf, buf_len, std::move(callback));
 }
@@ -183,7 +194,7 @@ int HttpProxyClientSocket::Write(
     int buf_len,
     CompletionOnceCallback callback,
     const NetworkTrafficAnnotationTag& traffic_annotation) {
-  DCHECK_EQ(STATE_DONE, next_state_);
+  DCHECK_EQ(Http1Step::Established, step_);
   DCHECK(user_callback_.is_null());
 
   return socket_->Write(buf, buf_len, std::move(callback), traffic_annotation);
@@ -206,34 +217,24 @@ int HttpProxyClientSocket::GetLocalAddress(IPEndPoint* address) const {
 }
 
 int HttpProxyClientSocket::PrepareForAuthRestart() {
-  if (!response_.headers.get())
+  if (!response_.headers.get()) {
     return ERR_CONNECTION_RESET;
-
-  // If the connection can't be reused, return
-  // ERR_UNABLE_TO_REUSE_CONNECTION_FOR_PROXY_AUTH.  The request will be retried
-  // at a higher layer.
-  if (!response_.headers->IsKeepAlive() ||
-      !http_stream_parser_->CanFindEndOfResponse() || !socket_->IsConnected()) {
-    socket_->Disconnect();
-    return ERR_UNABLE_TO_REUSE_CONNECTION_FOR_PROXY_AUTH;
   }
 
-  // If the auth request had a body, need to drain it before reusing the socket.
-  if (!http_stream_parser_->IsResponseBodyComplete()) {
-    next_state_ = STATE_DRAIN_BODY;
-    drain_buf_ = base::MakeRefCounted<IOBufferWithSize>(kDrainBodyBufferSize);
-    return OK;
-  }
-
-  return DidDrainBodyForAuthRestart();
+  step_ = proxy_tunnel::http1_restart(
+      response_.headers->IsKeepAlive(),
+      http_stream_parser_->CanFindEndOfResponse(), socket_->IsConnected(),
+      http_stream_parser_->IsResponseBodyComplete());
+  return OK;
 }
 
-int HttpProxyClientSocket::DidDrainBodyForAuthRestart() {
+int HttpProxyClientSocket::ReuseSocketForAuth() {
   // Can't reuse the socket if there's still unread data on it.
-  if (!socket_->IsConnectedAndIdle())
+  if (!socket_->IsConnectedAndIdle()) {
     return ERR_UNABLE_TO_REUSE_CONNECTION_FOR_PROXY_AUTH;
+  }
 
-  next_state_ = STATE_GENERATE_AUTH_TOKEN;
+  step_ = Http1Step::GenerateToken;
   is_reused_ = true;
 
   // Reset the other member variables.
@@ -258,87 +259,119 @@ void HttpProxyClientSocket::DoCallback(int result) {
 }
 
 void HttpProxyClientSocket::OnIOComplete(int result) {
-  DCHECK_NE(STATE_NONE, next_state_);
-  DCHECK_NE(STATE_DONE, next_state_);
-  int rv = DoLoop(result);
-  if (rv != ERR_IO_PENDING)
+  DCHECK_NE(Http1Step::Idle, step_);
+  DCHECK_NE(Http1Step::Established, step_);
+  Complete(result);
+  int rv = step_ == Http1Step::Idle ? result : Drive();
+  if (rv != ERR_IO_PENDING) {
     DoCallback(rv);
+  }
 }
 
-int HttpProxyClientSocket::DoLoop(int last_io_result) {
-  DCHECK_NE(next_state_, STATE_NONE);
-  DCHECK_NE(next_state_, STATE_DONE);
-  int rv = last_io_result;
-  do {
-    State state = next_state_;
-    next_state_ = STATE_NONE;
-    switch (state) {
-      case STATE_GENERATE_AUTH_TOKEN:
-        DCHECK_EQ(OK, rv);
+// C++ performs the requested operation and owns callbacks, buffers and NetLog.
+// Keep the operation in step_ across ERR_IO_PENDING so both paths resume at
+// exactly the same transition in Rust.
+int HttpProxyClientSocket::Drive() {
+  for (;;) {
+    int rv = OK;
+    switch (step_) {
+      case Http1Step::GenerateToken:
         rv = DoGenerateAuthToken();
         break;
-      case STATE_GENERATE_AUTH_TOKEN_COMPLETE:
-        rv = DoGenerateAuthTokenComplete(rv);
-        break;
-      case STATE_CALCULATE_HEADERS:
-        DCHECK_EQ(OK, rv);
+      case Http1Step::CalculateHeaders:
         rv = DoCalculateHeaders();
         break;
-      case STATE_CALCULATE_HEADERS_COMPLETE:
-        rv = DoCalculateHeadersComplete(rv);
-        break;
-      case STATE_SEND_REQUEST:
-        DCHECK_EQ(OK, rv);
+      case Http1Step::SendRequest:
         net_log_.BeginEvent(
             NetLogEventType::HTTP_TRANSACTION_TUNNEL_SEND_REQUEST);
         rv = DoSendRequest();
         break;
-      case STATE_SEND_REQUEST_COMPLETE:
-        rv = DoSendRequestComplete(rv);
-        net_log_.EndEventWithNetErrorCode(
-            NetLogEventType::HTTP_TRANSACTION_TUNNEL_SEND_REQUEST, rv);
-        break;
-      case STATE_READ_HEADERS:
-        DCHECK_EQ(OK, rv);
+      case Http1Step::ReadHeaders:
         net_log_.BeginEvent(
             NetLogEventType::HTTP_TRANSACTION_TUNNEL_READ_HEADERS);
         rv = DoReadHeaders();
         break;
-      case STATE_READ_HEADERS_COMPLETE:
-        rv = DoReadHeadersComplete(rv);
-        net_log_.EndEventWithNetErrorCode(
-            NetLogEventType::HTTP_TRANSACTION_TUNNEL_READ_HEADERS, rv);
-        break;
-      case STATE_PROCESS_RESPONSE_HEADERS:
-        DCHECK_EQ(OK, rv);
+      case Http1Step::ProcessHeaders:
         rv = DoProcessResponseHeaders();
         break;
-      case STATE_PROCESS_RESPONSE_HEADERS_COMPLETE:
-        rv = DoProcessResponseHeadersComplete(rv);
-        break;
-      case STATE_PROCESS_RESPONSE_CODE:
-        DCHECK_EQ(OK, rv);
-        rv = DoProcessResponseCode();
-        break;
-      case STATE_DRAIN_BODY:
-        DCHECK_EQ(OK, rv);
+      case Http1Step::DrainBody:
+        if (!drain_buf_) {
+          drain_buf_ =
+              base::MakeRefCounted<IOBufferWithSize>(kDrainBodyBufferSize);
+        }
         rv = DoDrainBody();
         break;
-      case STATE_DRAIN_BODY_COMPLETE:
-        rv = DoDrainBodyComplete(rv);
-        break;
-      case STATE_DONE:
-        break;
-      default:
-        NOTREACHED() << "bad state";
+      case Http1Step::ReuseSocket:
+        step_ = Http1Step::Idle;
+        rv = ReuseSocketForAuth();
+        if (rv != OK) {
+          return rv;
+        }
+        continue;
+      case Http1Step::Disconnect:
+        socket_->Disconnect();
+        [[fallthrough]];
+      case Http1Step::CannotReuse:
+        step_ = Http1Step::Idle;
+        return ERR_UNABLE_TO_REUSE_CONNECTION_FOR_PROXY_AUTH;
+      case Http1Step::Challenge:
+        step_ = Http1Step::Idle;
+        SanitizeProxyAuth(response_);
+        return HandleProxyAuthChallenge(auth_.get(), &response_, net_log_);
+      case Http1Step::Reject:
+        step_ = Http1Step::Idle;
+        return ERR_TUNNEL_CONNECTION_FAILED;
+      case Http1Step::Established:
+        return OK;
+      case Http1Step::Idle:
+        NOTREACHED();
     }
-  } while (rv != ERR_IO_PENDING && next_state_ != STATE_NONE &&
-           next_state_ != STATE_DONE);
-  return rv;
+    if (rv == ERR_IO_PENDING) {
+      return rv;
+    }
+    Complete(rv);
+    if (step_ == Http1Step::Idle) {
+      return rv;
+    }
+  }
+}
+
+void HttpProxyClientSocket::Complete(int result) {
+  DCHECK_NE(ERR_IO_PENDING, result);
+  proxy_tunnel::Http1Input input{};
+  if (step_ == Http1Step::GenerateToken) {
+    input.request_ready = !request_line_.empty();
+  } else if (step_ == Http1Step::ReadHeaders && result >= 0) {
+    input.http_1_or_later =
+        response_.headers->GetHttpVersion() >= HttpVersion(1, 0);
+  } else if (step_ == Http1Step::ProcessHeaders && result == OK) {
+    input.status = response_.headers->response_code();
+    input.buffered = http_stream_parser_->IsMoreDataBuffered();
+  } else if (step_ == Http1Step::DrainBody && result >= 0) {
+    input.body_complete = http_stream_parser_->IsResponseBodyComplete();
+  }
+  const auto operation = step_;
+  step_ = proxy_tunnel::http1_next(operation, result, input);
+  if (operation == Http1Step::SendRequest) {
+    net_log_.EndEventWithNetErrorCode(
+        NetLogEventType::HTTP_TRANSACTION_TUNNEL_SEND_REQUEST,
+        result < 0 ? result : OK);
+  } else if (operation == Http1Step::ReadHeaders) {
+    if (step_ == Http1Step::ProcessHeaders) {
+      NetLogResponseHeaders(
+          net_log_,
+          NetLogEventType::HTTP_TRANSACTION_READ_TUNNEL_RESPONSE_HEADERS,
+          response_.headers.get());
+    }
+    net_log_.EndEventWithNetErrorCode(
+        NetLogEventType::HTTP_TRANSACTION_TUNNEL_READ_HEADERS,
+        result < 0
+            ? result
+            : (step_ == Http1Step::Reject ? ERR_TUNNEL_CONNECTION_FAILED : OK));
+  }
 }
 
 int HttpProxyClientSocket::DoGenerateAuthToken() {
-  next_state_ = STATE_GENERATE_AUTH_TOKEN_COMPLETE;
   return auth_->MaybeGenerateAuthToken(
       &request_, response_.ssl_info,
       base::BindOnce(&HttpProxyClientSocket::OnIOComplete,
@@ -346,21 +379,7 @@ int HttpProxyClientSocket::DoGenerateAuthToken() {
       net_log_);
 }
 
-int HttpProxyClientSocket::DoGenerateAuthTokenComplete(int result) {
-  DCHECK_NE(ERR_IO_PENDING, result);
-  if (result == OK) {
-    next_state_ = STATE_CALCULATE_HEADERS;
-  }
-  return result;
-}
-
 int HttpProxyClientSocket::DoCalculateHeaders() {
-  if (!request_line_.empty()) {
-    next_state_ = STATE_SEND_REQUEST;
-    return OK;
-  }
-  next_state_ = STATE_CALCULATE_HEADERS_COMPLETE;
-
   authorization_headers_.Clear();
   proxy_delegate_headers_.Clear();
 
@@ -402,19 +421,7 @@ void HttpProxyClientSocket::OnBeforeTunnelRequestComplete(
   }
 }
 
-int HttpProxyClientSocket::DoCalculateHeadersComplete(int result) {
-  DCHECK_NE(ERR_IO_PENDING, result);
-  if (result != OK) {
-    return result;
-  }
-  next_state_ = STATE_SEND_REQUEST;
-
-  return result;
-}
-
 int HttpProxyClientSocket::DoSendRequest() {
-  next_state_ = STATE_SEND_REQUEST_COMPLETE;
-
   // This is constructed lazily (instead of within our Start method), so that
   // we have proxy info available.
   if (request_line_.empty()) {
@@ -442,40 +449,12 @@ int HttpProxyClientSocket::DoSendRequest() {
                      base::Unretained(this)));
 }
 
-int HttpProxyClientSocket::DoSendRequestComplete(int result) {
-  if (result < 0)
-    return result;
-
-  next_state_ = STATE_READ_HEADERS;
-  return OK;
-}
-
 int HttpProxyClientSocket::DoReadHeaders() {
-  next_state_ = STATE_READ_HEADERS_COMPLETE;
   return http_stream_parser_->ReadResponseHeaders(base::BindOnce(
       &HttpProxyClientSocket::OnIOComplete, base::Unretained(this)));
 }
 
-int HttpProxyClientSocket::DoReadHeadersComplete(int result) {
-  if (result < 0)
-    return result;
-
-  // Require the "HTTP/1.x" status line for SSL CONNECT.
-  if (response_.headers->GetHttpVersion() < HttpVersion(1, 0))
-    return ERR_TUNNEL_CONNECTION_FAILED;
-
-  next_state_ = STATE_PROCESS_RESPONSE_HEADERS;
-
-  NetLogResponseHeaders(
-      net_log_, NetLogEventType::HTTP_TRANSACTION_READ_TUNNEL_RESPONSE_HEADERS,
-      response_.headers.get());
-
-  return OK;
-}
-
 int HttpProxyClientSocket::DoProcessResponseHeaders() {
-  next_state_ = STATE_PROCESS_RESPONSE_HEADERS_COMPLETE;
-
   if (proxy_delegate_) {
     return proxy_delegate_->OnTunnelHeadersReceived(
         proxy_chain_, proxy_chain_index_, *response_.headers,
@@ -486,63 +465,16 @@ int HttpProxyClientSocket::DoProcessResponseHeaders() {
   return OK;
 }
 
-int HttpProxyClientSocket::DoProcessResponseHeadersComplete(int result) {
-  DCHECK_NE(ERR_IO_PENDING, result);
-  if (result != OK) {
-    return result;
-  }
-
-  next_state_ = STATE_PROCESS_RESPONSE_CODE;
-  return OK;
-}
-
-int HttpProxyClientSocket::DoProcessResponseCode() {
-  using proxy_tunnel::ResponseAction;
-  switch (proxy_tunnel::response_action(response_.headers->response_code())) {
-    case ResponseAction::Establish:
-      if (http_stream_parser_->IsMoreDataBuffered())
-        // The proxy sent extraneous data after the headers.
-        return ERR_TUNNEL_CONNECTION_FAILED;
-
-      next_state_ = STATE_DONE;
-      return OK;
-
-    case ResponseAction::Authenticate:
-      // Leave STATE_NONE set until authentication is restarted.
-      SanitizeProxyAuth(response_);
-      return HandleProxyAuthChallenge(auth_.get(), &response_, net_log_);
-
-    default:
-      // Never pass a proxy response body off as content from the tunnel
-      // endpoint, including redirects (crbug.com/7338, crbug.com/137891).
-      return ERR_TUNNEL_CONNECTION_FAILED;
-  }
-}
-
 int HttpProxyClientSocket::DoDrainBody() {
   DCHECK(drain_buf_.get());
-  next_state_ = STATE_DRAIN_BODY_COMPLETE;
   return http_stream_parser_->ReadResponseBody(
       drain_buf_.get(), kDrainBodyBufferSize,
       base::BindOnce(&HttpProxyClientSocket::OnIOComplete,
                      base::Unretained(this)));
 }
 
-int HttpProxyClientSocket::DoDrainBodyComplete(int result) {
-  if (result < 0)
-    return ERR_UNABLE_TO_REUSE_CONNECTION_FOR_PROXY_AUTH;
-
-  if (!http_stream_parser_->IsResponseBodyComplete()) {
-    // Keep draining.
-    next_state_ = STATE_DRAIN_BODY;
-    return OK;
-  }
-
-  return DidDrainBodyForAuthRestart();
-}
-
 bool HttpProxyClientSocket::CheckDone() {
-  if (next_state_ != STATE_DONE) {
+  if (step_ != Http1Step::Established) {
     // We're trying to read the body of the response but we're still trying
     // to establish an SSL tunnel through the proxy.  We can't read these
     // bytes when establishing a tunnel because they might be controlled by

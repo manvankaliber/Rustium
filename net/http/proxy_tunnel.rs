@@ -13,13 +13,88 @@ mod ffi {
         Authenticate,
     }
 
+    // The outstanding native operation is also the resume point for an
+    // asynchronous completion. Terminal actions never issue another I/O.
+    #[repr(u8)]
+    #[derive(Debug, PartialEq, Eq)]
+    enum Http1Step {
+        Idle,
+        GenerateToken,
+        CalculateHeaders,
+        SendRequest,
+        ReadHeaders,
+        ProcessHeaders,
+        DrainBody,
+        ReuseSocket,
+        Disconnect,
+        CannotReuse,
+        Reject,
+        Challenge,
+        Established,
+    }
+
+    #[derive(Default)]
+    struct Http1Input {
+        request_ready: bool,
+        http_1_or_later: bool,
+        status: i32,
+        buffered: bool,
+        body_complete: bool,
+    }
+
     extern "Rust" {
+        fn http1_restart(
+            keep_alive: bool,
+            framed: bool,
+            connected: bool,
+            complete: bool,
+        ) -> Http1Step;
+        fn http1_next(step: Http1Step, result: i32, input: Http1Input) -> Http1Step;
         fn response_action(status: i32) -> ResponseAction;
         fn keep_challenge_header(name: &[u8]) -> bool;
     }
 }
 
-use ffi::ResponseAction;
+use ffi::{Http1Input, Http1Step, ResponseAction};
+
+// A challenge body with no known end cannot be separated from a new response.
+// The idle check is intentionally deferred until after the last body read.
+fn http1_restart(keep_alive: bool, framed: bool, connected: bool, complete: bool) -> Http1Step {
+    if !keep_alive || !framed || !connected {
+        Http1Step::Disconnect
+    } else if complete {
+        Http1Step::ReuseSocket
+    } else {
+        Http1Step::DrainBody
+    }
+}
+
+// Both synchronous and asynchronous native completions enter here. Idle
+// propagates the original result. A failed drain requires a new connection.
+fn http1_next(step: Http1Step, result: i32, input: Http1Input) -> Http1Step {
+    use Http1Step as Step;
+    match step {
+        Step::DrainBody if result < 0 => Step::CannotReuse,
+        _ if result < 0 => Step::Idle,
+        Step::GenerateToken | Step::CalculateHeaders | Step::ProcessHeaders if result != 0 => {
+            Step::Idle
+        }
+        Step::GenerateToken if !input.request_ready => Step::CalculateHeaders,
+        Step::GenerateToken | Step::CalculateHeaders => Step::SendRequest,
+        Step::SendRequest => Step::ReadHeaders,
+        Step::ReadHeaders if input.http_1_or_later => Step::ProcessHeaders,
+        Step::ReadHeaders => Step::Reject,
+        Step::ProcessHeaders => match response_action(input.status) {
+            ResponseAction::Establish if !input.buffered => Step::Established,
+            ResponseAction::Authenticate => Step::Challenge,
+            // Buffered data before CONNECT completes cannot be tunnel data.
+            _ => Step::Reject,
+        },
+        Step::DrainBody if !input.body_complete => Step::DrainBody,
+        Step::DrainBody => Step::ReuseSocket,
+        _ => Step::Reject,
+    }
+}
 
 // Only 200 establishes a tunnel. Never forward another proxy response as
 // target content, even a different 2xx or a redirect (crbug.com/137891).
@@ -50,6 +125,20 @@ fn keep_challenge_header(name: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn challenge_drain_and_connect_boundaries() {
+        use Http1Step as Step;
+        assert_eq!(http1_restart(true, false, true, true), Step::Disconnect);
+        assert_eq!(http1_restart(true, true, true, false), Step::DrainBody);
+        assert_eq!(http1_next(Step::DrainBody, -7, Http1Input::default()), Step::CannotReuse);
+        let mut input = Http1Input { body_complete: true, ..Default::default() };
+        assert_eq!(http1_next(Step::DrainBody, 4, input), Step::ReuseSocket);
+        input = Http1Input { status: 407, buffered: true, ..Default::default() };
+        assert_eq!(http1_next(Step::ProcessHeaders, 0, input), Step::Challenge);
+        input = Http1Input { status: 200, buffered: true, ..Default::default() };
+        assert_eq!(http1_next(Step::ProcessHeaders, 0, input), Step::Reject);
+    }
 
     #[test]
     fn only_connect_and_proxy_challenges_can_proceed() {
