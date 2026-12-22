@@ -9,23 +9,26 @@
 #include <stdint.h>
 
 #include <memory>
-#include <string>
+#include <optional>
 
 #include "base/memory/scoped_refptr.h"
 #include "net/base/address_list.h"
 #include "net/base/completion_once_callback.h"
-#include "net/base/completion_repeating_callback.h"
 #include "net/base/host_port_pair.h"
 #include "net/base/net_errors.h"
 #include "net/base/net_export.h"
 #include "net/log/net_log_with_source.h"
 #include "net/socket/stream_socket.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
 
-class DrainableIOBuffer;
-class GrowableIOBuffer;
+namespace socks_handshake {
+struct Handshake;
+}  // namespace socks_handshake
+
+class IOBufferWithSize;
 
 // This StreamSocket is used to setup a SOCKSv5 handshake with a socks proxy.
 // Currently no SOCKSv5 authentication is supported.
@@ -77,51 +80,24 @@ class NET_EXPORT_PRIVATE SOCKS5ClientSocket : public StreamSocket {
   int GetLocalAddress(IPEndPoint* address) const override;
 
  private:
-  enum State {
-    STATE_GREET_WRITE,
-    STATE_GREET_WRITE_COMPLETE,
-    STATE_GREET_READ,
-    STATE_GREET_READ_COMPLETE,
-    STATE_HANDSHAKE_WRITE,
-    STATE_HANDSHAKE_WRITE_COMPLETE,
-    STATE_HANDSHAKE_READ,
-    STATE_HANDSHAKE_READ_COMPLETE,
-    STATE_NONE,
-  };
-
   void DoCallback(int result);
   void OnIOComplete(int result);
   void OnReadWriteComplete(CompletionOnceCallback callback, int result);
 
-  int DoLoop(int last_io_result);
-  int DoHandshakeRead();
-  int DoHandshakeReadComplete(int result);
-  int DoHandshakeWrite();
-  int DoHandshakeWriteComplete(int result);
-  int DoGreetRead();
-  int DoGreetReadComplete(int result);
-  int DoGreetWrite();
-  int DoGreetWriteComplete(int result);
-
-  // Creates a DrainableIOBuffer containing the SOCKS handshake.
-  scoped_refptr<DrainableIOBuffer> BuildHandshakeWriteBuffer() const;
-
-  CompletionRepeatingCallback io_callback_;
+  int DriveHandshake();
+  int DoHandshakeIO(bool read);
+  int CompleteHandshakeIO(int result);
+  void ResetHandshake();
 
   // Stores the underlying socket.
   std::unique_ptr<StreamSocket> transport_socket_;
 
-  State next_state_ = STATE_NONE;
-
   // Stores the callback to the layer above, called on completing Connect().
   CompletionOnceCallback user_callback_;
 
-  // The write buffer used for both the handshake and greet data. Once entirely
-  // written, it's time to advance to the next phase.
-  scoped_refptr<DrainableIOBuffer> write_buf_;
-
-  // The read buffer used for both the handshake and greet data.
-  scoped_refptr<GrowableIOBuffer> read_buf_;
+  std::optional<rust::Box<socks_handshake::Handshake>> handshake_;
+  // Owns the bytes passed to the transport across asynchronous I/O.
+  scoped_refptr<IOBufferWithSize> handshake_buf_;
 
   // This becomes true when the SOCKS handshake has completed and the
   // overlying connection is free to communicate.

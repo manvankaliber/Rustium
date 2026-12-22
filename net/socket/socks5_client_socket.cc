@@ -8,13 +8,13 @@
 #include <stdint.h>
 
 #include <utility>
-#include <vector>
 
 #include "base/check.h"
 #include "base/check_op.h"
 #include "base/containers/span_rust.h"
 #include "base/functional/bind.h"
 #include "base/notreached.h"
+#include "base/numerics/safe_conversions.h"
 #include "net/base/io_buffer.h"
 #include "net/log/net_log_event_type.h"
 #include "net/socket/socks_handshake.rs.h"
@@ -24,31 +24,61 @@ namespace net {
 
 namespace {
 
-using socks_handshake::Socks5Response;
-using socks_handshake::Socks5Status;
+using socks_handshake::Failure;
+using socks_handshake::Operation;
+using socks_handshake::Socks5Phase;
 
-int LogSocks5ResponseError(const NetLogWithSource& net_log,
-                          const Socks5Response& response) {
-  switch (response.status) {
-    case Socks5Status::UnexpectedVersion:
+NetLogEventType EventForPhase(Socks5Phase phase) {
+  switch (phase) {
+    case Socks5Phase::GreetingWrite:
+      return NetLogEventType::SOCKS5_GREET_WRITE;
+    case Socks5Phase::GreetingRead:
+      return NetLogEventType::SOCKS5_GREET_READ;
+    case Socks5Phase::ConnectWrite:
+      return NetLogEventType::SOCKS5_HANDSHAKE_WRITE;
+    case Socks5Phase::ConnectRead:
+      return NetLogEventType::SOCKS5_HANDSHAKE_READ;
+  }
+  NOTREACHED();
+}
+
+int LogSocks5Error(const NetLogWithSource& net_log,
+                   const socks_handshake::FailureInfo& error) {
+  switch (error.reason) {
+    case Failure::Transport:
+      return error.value;
+    case Failure::HostnameTooBig:
+      // The existing greeting event starts before hostname validation.
+      net_log.BeginEvent(NetLogEventType::SOCKS5_GREET_WRITE);
+      net_log.AddEvent(NetLogEventType::SOCKS_HOSTNAME_TOO_BIG);
+      break;
+    case Failure::GreetingClosed:
+      net_log.AddEvent(
+          NetLogEventType::SOCKS_UNEXPECTEDLY_CLOSED_DURING_GREETING);
+      break;
+    case Failure::ConnectClosed:
+      net_log.AddEvent(
+          NetLogEventType::SOCKS_UNEXPECTEDLY_CLOSED_DURING_HANDSHAKE);
+      break;
+    case Failure::UnexpectedVersion:
       net_log.AddEventWithIntParams(NetLogEventType::SOCKS_UNEXPECTED_VERSION,
-                                   "version", response.value);
+                                    "version", error.value);
       break;
-    case Socks5Status::UnexpectedAuth:
+    case Failure::UnexpectedAuth:
       net_log.AddEventWithIntParams(NetLogEventType::SOCKS_UNEXPECTED_AUTH,
-                                   "method", response.value);
+                                    "method", error.value);
       break;
-    case Socks5Status::ServerError:
+    case Failure::ServerError:
       net_log.AddEventWithIntParams(NetLogEventType::SOCKS_SERVER_ERROR,
-                                   "error_code", response.value);
+                                    "error_code", error.value);
       break;
-    case Socks5Status::UnknownAddressType:
+    case Failure::UnknownAddressType:
       net_log.AddEventWithIntParams(NetLogEventType::SOCKS_UNKNOWN_ADDRESS_TYPE,
-                                   "address_type", response.value);
+                                    "address_type", error.value);
       break;
-    case Socks5Status::InvalidLength:
+    case Failure::InvalidReply:
       break;
-    case Socks5Status::Ok:
+    default:
       NOTREACHED();
   }
   return ERR_SOCKS_CONNECTION_FAILED;
@@ -60,9 +90,7 @@ SOCKS5ClientSocket::SOCKS5ClientSocket(
     std::unique_ptr<StreamSocket> transport_socket,
     const HostPortPair& destination,
     const NetworkTrafficAnnotationTag& traffic_annotation)
-    : io_callback_(base::BindRepeating(&SOCKS5ClientSocket::OnIOComplete,
-                                       base::Unretained(this))),
-      transport_socket_(std::move(transport_socket)),
+    : transport_socket_(std::move(transport_socket)),
       destination_(destination),
       net_log_(transport_socket_->NetLog()),
       traffic_annotation_(traffic_annotation) {}
@@ -73,23 +101,24 @@ SOCKS5ClientSocket::~SOCKS5ClientSocket() {
 
 int SOCKS5ClientSocket::Connect(CompletionOnceCallback callback) {
   DCHECK(transport_socket_);
-  DCHECK_EQ(STATE_NONE, next_state_);
+  DCHECK(!handshake_);
   DCHECK(user_callback_.is_null());
 
   // If already connected, then just return OK.
-  if (completed_handshake_)
+  if (completed_handshake_) {
     return OK;
+  }
 
   net_log_.BeginEvent(NetLogEventType::SOCKS5_CONNECT);
 
-  next_state_ = STATE_GREET_WRITE;
-  write_buf_.reset();
-  read_buf_.reset();
-
-  int rv = DoLoop(OK);
+  handshake_.emplace(socks_handshake::new_socks5(
+      base::SpanToRustSlice(base::as_byte_span(destination_.host())),
+      destination_.port()));
+  int rv = DriveHandshake();
   if (rv == ERR_IO_PENDING) {
     user_callback_ = std::move(callback);
   } else {
+    ResetHandshake();
     net_log_.EndEventWithNetErrorCode(NetLogEventType::SOCKS5_CONNECT, rv);
   }
   return rv;
@@ -99,9 +128,7 @@ void SOCKS5ClientSocket::Disconnect() {
   completed_handshake_ = false;
   transport_socket_->Disconnect();
 
-  // Reset other states to make sure they aren't mistakenly used later.
-  // These are the states initialized by Connect().
-  next_state_ = STATE_NONE;
+  ResetHandshake();
   user_callback_.Reset();
 }
 
@@ -122,14 +149,16 @@ bool SOCKS5ClientSocket::WasEverUsed() const {
 }
 
 NextProto SOCKS5ClientSocket::GetNegotiatedProtocol() const {
-  if (transport_socket_)
+  if (transport_socket_) {
     return transport_socket_->GetNegotiatedProtocol();
+  }
   NOTREACHED();
 }
 
 bool SOCKS5ClientSocket::GetSSLInfo(SSLInfo* ssl_info) {
-  if (transport_socket_)
+  if (transport_socket_) {
     return transport_socket_->GetSSLInfo(ssl_info);
+  }
   NOTREACHED();
 }
 
@@ -147,7 +176,7 @@ int SOCKS5ClientSocket::Read(IOBuffer* buf,
                              int buf_len,
                              CompletionOnceCallback callback) {
   DCHECK(completed_handshake_);
-  DCHECK_EQ(STATE_NONE, next_state_);
+  DCHECK(!handshake_);
   DCHECK(user_callback_.is_null());
   DCHECK(!callback.is_null());
 
@@ -155,8 +184,9 @@ int SOCKS5ClientSocket::Read(IOBuffer* buf,
       buf, buf_len,
       base::BindOnce(&SOCKS5ClientSocket::OnReadWriteComplete,
                      base::Unretained(this), std::move(callback)));
-  if (rv > 0)
+  if (rv > 0) {
     was_ever_used_ = true;
+  }
   return rv;
 }
 
@@ -168,7 +198,7 @@ int SOCKS5ClientSocket::Write(
     CompletionOnceCallback callback,
     const NetworkTrafficAnnotationTag& traffic_annotation) {
   DCHECK(completed_handshake_);
-  DCHECK_EQ(STATE_NONE, next_state_);
+  DCHECK(!handshake_);
   DCHECK(user_callback_.is_null());
   DCHECK(!callback.is_null());
 
@@ -177,8 +207,9 @@ int SOCKS5ClientSocket::Write(
       base::BindOnce(&SOCKS5ClientSocket::OnReadWriteComplete,
                      base::Unretained(this), std::move(callback)),
       traffic_annotation);
-  if (rv > 0)
+  if (rv > 0) {
     was_ever_used_ = true;
+  }
   return rv;
 }
 
@@ -200,9 +231,13 @@ void SOCKS5ClientSocket::DoCallback(int result) {
 }
 
 void SOCKS5ClientSocket::OnIOComplete(int result) {
-  DCHECK_NE(STATE_NONE, next_state_);
-  int rv = DoLoop(result);
+  DCHECK(handshake_);
+  int rv = CompleteHandshakeIO(result);
+  if (rv == OK) {
+    rv = DriveHandshake();
+  }
   if (rv != ERR_IO_PENDING) {
+    ResetHandshake();
     net_log_.EndEvent(NetLogEventType::SOCKS5_CONNECT);
     DoCallback(rv);
   }
@@ -213,229 +248,81 @@ void SOCKS5ClientSocket::OnReadWriteComplete(CompletionOnceCallback callback,
   DCHECK_NE(ERR_IO_PENDING, result);
   DCHECK(!callback.is_null());
 
-  if (result > 0)
+  if (result > 0) {
     was_ever_used_ = true;
+  }
   std::move(callback).Run(result);
 }
 
-int SOCKS5ClientSocket::DoLoop(int last_io_result) {
-  DCHECK_NE(next_state_, STATE_NONE);
-  int rv = last_io_result;
-  do {
-    State state = next_state_;
-    next_state_ = STATE_NONE;
-    switch (state) {
-      case STATE_GREET_WRITE:
-        DCHECK_EQ(OK, rv);
-        net_log_.BeginEvent(NetLogEventType::SOCKS5_GREET_WRITE);
-        rv = DoGreetWrite();
+int SOCKS5ClientSocket::DriveHandshake() {
+  for (;;) {
+    const auto operation = (*handshake_)->operation();
+    switch (operation) {
+      case Operation::Complete:
+        completed_handshake_ = true;
+        return OK;
+      case Operation::Failed:
+        return LogSocks5Error(net_log_, (*handshake_)->failure());
+      case Operation::Read:
+      case Operation::Write:
         break;
-      case STATE_GREET_WRITE_COMPLETE:
-        rv = DoGreetWriteComplete(rv);
-        net_log_.EndEventWithNetErrorCode(NetLogEventType::SOCKS5_GREET_WRITE,
-                                          rv);
-        break;
-      case STATE_GREET_READ:
-        DCHECK_EQ(OK, rv);
-        net_log_.BeginEvent(NetLogEventType::SOCKS5_GREET_READ);
-        rv = DoGreetRead();
-        break;
-      case STATE_GREET_READ_COMPLETE:
-        rv = DoGreetReadComplete(rv);
-        net_log_.EndEventWithNetErrorCode(NetLogEventType::SOCKS5_GREET_READ,
-                                          rv);
-        break;
-      case STATE_HANDSHAKE_WRITE:
-        DCHECK_EQ(OK, rv);
-        net_log_.BeginEvent(NetLogEventType::SOCKS5_HANDSHAKE_WRITE);
-        rv = DoHandshakeWrite();
-        break;
-      case STATE_HANDSHAKE_WRITE_COMPLETE:
-        rv = DoHandshakeWriteComplete(rv);
-        net_log_.EndEventWithNetErrorCode(
-            NetLogEventType::SOCKS5_HANDSHAKE_WRITE, rv);
-        break;
-      case STATE_HANDSHAKE_READ:
-        DCHECK_EQ(OK, rv);
-        net_log_.BeginEvent(NetLogEventType::SOCKS5_HANDSHAKE_READ);
-        rv = DoHandshakeRead();
-        break;
-      case STATE_HANDSHAKE_READ_COMPLETE:
-        rv = DoHandshakeReadComplete(rv);
-        net_log_.EndEventWithNetErrorCode(
-            NetLogEventType::SOCKS5_HANDSHAKE_READ, rv);
-        break;
-      default:
-        NOTREACHED() << "bad state";
+      case Operation::Resolve:
+        NOTREACHED();
     }
-  } while (rv != ERR_IO_PENDING && next_state_ != STATE_NONE);
+
+    net_log_.BeginEvent(EventForPhase((*handshake_)->socks5_phase()));
+    int result = DoHandshakeIO(operation == Operation::Read);
+    if (result == ERR_IO_PENDING) {
+      return result;
+    }
+    result = CompleteHandshakeIO(result);
+    if (result != OK) {
+      return result;
+    }
+  }
+}
+
+int SOCKS5ClientSocket::CompleteHandshakeIO(int result) {
+  auto& handshake = **handshake_;
+  const auto event = EventForPhase(handshake.socks5_phase());
+  base::span<const uint8_t> input;
+  if (handshake.operation() == Operation::Read && result > 0) {
+    CHECK_LE(static_cast<size_t>(result), handshake.read_size());
+    input = handshake_buf_->first(result);
+  }
+  handshake.io_complete(result, base::SpanToRustSlice(input));
+  const int rv = handshake.operation() == Operation::Failed
+                     ? LogSocks5Error(net_log_, handshake.failure())
+                     : OK;
+  net_log_.EndEventWithNetErrorCode(event, rv);
   return rv;
 }
 
-int SOCKS5ClientSocket::DoGreetWrite() {
-  if (!write_buf_) {
-    if (socks_handshake::socks5_connect_request_size(
-            destination_.host().size()) == 0) {
-      net_log_.AddEvent(NetLogEventType::SOCKS_HOSTNAME_TOO_BIG);
-      return ERR_SOCKS_CONNECTION_FAILED;
-    }
-
-    // Rust returns a slice over static greeting bytes.
-    const auto greeting = socks_handshake::socks5_greeting();
-    auto greet_buffer = base::MakeRefCounted<WrappedIOBuffer>(
-        base::span<const uint8_t>(greeting));
-    const size_t size = greeting.size();
-    write_buf_ = base::MakeRefCounted<DrainableIOBuffer>(
-        std::move(greet_buffer), size);
+int SOCKS5ClientSocket::DoHandshakeIO(bool read) {
+  const auto& handshake = **handshake_;
+  const auto bytes =
+      read ? rust::Slice<const uint8_t>() : handshake.write_bytes();
+  const int size =
+      base::checked_cast<int>(read ? handshake.read_size() : bytes.size());
+  if (!handshake_buf_ || handshake_buf_->size() < size) {
+    handshake_buf_ = base::MakeRefCounted<IOBufferWithSize>(size);
   }
 
-  next_state_ = STATE_GREET_WRITE_COMPLETE;
-  return transport_socket_->Write(write_buf_.get(),
-                                  write_buf_->BytesRemaining(), io_callback_,
-                                  traffic_annotation_);
+  auto callback =
+      base::BindOnce(&SOCKS5ClientSocket::OnIOComplete, base::Unretained(this));
+  if (read) {
+    return transport_socket_->Read(handshake_buf_.get(), size,
+                                   std::move(callback));
+  }
+  // Keep the transport buffer independent of the Rust state on cancellation.
+  handshake_buf_->first(size).copy_from(base::span<const uint8_t>(bytes));
+  return transport_socket_->Write(handshake_buf_.get(), size,
+                                  std::move(callback), traffic_annotation_);
 }
 
-int SOCKS5ClientSocket::DoGreetWriteComplete(int result) {
-  if (result < 0)
-    return result;
-
-  write_buf_->DidConsume(result);
-  if (write_buf_->BytesRemaining() == 0) {
-    write_buf_.reset();
-    next_state_ = STATE_GREET_READ;
-  } else {
-    next_state_ = STATE_GREET_WRITE;
-  }
-  return OK;
-}
-
-int SOCKS5ClientSocket::DoGreetRead() {
-  next_state_ = STATE_GREET_READ_COMPLETE;
-  if (!read_buf_) {
-    read_buf_ = base::MakeRefCounted<GrowableIOBuffer>();
-    read_buf_->SetCapacity(socks_handshake::socks5_greeting_reply_size());
-  }
-  return transport_socket_->Read(read_buf_.get(),
-                                 read_buf_->RemainingCapacity(), io_callback_);
-}
-
-int SOCKS5ClientSocket::DoGreetReadComplete(int result) {
-  if (result < 0)
-    return result;
-
-  if (result == 0) {
-    net_log_.AddEvent(
-        NetLogEventType::SOCKS_UNEXPECTEDLY_CLOSED_DURING_GREETING);
-    return ERR_SOCKS_CONNECTION_FAILED;
-  }
-
-  read_buf_->DidConsume(result);
-  if (read_buf_->RemainingCapacity() > 0) {
-    next_state_ = STATE_GREET_READ;
-    return OK;
-  }
-
-  const auto response = socks_handshake::parse_socks5_greeting(
-      base::SpanToRustSlice(read_buf_->span_before_offset()));
-  if (response.status != Socks5Status::Ok) {
-    return LogSocks5ResponseError(net_log_, response);
-  }
-
-  read_buf_.reset();
-  next_state_ = STATE_HANDSHAKE_WRITE;
-  return OK;
-}
-
-scoped_refptr<DrainableIOBuffer> SOCKS5ClientSocket::BuildHandshakeWriteBuffer()
-    const {
-  const auto host = base::as_byte_span(destination_.host());
-  std::vector<uint8_t> request(
-      socks_handshake::socks5_connect_request_size(host.size()));
-  CHECK(socks_handshake::write_socks5_connect_request(
-      base::SpanToRustSlice(host), destination_.port(),
-      rust::Slice<uint8_t>(request)));
-
-  const size_t size = request.size();
-  auto buffer = base::MakeRefCounted<VectorIOBuffer>(std::move(request));
-  return base::MakeRefCounted<DrainableIOBuffer>(std::move(buffer), size);
-}
-
-// Writes the SOCKS handshake data to the underlying socket connection.
-int SOCKS5ClientSocket::DoHandshakeWrite() {
-  next_state_ = STATE_HANDSHAKE_WRITE_COMPLETE;
-
-  if (!write_buf_) {
-    write_buf_ = BuildHandshakeWriteBuffer();
-  }
-
-  return transport_socket_->Write(write_buf_.get(),
-                                  write_buf_->BytesRemaining(), io_callback_,
-                                  traffic_annotation_);
-}
-
-int SOCKS5ClientSocket::DoHandshakeWriteComplete(int result) {
-  if (result < 0)
-    return result;
-
-  // We ignore the case when result is 0, since the underlying Write
-  // may return spurious writes while waiting on the socket.
-
-  write_buf_->DidConsume(result);
-  if (write_buf_->BytesRemaining() == 0) {
-    write_buf_.reset();
-    next_state_ = STATE_HANDSHAKE_READ;
-  } else {
-    next_state_ = STATE_HANDSHAKE_WRITE;
-  }
-
-  return OK;
-}
-
-int SOCKS5ClientSocket::DoHandshakeRead() {
-  next_state_ = STATE_HANDSHAKE_READ_COMPLETE;
-
-  if (!read_buf_) {
-    read_buf_ = base::MakeRefCounted<GrowableIOBuffer>();
-    read_buf_->SetCapacity(socks_handshake::socks5_reply_prefix_size());
-  }
-
-  return transport_socket_->Read(read_buf_.get(),
-                                 read_buf_->RemainingCapacity(), io_callback_);
-}
-
-int SOCKS5ClientSocket::DoHandshakeReadComplete(int result) {
-  if (result < 0)
-    return result;
-
-  // The underlying socket closed unexpectedly.
-  if (result == 0) {
-    net_log_.AddEvent(
-        NetLogEventType::SOCKS_UNEXPECTEDLY_CLOSED_DURING_HANDSHAKE);
-    return ERR_SOCKS_CONNECTION_FAILED;
-  }
-
-  read_buf_->DidConsume(result);
-
-  if (read_buf_->RemainingCapacity() != 0) {
-    next_state_ = STATE_HANDSHAKE_READ;
-    return OK;
-  }
-
-  if (read_buf_->offset() == socks_handshake::socks5_reply_prefix_size()) {
-    const auto response = socks_handshake::parse_socks5_reply_prefix(
-        base::SpanToRustSlice(read_buf_->span_before_offset()));
-    if (response.status != Socks5Status::Ok) {
-      return LogSocks5ResponseError(net_log_, response);
-    }
-    read_buf_->SetCapacity(response.reply_size);
-    next_state_ = STATE_HANDSHAKE_READ;
-    return OK;
-  }
-
-  // The rest of the response describes the proxy's bound endpoint.
-  completed_handshake_ = true;
-  read_buf_.reset();
-  return OK;
+void SOCKS5ClientSocket::ResetHandshake() {
+  handshake_.reset();
+  handshake_buf_.reset();
 }
 
 int SOCKS5ClientSocket::GetPeerAddress(IPEndPoint* address) const {
