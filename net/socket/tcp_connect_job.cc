@@ -10,7 +10,6 @@
 #include "net/socket/connect_job_rust_native.h"
 #include "net/socket/tcp_connect_fallback_rust_native.h"
 
-#include <algorithm>
 #include <memory>
 #include "base/memory/raw_ptr_exclusion.h"
 #include <optional>
@@ -41,9 +40,7 @@
 #include "net/base/trace_constants.h"
 #include "net/dns/public/host_resolver_results.h"
 #include "net/dns/public/secure_dns_policy.h"
-#include "net/http/http_server_properties.h"
 #include "net/log/net_log_event_type.h"
-#include "net/nqe/network_quality_estimator.h"
 #include "net/socket/socket_tag.h"
 #include "net/socket/ssl_client_socket.h"
 #include "net/socket/tcp_connect_job_connector.h"
@@ -128,6 +125,8 @@ struct tcp_connect_jobRustBridge : connection_jobs_upper_rust::Invocation {
   static void Clear(Invocation* value) {
     auto& c = *static_cast<tcp_connect_jobRustBridge*>(value);
     c.owner = nullptr; c.mutable_owner = nullptr;
+    c.fallback.common = nullptr;
+    c.fallback.params = nullptr;
     c.connector = nullptr; c.input_connector = nullptr; c.other = nullptr; c.input_ip = nullptr; c.endpoint = nullptr; c.endpoint_output = nullptr; c.results = {}; c.aliases = nullptr;
   }
   int64_t Run(Op operation, int64_t argument = 0) {
@@ -145,11 +144,12 @@ struct tcp_connect_jobRustBridge : connection_jobs_upper_rust::Invocation {
       return ConnectJobRustBridge::Service(&*c.base, action, argument, output);
     }
     const auto& j = *c.owner;
-    // Direct safe Rust fallback helpers project only native providers here.
-    if (module == 2 && action >= 1000 && action <= 1018) {
+    if (TcpFallbackRustBridge::HandlesAction(module, action)) {
       c.fallback.common = j.common_connect_job_params();
       c.fallback.params = j.params_.get();
-      return TcpFallbackRustBridge::Service(&c.fallback, module, action, argument, output);
+      TcpFallbackRustBridge::Service(&c.fallback, module, action, argument,
+                                     output);
+      return c.owner != nullptr;
     }
     CHECK_EQ(module, 2u);
     // Mutable access is requested only in action arms that require it. Const
@@ -448,64 +448,14 @@ tcp_connect_jobRustBridge c(this); c.Run(tcp_connect_jobRustBridge::Op::Slow, is
 base::TimeDelta TcpConnectJob::GetIPv6FallbackTime(
     const CommonConnectJobParams* common_connect_job_params,
     const TransportSocketParams* params) {
-  base::TimeDelta fallback_time = kIPv6FallbackTime;
-
-  if (base::FeatureList::IsEnabled(features::kAdjustIPv6FallbackTime)) {
-    fallback_time = features::kIPv6FallbackTime.Get();
-  }
-
-  if (base::FeatureList::IsEnabled(features::kIPv6FallbackBasedOnRTT)) {
-    std::optional<base::TimeDelta> rtt =
-        [&]() -> std::optional<base::TimeDelta> {
-      // 1. Try to get destination-specific RTT from HttpServerProperties.
-      if (common_connect_job_params->http_server_properties) {
-        url::SchemeHostPort scheme_host_port;
-        if (std::holds_alternative<url::SchemeHostPort>(
-                params->destination())) {
-          scheme_host_port =
-              std::get<url::SchemeHostPort>(params->destination());
-        } else {
-          const auto& host_port_pair =
-              std::get<HostPortPair>(params->destination());
-          scheme_host_port = url::SchemeHostPort("https", host_port_pair.host(),
-                                                 host_port_pair.port());
-        }
-
-        const ServerNetworkStats* stats =
-            common_connect_job_params->http_server_properties
-                ->GetServerNetworkStats(scheme_host_port,
-                                        params->network_anonymization_key());
-        if (stats && !stats->srtt.is_zero()) {
-          return stats->srtt;
-        }
-      }
-
-      // 2. Fallback to global network RTT from NetworkQualityEstimator.
-      if (common_connect_job_params->network_quality_estimator) {
-        std::optional<base::TimeDelta> nqe_rtt =
-            common_connect_job_params->network_quality_estimator
-                ->GetTransportRTT();
-        if (nqe_rtt.has_value()) {
-          return nqe_rtt;
-        }
-      }
-
-      return std::nullopt;
-    }();
-
-    // 3. Calculate and clamp fallback time.
-    if (rtt.has_value()) {
-      base::TimeDelta rtt_based_fallback =
-          rtt.value() * features::kIPv6FallbackRTTMultiplier.Get();
-
-      rtt_based_fallback =
-          std::clamp(rtt_based_fallback, features::kIPv6FallbackMin.Get(),
-                     features::kIPv6FallbackMax.Get());
-      return rtt_based_fallback;
-    }
-  }
-
-  return fallback_time;
+  TcpFallbackRustBridge bridge;
+  bridge.common = common_connect_job_params;
+  bridge.params = params;
+  connection_jobs_rust_run(
+      TcpFallbackRustBridge::kModule,
+      static_cast<uint32_t>(tcp_connect_job_rust::Operation::Fallback), 0,
+      &bridge, &TcpFallbackRustBridge::Service);
+  return bridge.delay;
 }
 
 int TcpConnectJob::AdvanceConnectionState(ConnectionState& state,

@@ -31,6 +31,7 @@
 #include "net/http/http_stream_pool_test_util.h"
 #include "net/http/transport_security_state.h"
 #include "net/log/net_log.h"
+#include "net/nqe/network_quality_estimator_test_util.h"
 #include "net/socket/connect_job_test_util.h"
 #include "net/socket/connection_attempts.h"
 #include "net/socket/socket_test_util.h"
@@ -3144,6 +3145,42 @@ class TcpConnectJobRTTFallbackTest : public TcpConnectJobTest {
                {"IPv6FallbackMax", "1s"}}}},
             /*disabled_features=*/{}) {}
 };
+
+TEST_F(TcpConnectJobRTTFallbackTest, GetIPv6FallbackTime) {
+  base::test::ScopedFeatureList adjusted_fallback;
+  adjusted_fallback.InitAndEnableFeatureWithParameters(
+      features::kAdjustIPv6FallbackTime,
+      {{features::kIPv6FallbackTime.name, "250ms"}});
+
+  destination_ = HostPortPair(kHostName, 443);
+  const auto params = SocketParams();
+  TestNetworkQualityEstimator estimator;
+  CommonConnectJobParams common(common_connect_job_params_);
+  EXPECT_EQ(base::Milliseconds(250),
+            TcpConnectJob::GetIPv6FallbackTime(&common, params.get()));
+
+  estimator.SetStartTimeNullTransportRtt(base::Milliseconds(30));
+  common.network_quality_estimator = &estimator;
+  const url::SchemeHostPort server(url::kHttpsScheme, kHostName, 443);
+  ServerNetworkStats stats;
+  stats.srtt = base::TimeDelta();
+  http_server_properties_.SetServerNetworkStats(
+      server, params->network_anonymization_key(), stats);
+  EXPECT_EQ(base::Milliseconds(60),
+            TcpConnectJob::GetIPv6FallbackTime(&common, params.get()));
+
+  stats.srtt = base::Milliseconds(1);
+  http_server_properties_.SetServerNetworkStats(
+      server, params->network_anonymization_key(), stats);
+  EXPECT_EQ(base::Milliseconds(10),
+            TcpConnectJob::GetIPv6FallbackTime(&common, params.get()));
+
+  stats.srtt = base::Seconds(2);
+  http_server_properties_.SetServerNetworkStats(
+      server, params->network_anonymization_key(), stats);
+  EXPECT_EQ(base::Seconds(1),
+            TcpConnectJob::GetIPv6FallbackTime(&common, params.get()));
+}
 
 TEST_F(TcpConnectJobRTTFallbackTest, UsesRTTForFallback) {
   // Set up HttpServerProperties with a specific RTT.

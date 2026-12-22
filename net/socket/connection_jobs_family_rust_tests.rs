@@ -200,24 +200,25 @@ fn fallback_prefers_nonzero_destination_rtt_before_global_estimator() {
         n.put(2, a as u32, 1);
     }
     tcp::fallback(&mut n);
-    assert!(n.called(2,tcp::FallbackAction::RttFromStats as u32));
-    assert!(!n.called(2,tcp::FallbackAction::HasNqe as u32));
-    assert!(n.called(2,tcp::FallbackAction::Multiply as u32));
+    assert!(n.called(2, tcp::FallbackAction::RttFromStats as u32));
+    assert!(!n.called(2, tcp::FallbackAction::HasNqe as u32));
+    assert!(n.called(2, tcp::FallbackAction::MultiplyAndClamp as u32));
 }
 #[test]
-fn fallback_minimum_clamp_precedes_maximum_branch() {
+fn fallback_stops_after_estimator_invalidates_receiver() {
     let mut n = Native::default();
     for a in [
         tcp::FallbackAction::RttEnabled,
+        tcp::FallbackAction::HasNqe,
         tcp::FallbackAction::HasRtt,
-        tcp::FallbackAction::BelowMinimum,
-        tcp::FallbackAction::AboveMaximum,
     ] {
         n.put(2, a as u32, 1);
     }
+    n.die_on = Some((2, tcp::FallbackAction::NqeRtt as u32));
     tcp::fallback(&mut n);
-    assert!(n.called(2,tcp::FallbackAction::Minimum as u32));
-    assert!(!n.called(2,tcp::FallbackAction::AboveMaximum as u32));
+    assert!(n.called(2, tcp::FallbackAction::NqeRtt as u32));
+    assert!(!n.called(2, tcp::FallbackAction::HasRtt as u32));
+    assert!(!n.called(2, tcp::FallbackAction::MultiplyAndClamp as u32));
 }
 #[test]
 fn connector_scalar_states_distinguish_waiting_and_done() {

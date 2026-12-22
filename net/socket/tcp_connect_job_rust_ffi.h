@@ -33,6 +33,7 @@ enum class Operation : uint32_t {
   Timeout = 25,
   Count = 26,
   Stale = 27,
+  Fallback = 29,
 };
 enum class Action : uint32_t {
   CheckNotDone = 0,

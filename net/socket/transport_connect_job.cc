@@ -104,6 +104,8 @@ struct transport_connect_jobRustBridge : connection_jobs_upper_rust::Invocation 
   static void Clear(Invocation* value) {
     auto& c = *static_cast<transport_connect_jobRustBridge*>(value);
     c.owner = nullptr; c.mutable_owner = nullptr;
+    c.fallback.common = nullptr;
+    c.fallback.params = nullptr;
     c.endpoint = nullptr; c.subjob = nullptr; c.results = {}; c.override_input = nullptr;
   }
   int64_t Run(Op operation, int64_t argument = 0) {
@@ -121,11 +123,12 @@ struct transport_connect_jobRustBridge : connection_jobs_upper_rust::Invocation 
       return ConnectJobRustBridge::Service(&*c.base, action, argument, output);
     }
     const auto& j = *c.owner;
-    // Direct safe Rust fallback helpers project only native providers here.
-    if (module == 2 && action >= 1000 && action <= 1018) {
+    if (TcpFallbackRustBridge::HandlesAction(module, action)) {
       c.fallback.common = j.common_connect_job_params();
       c.fallback.params = j.params_.get();
-      return TcpFallbackRustBridge::Service(&c.fallback, module, action, argument, output);
+      TcpFallbackRustBridge::Service(&c.fallback, module, action, argument,
+                                     output);
+      return c.owner != nullptr;
     }
     CHECK_EQ(module, 1u);
     // Mutable access is requested only in action arms that require it. Const

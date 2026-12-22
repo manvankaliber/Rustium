@@ -790,11 +790,7 @@ pub enum FallbackAction {
     HasNqe,
     NqeRtt,
     HasRtt,
-    Multiply,
-    BelowMinimum,
-    Minimum,
-    AboveMaximum,
-    Maximum,
+    MultiplyAndClamp,
 }
 pub fn fallback<S: Services>(native: &mut S) -> i64 {
     let mut c = Controller::new(native, Module::Tcp);
@@ -822,12 +818,7 @@ pub fn fallback<S: Services>(native: &mut S) -> i64 {
             c.step(FallbackAction::NqeRtt as u32, 0);
         }
         if c.flag(FallbackAction::HasRtt as u32, 0) {
-            c.step(FallbackAction::Multiply as u32, 0);
-            if c.flag(FallbackAction::BelowMinimum as u32, 0) {
-                c.step(FallbackAction::Minimum as u32, 0);
-            } else if c.flag(FallbackAction::AboveMaximum as u32, 0) {
-                c.step(FallbackAction::Maximum as u32, 0);
-            }
+            c.step(FallbackAction::MultiplyAndClamp as u32, 0);
         }
     }
     0
