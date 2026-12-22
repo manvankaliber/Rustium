@@ -64,6 +64,8 @@ mod ffi {
     }
 
     extern "Rust" {
+        fn protocol_label(info: i32) -> &'static str;
+        fn protocol_group(info: i32) -> i32;
         fn is_safe_method(method: &[u8]) -> bool;
         fn is_idempotent(method: &[u8]) -> bool;
         fn is_safe_header(name: &[u8], value: &[u8]) -> bool;
@@ -133,6 +135,69 @@ use ffi::{
 const NOT_FOUND: usize = usize::MAX;
 const STATUS_PREFIX: &[u8] = b"http";
 const MAX_STATUS_SLOP: usize = 4;
+
+// Indexed by the persisted HttpConnectionInfo values. The retired SPDY/2
+// slot has a histogram group but is invalid for ALPN protocol reporting.
+const PROTOCOL_LABELS: [&str; 43] = [
+    "unknown",         // 0
+    "http/1.1",        // 1
+    "",                // 2
+    "spdy/3",          // 3
+    "h2",              // 4
+    "http/2+quic",     // 5
+    "h2",              // 6
+    "h2",              // 7
+    "http/0.9",        // 8
+    "http/1.0",        // 9
+    "http/2+quic/32",  // 10
+    "http/2+quic/33",  // 11
+    "http/2+quic/34",  // 12
+    "http/2+quic/35",  // 13
+    "http/2+quic/36",  // 14
+    "http/2+quic/37",  // 15
+    "http/2+quic/38",  // 16
+    "http/2+quic/39",  // 17
+    "http/2+quic/40",  // 18
+    "http/2+quic/41",  // 19
+    "http/2+quic/42",  // 20
+    "http/2+quic/43",  // 21
+    "h3-Q099",         // 22
+    "http/2+quic/44",  // 23
+    "http/2+quic/45",  // 24
+    "http/2+quic/46",  // 25
+    "http/2+quic/47",  // 26
+    "http2+quic/999",  // 27
+    "h3-Q048",         // 28
+    "h3-Q049",         // 29
+    "h3-Q050",         // 30
+    "h3-T048",         // 31
+    "h3-T049",         // 32
+    "h3-T050",         // 33
+    "h3-T099",         // 34
+    "h3-25",           // 35
+    "h3-27",           // 36
+    "h3-28",           // 37
+    "h3-29",           // 38
+    "h3-T051",         // 39
+    "h3",              // 40
+    "h3/quic2draft01", // 41
+    "h3/quic2draft08", // 42
+];
+
+fn protocol_label(info: i32) -> &'static str {
+    PROTOCOL_LABELS.get(info as usize).copied().unwrap_or("")
+}
+
+fn protocol_group(info: i32) -> i32 {
+    // HttpConnectionInfoCoarse values, also used in persisted metrics.
+    match info {
+        1 | 8 | 9 => 0,     // HTTP/1.x and HTTP/0.9
+        2..=4 | 6 | 7 => 1, // HTTP/2 including SPDY and draft versions
+        5 | 10..=42 => 2,   // QUIC
+        0 => 3,             // Other
+        _ => -1,
+    }
+}
 
 fn is_safe_method(method: &[u8]) -> bool {
     matches!(method, b"GET" | b"HEAD" | b"OPTIONS" | b"TRACE")
