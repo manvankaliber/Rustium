@@ -424,6 +424,22 @@ rust_static_library("request_lifecycle_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("http_cache_writers_rust") {
+  crate_root = "http/http_cache_writers.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("stream_pool_attempts_rust") {
+  crate_root = "http/stream_pool_attempts.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2024,6 +2040,7 @@ component("net") {
     ":http3_client_stream_rust",
     ":http_auth_cache_rust",
     ":http_byte_range_rust",
+    ":http_cache_writers_rust",
     ":http_chunked_decoder_rust",
     ":http_framing_rust",
     ":http_range_parser",
@@ -2055,6 +2072,7 @@ component("net") {
     ":request_lifecycle_rust",
     ":socks_handshake_rust",
     ":stream_job_policy_rust",
+    ":stream_pool_attempts_rust",
     ":tcp_client_socket_rust",
     ":throughput_policy_rust",
     ":tls_session_cache_rust",

@@ -5,6 +5,8 @@
 #ifndef NET_HTTP_HTTP_STREAM_POOL_ATTEMPT_MANAGER_H_
 #define NET_HTTP_HTTP_STREAM_POOL_ATTEMPT_MANAGER_H_
 
+#include <stdint.h>
+
 #include <memory>
 #include <optional>
 #include <set>
@@ -46,12 +48,20 @@
 #include "net/spdy/multiplexed_session_creation_initiator.h"
 #include "net/ssl/ssl_cert_request_info.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_versions.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
 
 class HttpNetworkSession;
 class NetLog;
 class HttpStreamKey;
+
+namespace stream_pool_attempts {
+enum class CanAttemptResult : int32_t;
+enum class TcpBasedAttemptState : int32_t;
+struct SlotState;
+struct Scheduler;
+}  // namespace stream_pool_attempts
 
 // Drives connection attempts for a single destination.
 //
@@ -136,9 +146,7 @@ class HttpStreamPool::AttemptManager
     return initial_attempt_state_;
   }
 
-  bool is_shutting_down() const {
-    return availability_state_ != AvailabilityState::kAvailable;
-  }
+  bool is_shutting_down() const;
 
   int final_error_to_notify_jobs() const;
 
@@ -254,9 +262,7 @@ class HttpStreamPool::AttemptManager
   MultiplexedSessionCreationInitiator
   CalculateMultiplexedSessionCreationInitiator();
 
-  std::optional<int> GetQuicAttemptResultForTesting() {
-    return quic_attempt_result_;
-  }
+  std::optional<int> GetQuicAttemptResultForTesting();
 
   base::WeakPtr<AttemptManager> GetWeakPtrForTesting() {
     return weak_ptr_factory_.GetWeakPtr();
@@ -267,37 +273,8 @@ class HttpStreamPool::AttemptManager
   void SetOnCompleteCallbackForTesting(base::OnceClosure callback);
 
  private:
-  // Represents the availability of this instance. If not kAvailable, `this`
-  // can't handle new Jobs and this should not have in-flight attempts.
-  enum class AvailabilityState {
-    // Can handle new Jobs and make connection attempts.
-    kAvailable = 0,
-    // Is in preparation of a successful completion.
-    kDraining = 1,
-    // Is handling a fatal error.
-    kFailing = 2,
-  };
-
-  // Represents reasons if future connection attempts could be blocked or not.
-  enum class CanAttemptResult {
-    kAttempt,
-    kNoPendingJob,
-    kTcpWaitingOnUdp,
-    kThrottledForSpdy,
-    kReachedGroupLimit,
-    kReachedPoolLimit,
-    kTcpNotAllowed,
-    kUdpSucceeded,
-    kShuttingDown,
-  };
-
-  // The state of TCP/TLS connection attempts.
-  enum class TcpBasedAttemptState {
-    kNotStarted,
-    kAttempting,
-    kSucceededAtLeastOnce,
-    kAllEndpointsFailed,
-  };
+  using CanAttemptResult = stream_pool_attempts::CanAttemptResult;
+  using TcpBasedAttemptState = stream_pool_attempts::TcpBasedAttemptState;
 
   std::string_view InitialAttemptStateToString(InitialAttemptState state);
 
@@ -368,17 +345,11 @@ class HttpStreamPool::AttemptManager
   // `spdy_throttle_timer_`.
   bool IsTcpBasedAttemptReady();
 
-  // When an attempt to one address faimily (e.g., IPv4) is slow, this allows a
-  // new attempt to the other address family (e.g. IPv6) to be started in
-  // parallel. This is allowed even if the group's stream limit has been reached
-  // because the new attempt reuses the same "slot" as the slow attempt.
-  //
-  // Returns true if there is a slow attempt for one address family and no
-  // corresponding attempt for the other has been started yet.
-  bool CanStartFallbackTcpBasedAttempt() const;
+  // Returns the current attempts in slot iteration order.
+  std::vector<stream_pool_attempts::SlotState> GetTcpSlotStates() const;
 
-  // Actual implementation of IsConnectionAttemptReady(), without having side
-  // effects, other than populating `supports_spdy_`, if needed.
+  // Reads the current admission decision without updating pool expandability.
+  // May populate the cached SPDY property.
   CanAttemptResult CanAttemptConnection() const;
 
   // Returns true only when there are no jobs that ignore the pool and group
@@ -394,11 +365,6 @@ class HttpStreamPool::AttemptManager
   // calculating it can be expensive. If HttpServerProperties are still loading
   // on startup, could be incorrectly set to false.
   bool SupportsSpdy() const;
-
-  // Returns true when connection attempts should be throttled because there is
-  // an in-flight TCP based attempt and the destination is known to support
-  // HTTP/2.
-  bool ShouldThrottleAttemptForSpdy() const;
 
   // Calculates the maximum streams counts requested by preconnects.
   size_t CalculateMaxPreconnectCount() const;
@@ -488,11 +454,11 @@ class HttpStreamPool::AttemptManager
   std::unique_ptr<TcpBasedAttemptSlot> ExtractTcpBasedAttemptSlot(
       TcpBasedAttemptSlot* raw_slot);
 
-  // Transfers the ownership of `raw_attempt` to the caller. If `rv` is OK, also
-  // removes the corresponding slot from `tcp_based_attempt_slots_`.
+  // Transfers the ownership of `raw_attempt` to the caller and removes its
+  // slot if directed by the scheduler.
   std::unique_ptr<TcpBasedAttempt> ExtractTcpBasedAttempt(
       TcpBasedAttempt* raw_attempt,
-      int rv);
+      bool remove_slot);
 
   void HandleTcpBasedAttemptFailure(
       std::unique_ptr<TcpBasedAttempt> tcp_based_attempt,
@@ -571,8 +537,6 @@ class HttpStreamPool::AttemptManager
   base::TimeTicks dns_resolution_start_time_;
   base::TimeTicks dns_resolution_end_time_;
 
-  AvailabilityState availability_state_ = AvailabilityState::kAvailable;
-
   NetErrorDetails net_error_details_;
   ResolveErrorInfo resolve_error_info_;
   ConnectionAttempts connection_attempts_;
@@ -580,14 +544,6 @@ class HttpStreamPool::AttemptManager
   // TODO(crbug.com/406936736): Remove this once we identify the cause of the
   // bug.
   bool ip_matching_spdy_session_found_ = false;
-
-  // An error code to notify jobs when `this` cannot make any further progress.
-  // Set to an error from service endpoint resolution failure, the last stream
-  // attempt failure, network change events, or QUIC task failure.
-  std::optional<int> final_error_to_notify_jobs_;
-
-  // Set to the most recent TCP based attempt failure, if any.
-  std::optional<int> most_recent_tcp_error_;
 
   // Set to a SSLInfo when an attempt has failed with a certificate error. Used
   // to notify jobs.
@@ -605,14 +561,9 @@ class HttpStreamPool::AttemptManager
       tcp_based_attempt_slots_;
 
   base::OneShotTimer spdy_throttle_timer_;
-  bool spdy_throttle_delay_passed_ = false;
 
   // Tracks the states of IPEndPoints.
   IPEndPointStateTracker ip_endpoint_state_tracker_{this};
-
-  // The current state of TCP/TLS connection attempts.
-  TcpBasedAttemptState tcp_based_attempt_state_ =
-      TcpBasedAttemptState::kNotStarted;
 
   // QUIC version that is known to be used for the destination, usually coming
   // from Alt-Svc.
@@ -620,8 +571,6 @@ class HttpStreamPool::AttemptManager
       quic::ParsedQuicVersion::Unsupported();
   // Created when attempting a QUIC session.
   std::unique_ptr<QuicAttempt> quic_attempt_;
-  // Set when `quic_attempt_` is completed.
-  std::optional<int> quic_attempt_result_;
 
   // Whether the host has previously been observed to support SPDY. Populated as
   // needed, from HttpServerProperties. Set to false (without updating
@@ -635,8 +584,7 @@ class HttpStreamPool::AttemptManager
 
   // The delay for TCP based stream attempts in favor of QUIC.
   base::TimeDelta tcp_based_attempt_delay_;
-  // Set to true when TCP based attempts should be blocked.
-  bool should_block_tcp_based_attempt_ = false;
+  rust::Box<stream_pool_attempts::Scheduler> scheduler_;
   base::OneShotTimer tcp_based_attempt_delay_timer_;
 
   base::OnceClosure on_complete_callback_for_testing_;
