@@ -315,7 +315,8 @@ WebSocketChannel::ChannelState WebSocketChannel::SendFrame(
 
   if (!protocol_->state->send_data(
           op_code, fin,
-          rust::Slice<const uint8_t>(buffer->first(buffer_size)))) {
+          base::SpanToRustSlice(buffer_size ? buffer->first(buffer_size)
+                                            : base::span<uint8_t>()))) {
     // TODO(ricea): Kill renderer.
     FailChannel("Browser sent a text frame containing invalid UTF-8",
                 kWebSocketErrorGoingAway, "");

@@ -631,6 +631,14 @@ rust_static_library("websocket_protocol_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("origin_pattern_rust") {
+  crate_root = "base/origin_pattern.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2257,6 +2265,7 @@ component("net") {
     ":network_isolation_policy_rust",
     ":no_vary_search_cache_rust",
     ":no_vary_search_rust",
+    ":origin_pattern_rust",
     ":pac_decider_rust",
     ":parsed_cookie_rust",
     ":partial_data_policy_rust",
