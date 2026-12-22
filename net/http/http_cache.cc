@@ -12,6 +12,7 @@
 #include "base/byte_size.h"
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "base/feature_list.h"
 #include "base/files/file_util.h"
 #include "base/format_macros.h"
@@ -81,7 +82,7 @@ namespace {
 namespace policy = cache_entries;
 
 rust::Slice<const uint8_t> KeyBytes(std::string_view value) {
-  return rust::Slice<const uint8_t>(base::as_byte_span(value));
+  return base::SpanToRustSlice(base::as_byte_span(value));
 }
 
 // True if any HTTP cache has been initialized.
