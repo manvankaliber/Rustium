@@ -146,6 +146,44 @@ TransportIdlePolicy::Selection TransportIdlePolicy::SelectCandidate(
 
 namespace {
 
+// Scalar results from transport_client_socket_pool_scheduling_rust.rs.
+// Only the native pool can release sockets, run callbacks or remove groups.
+enum class Admission : int32_t {
+  kConnect = 0,
+  kWaitForGroup = 1,
+  kWaitForPool = 2,
+  kReclaimIdle = 3,
+  kStillCapped = 4,
+};
+
+enum class CancelJob : int32_t {
+  kKeep = 0,
+  kRemove = 1,
+  kRemoveAndWake = 2,
+};
+
+enum class BoundCompletion : int32_t {
+  kDeliver = 0,
+  kFailWithPendingError = 1,
+  kRequeue = 2,
+};
+
+extern "C" {
+Admission rust_transport_pool_pressure(bool capped, size_t idle);
+Admission rust_transport_admission(bool respect_limits,
+                                   bool group_has_slot,
+                                   bool capped,
+                                   size_t idle);
+Admission rust_transport_after_reclaim(bool closed, bool capped, size_t idle);
+CancelJob rust_transport_cancel_job(size_t jobs,
+                                    size_t waiting,
+                                    bool cancel_requested,
+                                    bool capped);
+BoundCompletion rust_transport_bound_completion(bool has_pending_error,
+                                                int64_t job_generation,
+                                                int64_t group_generation);
+}
+
 // These values are the Rust state-machine protocol. Socket calls are kept here
 // so that each provider observation occurs only when Rust requests it.
 constexpr int32_t kObserveUsed = 0;
@@ -558,65 +596,36 @@ int TransportClientSocketPool::RequestSocketInternal(
     // to the request.
     if (!preconnecting && group->TryToUseNeverAssignedConnectJob())
       return ERR_IO_PENDING;
-
-    // Can we make another active socket now?
-    if (!group->HasAvailableSocketSlot(max_sockets_per_group_) &&
-        request.respect_limits() == RespectLimits::ENABLED) {
-      // TODO(willchan): Consider whether or not we need to close a socket in a
-      // higher layered group. I don't think this makes sense since we would
-      // just reuse that socket then if we needed one and wouldn't make it down
-      // to this layer.
-      request.net_log().AddEvent(
-          NetLogEventType::SOCKET_POOL_STALLED_MAX_SOCKETS_PER_GROUP);
-      return preconnecting ? ERR_PRECONNECT_MAX_SOCKET_LIMIT : ERR_IO_PENDING;
-    }
   }
 
-  if (Expandability() == SocketPoolExpandability::kCapped &&
-      request.respect_limits() == RespectLimits::ENABLED) {
-    // NOTE(mmenke):  Wonder if we really need different code for each case
-    // here.  Only reason for them now seems to be preconnects.
-    if (idle_socket_count_ == 0) {
-      // Checking for a stalled higher layer group here could result in
-      // reentrancy issues, so instead return an error for preconnects and
-      // ERR_IO_PENDING if invoked from another callsite.
-      //
-      // If RequestSocket() sees ERR_IO_PENDING, it will check if it should
-      // trigger an async task to try and close a socket in a higher layered
-      // pool, and then posts a task to do so, to avoid reentrancy issues. All
-      // other callers (other than RequestSockets(), which is only for
-      // preconnects) are only made on already pending requests, which have
-      // already made it through this check.
-      //
-      // This isn't a perfect system, since SpdySessions don't inform this class
-      // when they become idle, to potentially be closed, but it does mean a
-      // reload, at least, will check for any idle SPDY sessions it can close if
-      // stalled.
+  // Never close higher-layer sockets synchronously here. RequestSocket posts
+  // that work after queueing a pending request, avoiding reentrancy.
+  Admission admission = rust_transport_admission(
+      request.respect_limits() == RespectLimits::ENABLED,
+      !group || group->HasAvailableSocketSlot(max_sockets_per_group_),
+      Expandability() == SocketPoolExpandability::kCapped, idle_socket_count_);
+  while (admission == Admission::kReclaimIdle) {
+    // Preconnect can leave idle sockets in this group. Only another group's
+    // idle sockets may be evicted to make room for this request.
+    const bool closed = CloseOneIdleSocketExceptInGroup(group);
+    if (closed) {
+      UpdateExpandabilityBeforeAllocation();
+    }
+    admission = rust_transport_after_reclaim(
+        closed, Expandability() == SocketPoolExpandability::kCapped,
+        idle_socket_count_);
+  }
+  if (admission != Admission::kConnect) {
+    if (admission == Admission::kWaitForGroup) {
+      request.net_log().AddEvent(
+          NetLogEventType::SOCKET_POOL_STALLED_MAX_SOCKETS_PER_GROUP);
+    } else if (admission == Admission::kWaitForPool) {
       request.net_log().AddEvent(
           NetLogEventType::SOCKET_POOL_STALLED_MAX_SOCKETS);
-      return preconnecting ? ERR_PRECONNECT_MAX_SOCKET_LIMIT : ERR_IO_PENDING;
+    } else {
+      DCHECK_EQ(admission, Admission::kStillCapped);
     }
-
-    // There's an idle socket in this pool. Either that's because there's
-    // still one in this group, but we got here due to preconnecting
-    // bypassing idle sockets, or because there's an idle socket in another
-    // group. Close idle sockets until we have capacity (or there are none
-    // left outside the current group).
-    while (idle_socket_count_ > 0) {
-      if (!CloseOneIdleSocketExceptInGroup(group)) {
-        break;
-      }
-      // We want to know if a new allocation could succeed, if not we must
-      // release more idle sockets and try again.
-      UpdateExpandabilityBeforeAllocation();
-      if (Expandability() == SocketPoolExpandability::kUncapped) {
-        break;
-      }
-    }
-    // If the pool is still capped by now, there's no free capacity to allocate.
-    if (Expandability() == SocketPoolExpandability::kCapped) {
-      return preconnecting ? ERR_PRECONNECT_MAX_SOCKET_LIMIT : ERR_IO_PENDING;
-    }
+    return preconnecting ? ERR_PRECONNECT_MAX_SOCKET_LIMIT : ERR_IO_PENDING;
   }
 
   // We couldn't find a socket to reuse, and there's space to allocate one,
@@ -811,17 +820,18 @@ void TransportClientSocketPool::CancelRequest(const GroupId& group_id,
     request->net_log().AddEvent(NetLogEventType::CANCELLED);
     request->net_log().EndEvent(NetLogEventType::SOCKET_POOL);
 
-    // Let the job run, unless |cancel_connect_job| is true, or we're at the
-    // socket limit and there are no other requests waiting on the job.
-    bool reached_limit = Expandability() == SocketPoolExpandability::kCapped;
-    if (group->jobs().size() > group->unbound_request_count() &&
-        (cancel_connect_job || reached_limit)) {
+    const CancelJob action = rust_transport_cancel_job(
+        group->jobs().size(), group->unbound_request_count(), cancel_connect_job,
+        Expandability() == SocketPoolExpandability::kCapped);
+    if (action != CancelJob::kKeep) {
       RemoveConnectJob(group->jobs().begin()->get(), group);
-      if (group->IsEmpty())
+      if (group->IsEmpty()) {
         RemoveGroup(group->group_id());
+      }
       UpdateExpandabilityAfterRelease();
-      if (reached_limit)
+      if (action == CancelJob::kRemoveAndWake) {
         CheckForStalledSocketGroups();
+      }
     }
   }
 }
@@ -1273,14 +1283,13 @@ void TransportClientSocketPool::CheckForStalledSocketGroups() {
     if (!FindTopStalledGroup(&top_group, &top_group_id))
       return;
 
-    if (Expandability() == SocketPoolExpandability::kCapped) {
-      if (idle_socket_count_ > 0) {
-        CloseOneIdleSocketExceptInGroup(nullptr);
-      } else {
-        // We can't activate more sockets since we're already at our global
-        // limit.
-        return;
-      }
+    const Admission pressure = rust_transport_pool_pressure(
+        Expandability() == SocketPoolExpandability::kCapped, idle_socket_count_);
+    if (pressure == Admission::kWaitForPool) {
+      return;
+    }
+    if (pressure == Admission::kReclaimIdle) {
+      CloseOneIdleSocketExceptInGroup(nullptr);
     }
 
     // Note that this may delete top_group.
@@ -1543,25 +1552,21 @@ void TransportClientSocketPool::OnConnectJobComplete(Group* group,
   if (bound_request) {
     --connecting_socket_count_;
 
-    // If the socket pools were previously flushed with an error, return that
-    // error to the bound request and discard the socket.
-    if (bound_request->pending_error != OK) {
-      InvokeUserCallbackLater(bound_request->request->handle(),
-                              bound_request->request->release_callback(),
-                              bound_request->pending_error,
-                              bound_request->request->socket_tag());
-      bound_request->request->net_log().EndEventWithNetErrorCode(
-          NetLogEventType::SOCKET_POOL, bound_request->pending_error);
-      UpdateExpandabilityAfterRelease();
-      OnAvailableSocketSlot(group->group_id(), group);
-      CheckForStalledSocketGroups();
-      return;
-    }
-
-    // If the ConnectJob is from a previous generation, add the request back to
-    // the group, and kick off another request. The socket will be discarded.
-    if (bound_request->generation != group->generation()) {
-      group->InsertUnboundRequest(std::move(bound_request->request));
+    const BoundCompletion action = rust_transport_bound_completion(
+        bound_request->pending_error != OK, bound_request->generation,
+        group->generation());
+    if (action != BoundCompletion::kDeliver) {
+      if (action == BoundCompletion::kFailWithPendingError) {
+        InvokeUserCallbackLater(bound_request->request->handle(),
+                                bound_request->request->release_callback(),
+                                bound_request->pending_error,
+                                bound_request->request->socket_tag());
+        bound_request->request->net_log().EndEventWithNetErrorCode(
+            NetLogEventType::SOCKET_POOL, bound_request->pending_error);
+      } else {
+        DCHECK_EQ(action, BoundCompletion::kRequeue);
+        group->InsertUnboundRequest(std::move(bound_request->request));
+      }
       UpdateExpandabilityAfterRelease();
       OnAvailableSocketSlot(group->group_id(), group);
       CheckForStalledSocketGroups();

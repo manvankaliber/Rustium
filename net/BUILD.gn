@@ -270,6 +270,8 @@ rust_static_library("retained_request_order_rust") {
 rust_static_library("transport_client_socket_pool_scheduling_rust") {
   crate_root = "socket/transport_client_socket_pool_scheduling_rust.rs"
   sources = [ "socket/transport_client_socket_pool_scheduling_rust.rs" ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "transport_socket_pool_rust_unittests"
   allow_unsafe = true  # Exported scalar ABI attribute only.
   visibility = [ ":*" ]
 }
