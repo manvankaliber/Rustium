@@ -2,10 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-
 #include "net/disk_cache/simple/simple_index_file.h"
 
-#include <string_view>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -21,6 +20,7 @@
 #include "base/threading/thread_restrictions.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
+#include "net/disk_cache/simple/disk_index_policy.rs.h"
 #include "net/disk_cache/simple/simple_backend_impl.h"
 #include "net/disk_cache/simple/simple_entry_format.h"
 #include "net/disk_cache/simple/simple_file_enumerator.h"
@@ -31,17 +31,6 @@
 
 namespace disk_cache {
 namespace {
-
-constexpr int kEntryFilesHashLength = 16;
-constexpr int kEntryFilesSuffixLength = 2;
-
-// Limit on how big a file we are willing to work with, to avoid crashes
-// when its corrupt.
-constexpr int kMaxEntriesInIndex = 1000000;
-
-// Here 8 comes from the key size.
-constexpr int64_t kMaxIndexFileSizeBytes =
-    kMaxEntriesInIndex * (8 + EntryMetadata::kOnDiskSizeBytes);
 
 uint32_t CalculatePickleCRC(const base::Pickle& pickle) {
   return simple_util::Crc32(pickle.payload_bytes());
@@ -65,8 +54,8 @@ enum StaleIndexQuality {
 };
 
 void UmaRecordIndexFileState(IndexFileState state, net::CacheType cache_type) {
-  SIMPLE_CACHE_UMA(ENUMERATION,
-                   "IndexFileStateOnLoad", cache_type, state, INDEX_STATE_MAX);
+  SIMPLE_CACHE_UMA(ENUMERATION, "IndexFileStateOnLoad", cache_type, state,
+                   INDEX_STATE_MAX);
 }
 
 void UmaRecordIndexInitMethod(SimpleIndex::IndexInitMethod method,
@@ -83,15 +72,9 @@ void UmaRecordStaleIndexQuality(int missed_entry_count,
   SIMPLE_CACHE_UMA(CUSTOM_COUNTS, "StaleIndexExtraEntryCount", cache_type,
                    extra_entry_count, 1, 100, 5);
 
-  StaleIndexQuality quality;
-  if (missed_entry_count > 0 && extra_entry_count > 0)
-    quality = STALE_INDEX_BOTH_MISSED_AND_EXTRA_ENTRIES;
-  else if (missed_entry_count > 0)
-    quality = STALE_INDEX_MISSED_ENTRIES;
-  else if (extra_entry_count > 0)
-    quality = STALE_INDEX_EXTRA_ENTRIES;
-  else
-    quality = STALE_INDEX_OK;
+  const auto quality =
+      static_cast<StaleIndexQuality>(net::disk_index_policy::stale_quality(
+          missed_entry_count, extra_entry_count));
   SIMPLE_CACHE_UMA(ENUMERATION, "StaleIndexQuality", cache_type, quality,
                    STALE_INDEX_MAX);
 }
@@ -137,95 +120,51 @@ void ProcessEntryFile(BackendFileOperations* file_operations,
                       base::Time last_accessed,
                       base::Time last_modified,
                       int64_t size) {
-  static const size_t kEntryFilesLength =
-      kEntryFilesHashLength + kEntryFilesSuffixLength;
-  // Converting to std::string is OK since we never use UTF8 wide chars in our
-  // file names.
+  // Preserve the native basename conversion. Cache filenames are ASCII.
   const base::FilePath::StringType base_name = file_path.BaseName().value();
   const std::string file_name(base_name.begin(), base_name.end());
 
-  // Cleanup any left over doomed entries.
-  if (file_name.starts_with("todelete_")) {
-    file_operations->DeleteFile(file_path);
-    return;
+  const auto file = net::disk_index_policy::classify_file(file_name);
+  switch (file.action) {
+    case net::disk_index_policy::RecoveryAction::Delete:
+      file_operations->DeleteFile(file_path);
+      return;
+    case net::disk_index_policy::RecoveryAction::Ignore:
+      return;
+    case net::disk_index_policy::RecoveryAction::InvalidHash:
+      LOG(WARNING) << "Invalid entry hash key filename while restoring index "
+                      "from disk: "
+                   << file_name;
+      return;
+    case net::disk_index_policy::RecoveryAction::Index:
+      break;
   }
 
-  if (file_name.size() != kEntryFilesLength)
-    return;
-  const auto hash_string =
-      std::string_view(file_name).substr(0, kEntryFilesHashLength);
-  uint64_t hash_key = 0;
-  if (!simple_util::GetEntryHashKeyFromHexString(hash_string, &hash_key)) {
-    LOG(WARNING) << "Invalid entry hash key filename while restoring index from"
-                 << " disk: " << file_name;
-    return;
-  }
-
-  base::Time last_used_time;
-#if BUILDFLAG(IS_POSIX)
-  // For POSIX systems, a last access time is available. However, it's not
-  // guaranteed to be more accurate than mtime. It is no worse though.
-  last_used_time = last_accessed;
-#endif
-  if (last_used_time.is_null())
-    last_used_time = last_modified;
-
-  auto it = entries->find(hash_key);
-  base::CheckedNumeric<uint32_t> total_entry_size = size;
-
-  // Sometimes we see entry sizes here which are nonsense. We can't use them
-  // as-is, as they simply won't fit the type. The options that come to mind
-  // are:
-  // 1) Ignore the file.
-  // 2) Make something up.
-  // 3) Delete the files for the hash.
-  // ("crash the browser" isn't considered a serious alternative).
-  //
-  // The problem with doing (1) is that we are recovering the index here, so if
-  // we don't include the info on the file here, we may completely lose track of
-  // the entry and never clean the file up.
-  //
-  // (2) is actually mostly fine: we may trigger eviction too soon or too late,
-  // but we can't really do better since we can't trust the size. If the entry
-  // is never opened, it will eventually get evicted. If it is opened, we will
-  // re-check the file size, and if it's nonsense delete it there, and if it's
-  // fine we will fix up the index via a UpdateDataFromEntryStat to have the
-  // correct size.
-  //
-  // (3) does the best thing except when the wrong size is some weird interim
-  // thing just on directory listing (in which case it may evict an entry
-  // prematurely). It's a little harder to think about since it involves
-  // mutating the disk while there are other mutations going on, however,
-  // while (2) is single-threaded.
-  //
-  // Hence this picks (2).
-
-  const int kPlaceHolderSizeWhenInvalid = 32768;
-  if (!total_entry_size.IsValid()) {
+  auto it = entries->find(file.hash);
+  const bool existing = it != entries->end();
+  const auto recovered = net::disk_index_policy::recover_entry(
+      size, existing ? it->second.GetEntrySize() : 0,
+      BUILDFLAG(IS_POSIX) ? last_accessed.ToInternalValue() : 0,
+      last_modified.ToInternalValue());
+  if (recovered.invalid_file_size) {
     LOG(WARNING) << "Invalid file size while restoring index from disk: "
                  << size << " on file:" << file_name;
   }
 
-  if (it == entries->end()) {
-    uint32_t size_to_use =
-        total_entry_size.ValueOrDefault(kPlaceHolderSizeWhenInvalid);
-    if (cache_type == net::APP_CACHE) {
-      SimpleIndex::InsertInEntrySet(
-          hash_key, EntryMetadata(0 /* trailer_prefetch_size */, size_to_use),
-          entries);
-    } else {
-      SimpleIndex::InsertInEntrySet(
-          hash_key, EntryMetadata(last_used_time, size_to_use), entries);
-    }
-  } else {
-    // Summing up the total size of the entry through all the *_[0-1] files
-    total_entry_size += it->second.GetEntrySize();
-    auto tmp_entry_size =
-        total_entry_size.ValueOrDefault(kPlaceHolderSizeWhenInvalid);
-    if (!it->second.SetEntrySize(tmp_entry_size)) {
+  if (existing) {
+    if (!it->second.SetEntrySize(recovered.size)) {
       LOG(ERROR) << "Could not set the given entry size as it is too large: "
-                 << static_cast<uint64_t>(tmp_entry_size);
+                 << static_cast<uint64_t>(recovered.size);
     }
+  } else if (cache_type == net::APP_CACHE) {
+    SimpleIndex::InsertInEntrySet(file.hash, EntryMetadata(0u, recovered.size),
+                                  entries);
+  } else {
+    SimpleIndex::InsertInEntrySet(
+        file.hash,
+        EntryMetadata(base::Time::FromInternalValue(recovered.last_used),
+                      recovered.size),
+        entries);
   }
 }
 
@@ -355,19 +294,12 @@ void SimpleIndexFile::SyncWriteToDisk(
 }
 
 bool SimpleIndexFile::IndexMetadata::CheckIndexMetadata() {
-  if (entry_count_ > kMaxEntriesInIndex ||
-      magic_number_ != kSimpleIndexMagicNumber) {
-    return false;
-  }
-
   static_assert(kSimpleIndexFileVersion == 9,
                 "index metadata reader out of date");
-
-  // `version_` must be between the min version to upgrade and the newest
-  // version.
-  return version_ >= kMinSimpleIndexFileVersionSupported &&
-         version_ <= kSimpleVersion &&
-         reason_ < SimpleIndex::INDEX_WRITE_REASON_MAX;
+  return net::disk_index_policy::valid_index_metadata(
+      magic_number_, kSimpleIndexMagicNumber, version_,
+      kMinSimpleIndexFileVersionSupported, kSimpleVersion, entry_count_,
+      static_cast<uint32_t>(reason_), SimpleIndex::INDEX_WRITE_REASON_MAX);
 }
 
 SimpleIndexFile::SimpleIndexFile(
@@ -412,11 +344,12 @@ void SimpleIndexFile::WriteToDisk(net::CacheType cache_type,
       base::BindOnce(&SimpleIndexFile::SyncWriteToDisk,
                      std::move(file_operations), cache_type_, cache_directory_,
                      index_file_, temp_index_file_, std::move(pickle));
-  if (callback.is_null())
+  if (callback.is_null()) {
     cache_runner_->PostTask(FROM_HERE, std::move(task));
-  else
+  } else {
     cache_runner_->PostTaskAndReply(FROM_HERE, std::move(task),
                                     std::move(callback));
+  }
 }
 
 // static
@@ -435,10 +368,13 @@ void SimpleIndexFile::SyncLoadIndexEntries(
   // Consider the index loaded if it is fresh.
   const bool index_file_existed = file_operations->PathExists(index_file_path);
   if (!out_result->did_load) {
-    if (index_file_existed)
+    if (index_file_existed) {
       UmaRecordIndexFileState(INDEX_STATE_CORRUPT, cache_type);
+    }
   } else {
-    if (cache_last_modified <= last_cache_seen_by_index) {
+    if (net::disk_index_policy::is_fresh(
+            cache_last_modified.ToInternalValue(),
+            last_cache_seen_by_index.ToInternalValue())) {
       base::Time latest_dir_mtime;
       if (auto info = file_operations->GetFileInfo(cache_directory)) {
         latest_dir_mtime = info->last_modified;
@@ -470,20 +406,21 @@ void SimpleIndexFile::SyncLoadIndexEntries(
 
     int missed_entry_count = 0;
     for (const auto& i : out_result->entries) {
-      if (entries_from_stale_index.count(i.first) == 0)
+      if (entries_from_stale_index.count(i.first) == 0) {
         ++missed_entry_count;
+      }
     }
     int extra_entry_count = 0;
     for (const auto& i : entries_from_stale_index) {
-      if (out_result->entries.count(i.first) == 0)
+      if (out_result->entries.count(i.first) == 0) {
         ++extra_entry_count;
+      }
     }
     UmaRecordStaleIndexQuality(missed_entry_count, extra_entry_count,
                                cache_type);
   } else {
     out_result->init_method = SimpleIndex::INITIALIZE_METHOD_NEWCACHE;
-    SIMPLE_CACHE_UMA(COUNTS_1M,
-                     "IndexCreatedEntryCount", cache_type,
+    SIMPLE_CACHE_UMA(COUNTS_1M, "IndexCreatedEntryCount", cache_type,
                      out_result->entries.size());
   }
   UmaRecordIndexInitMethod(out_result->init_method, cache_type);
@@ -508,7 +445,8 @@ void SimpleIndexFile::SyncLoadFromDisk(BackendFileOperations* file_operations,
   // Sanity-check the length. We don't want to crash trying to read some corrupt
   // 10GiB file or such.
   int64_t file_length = file->GetLength();
-  if (file_length < 0 || file_length > kMaxIndexFileSizeBytes) {
+  if (!net::disk_index_policy::valid_index_file_size(
+          file_length, sizeof(uint64_t) + EntryMetadata::kOnDiskSizeBytes)) {
     file_operations->DeleteFile(
         index_filename,
         BackendFileOperations::DeleteFileMode::kEnsureImmediateAvailability);

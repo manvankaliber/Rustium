@@ -483,6 +483,14 @@ rust_static_library("nel_report_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("disk_index_policy_rust") {
+  crate_root = "disk_cache/simple/disk_index_policy.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2069,6 +2077,7 @@ component("net") {
     ":cookie_storage_family_rust",
     ":cronet_buildflags",
     ":data_url_parser_rust",
+    ":disk_index_policy_rust",
     ":disk_simple_index_rust",
     ":factory_job_policy_rust",
     ":gzip_header_parser",
