@@ -384,6 +384,14 @@ rust_static_library("throughput_policy_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("quality_estimate_rust") {
+  crate_root = "nqe/quality_estimate.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2005,6 +2013,7 @@ component("net") {
     ":proxy_rules_rust",
     ":proxy_tunnel_rust",
     ":proxy_value_rust",
+    ":quality_estimate_rust",
     ":quality_observations_rust",
     ":quality_parameters_rust",
     ":referrer_policy_parser",
