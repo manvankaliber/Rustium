@@ -5,28 +5,31 @@
 #include "net/http/http_no_vary_search_data.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <optional>
 #include <string_view>
-#include <variant>
+#include <utility>
+#include <vector>
 
+#include "base/check.h"
 #include "base/containers/flat_set.h"
-#include "base/containers/map_util.h"
+#include "base/containers/span.h"
 #include "base/containers/to_vector.h"
-#include "base/debug/crash_logging.h"
-#include "base/debug/dump_without_crashing.h"
 #include "base/feature_list.h"
 #include "base/metrics/histogram_macros.h"
+#include "base/notreached.h"
 #include "base/strings/escape.h"
 #include "base/strings/string_util.h"
+#include "base/strings/string_view_rust.h"
+#include "base/strings/string_view_util.h"
 #include "base/types/expected.h"
-#include "base/types/expected_macros.h"
 #include "net/base/features.h"
 #include "net/base/pickle.h"
-#include "net/base/url_search_params_view.h"
+#include "net/base/url_unescape_iterator.h"
 #include "net/base/url_util.h"
 #include "net/http/http_response_headers.h"
+#include "net/http/no_vary_search.rs.h"
 #include "net/http/structured_headers.h"
-#include "third_party/abseil-cpp/absl/functional/overload.h"
 #include "url/gurl.h"
 
 namespace net {
@@ -39,20 +42,103 @@ constexpr std::string_view kParams = "params";
 constexpr std::string_view kExcept = "except";
 }  // namespace keys
 
-// Tries to parse a list of ParameterizedItem as a list of strings.
-// Returns std::nullopt if unsuccessful.
-std::optional<std::vector<std::string>> ParseStringList(
-    const std::vector<structured_headers::ParameterizedItem>& items) {
-  std::vector<std::string> keys;
-  keys.reserve(items.size());
-  for (const auto& item : items) {
-    const std::string* string = item.item.GetIfString();
-    if (!string) {
-      return std::nullopt;
+using ParseError = HttpNoVarySearchData::ParseErrorEnum;
+
+auto AsRustBytes(std::string_view bytes) {
+  return base::StringViewToRustSlice(bytes);
+}
+
+template <typename T>
+rust::Slice<const T> AsRustSlice(const std::vector<T>& entries) {
+  return {entries.data(), entries.size()};
+}
+
+// Project the structured fields parser's result without interpreting its keys
+// or losing the distinction between an inner list and any kind of bare item.
+struct DictionaryView {
+  explicit DictionaryView(const structured_headers::Dictionary& dictionary) {
+    members.reserve(dictionary.size());
+    for (const auto& [key, member] : dictionary) {
+      auto kind = no_vary_search::MemberKind::Other;
+      const size_t list_begin = item_is_string.size();
+      if (const auto* item = member.GetIfItem()) {
+        if (const bool* value = item->item.GetIfBoolean()) {
+          kind = *value ? no_vary_search::MemberKind::True
+                        : no_vary_search::MemberKind::False;
+        }
+      } else if (const auto* list = member.GetIfInnerList()) {
+        kind = no_vary_search::MemberKind::List;
+        for (const auto& item : list->items) {
+          item_is_string.push_back(item.item.is_string());
+        }
+      }
+      members.push_back(
+          {AsRustBytes(key), kind, list_begin, item_is_string.size()});
     }
-    keys.push_back(UnescapePercentEncodedUrl(*string));
   }
-  return keys;
+
+  std::vector<no_vary_search::DictionaryMember> members;
+  std::vector<uint8_t> item_is_string;
+};
+
+ParseError ToParseError(no_vary_search::DictionaryStatus status) {
+  switch (status) {
+    case no_vary_search::DictionaryStatus::Ok:
+      return ParseError::kOk;
+    case no_vary_search::DictionaryStatus::DefaultValue:
+      return ParseError::kDefaultValue;
+    case no_vary_search::DictionaryStatus::UnknownKey:
+      return ParseError::kUnknownDictionaryKey;
+    case no_vary_search::DictionaryStatus::NonBooleanKeyOrder:
+      return ParseError::kNonBooleanKeyOrder;
+    case no_vary_search::DictionaryStatus::ParamsNotStringList:
+      return ParseError::kParamsNotStringList;
+    case no_vary_search::DictionaryStatus::ExceptNotStringList:
+      return ParseError::kExceptNotStringList;
+    case no_vary_search::DictionaryStatus::ExceptWithoutTrueParams:
+      return ParseError::kExceptWithoutTrueParams;
+  }
+  NOTREACHED();
+}
+
+std::string DecodeQueryComponent(std::string_view component) {
+  const auto decoded = MakeUrlUnescapeRange(component);
+  return std::string(decoded.begin(), decoded.end());
+}
+
+class QueryView {
+ public:
+  explicit QueryView(const GURL& url) {
+    for (QueryIterator it(url); !it.IsAtEnd(); it.Advance()) {
+      keys_.push_back(DecodeQueryComponent(it.GetKey()));
+      values_.push_back(it.GetValue());
+    }
+    entries_.reserve(keys_.size());
+    for (size_t i = 0; i < keys_.size(); ++i) {
+      entries_.push_back({AsRustBytes(keys_[i]), AsRustBytes(values_[i])});
+    }
+  }
+
+  QueryView(const QueryView&) = delete;
+  QueryView& operator=(const QueryView&) = delete;
+
+  rust::Slice<const no_vary_search::QueryParam> entries() const {
+    return AsRustSlice(entries_);
+  }
+
+  std::string_view escaped_value(size_t index) const { return values_[index]; }
+
+ private:
+  std::vector<std::string> keys_;
+  std::vector<std::string_view> values_;
+  std::vector<no_vary_search::QueryParam> entries_;
+};
+
+std::vector<no_vary_search::Bytes> BorrowNames(
+    const base::flat_set<std::string>& names) {
+  return base::ToVector(names, [](const std::string& name) {
+    return no_vary_search::Bytes{AsRustBytes(name)};
+  });
 }
 
 std::vector<structured_headers::ParameterizedItem> ToParameterizedItems(
@@ -62,18 +148,6 @@ std::vector<structured_headers::ParameterizedItem> ToParameterizedItems(
         structured_headers::Item::string,
         base::EscapeQueryParamValue(param, /*use_plus=*/true)));
   });
-}
-
-// Extracts the "base URL" (everything before the query or fragment) from `url`.
-// It relies on the fact that GURL canonicalizes http(s) URLs to not contain '?'
-// or '#' before the start of the query. It's a lot faster than using
-// GURL::Replacements to do the same thing, as no allocations or copies are
-// needed.
-std::string_view ExtractBaseUrl(const GURL& url) {
-  const std::string_view view(url.possibly_invalid_spec());
-  size_t end_of_base = view.find_first_of("?#");
-  // This returns the whole of `view` if `end_of_base` is std::string::npos.
-  return view.substr(0, end_of_base);
 }
 
 }  // namespace
@@ -93,40 +167,47 @@ std::vector<std::string> HttpNoVarySearchData::GetAffectedParams() const {
                                   affected_params_.end());
 }
 
-void HttpNoVarySearchData::ApplyRulesToParams(
-    UrlSearchParamsView& params) const {
-  if (vary_by_default_) {
-    params.DeleteAllWithNames(affected_params_);
-  } else {
-    params.DeleteAllExceptWithNames(affected_params_);
-  }
-  if (!vary_on_key_order_) {
-    params.Sort();
-  }
-}
-
 bool HttpNoVarySearchData::AreEquivalent(const GURL& a, const GURL& b) const {
   CHECK(a.is_valid());
   CHECK(b.is_valid());
-  if (ExtractBaseUrl(a) != ExtractBaseUrl(b)) {
+  if (!no_vary_search::same_base_url(AsRustBytes(a.possibly_invalid_spec()),
+                                     AsRustBytes(b.possibly_invalid_spec()))) {
     return false;
   }
 
-  // If equal, look at how the rules stored in `this` affect search params
-  // variance.
-  UrlSearchParamsView a_search_params(a);
-  UrlSearchParamsView b_search_params(b);
-  ApplyRulesToParams(a_search_params);
-  ApplyRulesToParams(b_search_params);
-
-  return a_search_params == b_search_params;
+  const QueryView a_query(a);
+  const QueryView b_query(b);
+  const auto names = BorrowNames(affected_params_);
+  const auto comparison = no_vary_search::compare_queries(
+      a_query.entries(), b_query.entries(), AsRustSlice(names),
+      vary_by_default_, vary_on_key_order_);
+  return comparison.same_keys &&
+         std::ranges::all_of(
+             comparison.values_to_compare, [&](const auto& pair) {
+               return EqualsAfterUrlDecoding(a_query.escaped_value(pair.left),
+                                             b_query.escaped_value(pair.right));
+             });
 }
 
 std::string HttpNoVarySearchData::CanonicalizeQuery(const GURL& url) const {
-  UrlSearchParamsView search_params(url);
-  ApplyRulesToParams(search_params);
-
-  return search_params.SerializeAsUtf8();
+  const QueryView query(url);
+  const auto names = BorrowNames(affected_params_);
+  const auto order =
+      no_vary_search::retained_indices(query.entries(), AsRustSlice(names),
+                                       vary_by_default_, vary_on_key_order_);
+  std::vector<std::string> decoded_values;
+  decoded_values.reserve(order.size());
+  for (size_t index : order) {
+    decoded_values.push_back(DecodeQueryComponent(query.escaped_value(index)));
+  }
+  const auto values =
+      base::ToVector(decoded_values, [](const std::string& value) {
+        return no_vary_search::Bytes{AsRustBytes(value)};
+      });
+  const auto canonical = no_vary_search::serialize_query(
+      query.entries(), AsRustSlice(values),
+      rust::Slice<const size_t>(order.data(), order.size()));
+  return std::string(base::as_string_view(base::span(canonical)));
 }
 
 // static
@@ -165,7 +246,34 @@ HttpNoVarySearchData::ParseFromHeaderValue(std::string_view value) {
     return base::unexpected(ParseErrorEnum::kNotDictionary);
   }
 
-  return ParseNoVarySearchDictionary(dict.value());
+  const DictionaryView dictionary(*dict);
+  const auto members = AsRustSlice(dictionary.members);
+  const bool has_unrecognized_keys =
+      no_vary_search::has_unrecognized_keys(members);
+  UMA_HISTOGRAM_BOOLEAN("Net.HttpNoVarySearch.HasUnrecognizedKeys",
+                        has_unrecognized_keys);
+  const bool reject_unknown =
+      has_unrecognized_keys &&
+      !base::FeatureList::IsEnabled(
+          features::kNoVarySearchIgnoreUnrecognizedKeys);
+
+  const auto rules = no_vary_search::parse_dictionary(
+      members, AsRustSlice(dictionary.item_is_string), reject_unknown);
+  if (rules.status != no_vary_search::DictionaryStatus::Ok) {
+    return base::unexpected(ToParseError(rules.status));
+  }
+
+  HttpNoVarySearchData result;
+  result.vary_on_key_order_ = rules.vary_on_key_order;
+  result.vary_by_default_ = rules.vary_by_default;
+  if (rules.affected_member < dict->size()) {
+    const auto& items = (*dict)[rules.affected_member].GetIfInnerList()->items;
+    auto decoded = base::ToVector(items, [](const auto& item) {
+      return UnescapePercentEncodedUrl(*item.item.GetIfString());
+    });
+    result.affected_params_ = base::flat_set<std::string>(std::move(decoded));
+  }
+  return result;
 }
 
 // static
@@ -189,114 +297,14 @@ bool HttpNoVarySearchData::HasBooleanParamsMember(
   if (!dict.has_value()) {
     return false;
   }
-  const structured_headers::ParameterizedMember* member =
-      base::FindOrNull(*dict, keys::kParams);
-  if (!member) {
-    return false;
-  }
-  const structured_headers::ParameterizedItem* item = member->GetIfItem();
-  if (!item) {
-    return false;
-  }
-  return item->item.is_boolean();
+  const DictionaryView dictionary(*dict);
+  return no_vary_search::has_boolean_params(AsRustSlice(dictionary.members));
 }
 
 bool HttpNoVarySearchData::operator==(const HttpNoVarySearchData& rhs) const =
     default;
 std::strong_ordering HttpNoVarySearchData::operator<=>(
     const HttpNoVarySearchData& rhs) const = default;
-
-// static
-base::expected<HttpNoVarySearchData, HttpNoVarySearchData::ParseErrorEnum>
-HttpNoVarySearchData::ParseNoVarySearchDictionary(
-    const structured_headers::Dictionary& dict) {
-  constexpr std::string_view kValidKeys[] = {keys::kKeyOrder, keys::kParams,
-                                             keys::kExcept};
-
-  base::flat_set<std::string> affected_params;
-  bool vary_on_key_order = true;
-  bool vary_by_default = true;
-
-  // If the dictionary contains unknown keys, maybe fail parsing.
-  const bool has_unrecognized_keys =
-      !std::ranges::all_of(dict, [&](const auto& pair) {
-        return std::ranges::contains(kValidKeys, pair.first);
-      });
-
-  UMA_HISTOGRAM_BOOLEAN("Net.HttpNoVarySearch.HasUnrecognizedKeys",
-                        has_unrecognized_keys);
-  if (has_unrecognized_keys &&
-      !base::FeatureList::IsEnabled(
-          features::kNoVarySearchIgnoreUnrecognizedKeys)) {
-    return base::unexpected(ParseErrorEnum::kUnknownDictionaryKey);
-  }
-
-  // Populate `vary_on_key_order` based on the `key-order` key.
-  if (const structured_headers::ParameterizedMember* member =
-          base::FindOrNull(dict, keys::kKeyOrder)) {
-    const structured_headers::ParameterizedItem* item = member->GetIfItem();
-    const bool* boolean = item ? item->item.GetIfBoolean() : nullptr;
-    if (!boolean) {
-      return base::unexpected(ParseErrorEnum::kNonBooleanKeyOrder);
-    }
-    vary_on_key_order = !*boolean;
-  }
-
-  // Populate `affected_params` or `vary_by_default` based on the "params" key.
-  if (const structured_headers::ParameterizedMember* member =
-          base::FindOrNull(dict, keys::kParams)) {
-    const bool valid = member->Visit(absl::Overload{
-        [&](const structured_headers::InnerList& inner_list) -> bool {
-          ASSIGN_OR_RETURN(affected_params, ParseStringList(inner_list.items),
-                           [] { return false; });
-          return true;
-        },
-        [&](const structured_headers::ParameterizedItem& item) {
-          if (const bool* boolean = item.item.GetIfBoolean()) {
-            vary_by_default = !*boolean;
-            return true;
-          }
-          return false;
-        },
-        [](std::monostate) { return false; },
-    });
-    if (!valid) {
-      return base::unexpected(ParseErrorEnum::kParamsNotStringList);
-    }
-  }
-
-  // Populate `affected_params` based on the "except" key.
-  // This should be present only if "params" was true
-  // (i.e., params don't vary by default).
-  if (const structured_headers::ParameterizedMember* member =
-          base::FindOrNull(dict, keys::kExcept)) {
-    if (vary_by_default) {
-      return base::unexpected(ParseErrorEnum::kExceptWithoutTrueParams);
-    }
-    const structured_headers::InnerList* inner_list = member->GetIfInnerList();
-    if (!inner_list) {
-      return base::unexpected(ParseErrorEnum::kExceptNotStringList);
-    }
-    auto keys = ParseStringList(inner_list->items);
-    if (!keys.has_value()) {
-      return base::unexpected(ParseErrorEnum::kExceptNotStringList);
-    }
-    affected_params = std::move(*keys);
-  }
-
-  if (affected_params.empty() && vary_by_default && vary_on_key_order) {
-    // If header is present but it's value is equivalent to only default values
-    // then it is the same as if there were no header present.
-    return base::unexpected(ParseErrorEnum::kDefaultValue);
-  }
-
-  HttpNoVarySearchData no_vary_search;
-  no_vary_search.affected_params_ = std::move(affected_params);
-  no_vary_search.vary_on_key_order_ = vary_on_key_order;
-  no_vary_search.vary_by_default_ = vary_by_default;
-
-  return no_vary_search;
-}
 
 // LINT.IfChange(Serialization)
 void PickleTraits<HttpNoVarySearchData>::Serialize(

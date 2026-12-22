@@ -279,6 +279,49 @@ rust_static_library("transport_client_socket_pool_scheduling_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("alternative_service_policy_rust") {
+  crate_root = "http/alternative_service_policy.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("data_url_parser_rust") {
+  crate_root = "base/data_url_parser.rs"
+  sources = [
+    "base/data_url_parser.rs",
+    "base/mime_type_parser.rs",
+  ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("ip_address_policy_rust") {
+  crate_root = "base/ip_address_policy.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("no_vary_search_rust") {
+  crate_root = "http/no_vary_search.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("websocket_compression_rust") {
+  crate_root = "websockets/websocket_compression.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -1853,6 +1896,7 @@ component("net") {
 
   deps = [
     ":alps_decoder_rust",
+    ":alternative_service_policy_rust",
     ":auth_challenge_rust",
     ":backoff_entry_rust",
     ":connection_jobs_rust",
@@ -1860,6 +1904,7 @@ component("net") {
     ":cookie_inclusion_status_rust",
     ":cookie_storage_family_rust",
     ":cronet_buildflags",
+    ":data_url_parser_rust",
     ":disk_simple_index_rust",
     ":gzip_header_parser",
     ":header_coalescer_rust",
@@ -1880,12 +1925,14 @@ component("net") {
     ":http_response_info_rust",
     ":http_status_code_rust",
     ":http_vary_data_rust",
+    ":ip_address_policy_rust",
     ":mime_sniffer_parser",
     ":mime_type_parser",
     ":net_deps",
     ":net_diagnostics_debug_formatting_rust",
     ":net_error_rust",
     ":net_log_values_rust",
+    ":no_vary_search_rust",
     ":pac_decider_rust",
     ":parsed_cookie_rust",
     ":port_policy_rust",
@@ -1901,6 +1948,7 @@ component("net") {
     ":retained_request_order_rust",
     ":transport_client_socket_pool_scheduling_rust",
     ":websocket_assembly_rust",
+    ":websocket_compression_rust",
     ":websocket_extension_rust",
     ":websocket_frame_rust",
     ":websocket_negotiation_rust",
