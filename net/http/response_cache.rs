@@ -39,7 +39,29 @@ mod ffi {
         Synchronous,
     }
 
+    enum RequestCacheMode {
+        Normal,
+        Disable,
+        Bypass,
+        Validate,
+    }
+
     extern "Rust" {
+        fn request_cache_mode(
+            if_unmodified_since: bool,
+            if_match: bool,
+            if_range: bool,
+            cache_control: &[u8],
+            pragma: &[u8],
+        ) -> RequestCacheMode;
+        fn validators_match(
+            if_modified_since: &[u8],
+            if_none_match: &[u8],
+            has_last_modified: bool,
+            last_modified: &[u8],
+            has_etag: bool,
+            etag: &[u8],
+        ) -> bool;
         fn parse_cache_seconds(value: &[u8]) -> i64;
         fn parse_age_seconds(value: &[u8]) -> i64;
         fn is_cache_restriction(value: &[u8]) -> bool;
@@ -77,6 +99,48 @@ use std::ops::Range;
 
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const NO_DELTA: i64 = -1;
+
+fn request_cache_mode(
+    if_unmodified_since: bool,
+    if_match: bool,
+    if_range: bool,
+    cache_control: &[u8],
+    pragma: &[u8],
+) -> ffi::RequestCacheMode {
+    use ffi::RequestCacheMode as Mode;
+    if if_unmodified_since || if_match || if_range {
+        return Mode::Disable;
+    }
+
+    // A forced fetch takes precedence over revalidation in any order.
+    let mut mode = Mode::Normal;
+    for directive in super::header_values(cache_control) {
+        if directive.eq_ignore_ascii_case(b"no-cache") {
+            return Mode::Bypass;
+        }
+        if directive.eq_ignore_ascii_case(b"max-age=0") {
+            mode = Mode::Validate;
+        }
+    }
+    if super::header_values(pragma).any(|value| value.eq_ignore_ascii_case(b"no-cache")) {
+        return Mode::Bypass;
+    }
+    mode
+}
+
+fn validators_match(
+    if_modified_since: &[u8],
+    if_none_match: &[u8],
+    has_last_modified: bool,
+    last_modified: &[u8],
+    has_etag: bool,
+    etag: &[u8],
+) -> bool {
+    // Empty request validators are rejected on input. A missing response
+    // field is allowed, but a present empty one must still compare exactly.
+    (if_modified_since.is_empty() || !has_last_modified || if_modified_since == last_modified)
+        && (if_none_match.is_empty() || !has_etag || if_none_match == etag)
+}
 
 fn trimmed_range(bytes: &[u8], is_space: impl Fn(u8) -> bool) -> Range<usize> {
     let start = bytes.iter().position(|&b| !is_space(b)).unwrap_or(bytes.len());

@@ -146,13 +146,37 @@ fn lws(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t')
 }
 
-fn forbidden_method(mut value: &[u8]) -> bool {
+fn trim_lws(mut value: &[u8]) -> &[u8] {
     while value.first().is_some_and(|&b| lws(b)) {
         value = &value[1..];
     }
     while value.last().is_some_and(|&b| lws(b)) {
         value = &value[..value.len() - 1];
     }
+    value
+}
+
+// Split only on unquoted commas. Backslashes escape a single byte inside
+// quotes, and the quotes themselves stay in the token.
+fn header_values(value: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut quoted = false;
+    let mut escaped = false;
+    value
+        .split(move |&byte| {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' if quoted => escaped = true,
+                b'"' => quoted = !quoted,
+                b',' if !quoted => return true,
+                _ => {}
+            }
+            false
+        })
+        .map(trim_lws)
+        .filter(|token| !token.is_empty())
+}
+
+fn forbidden_method(value: &[u8]) -> bool {
     value.eq_ignore_ascii_case(b"connect")
         || value.eq_ignore_ascii_case(b"trace")
         || value.eq_ignore_ascii_case(b"track")
@@ -198,25 +222,7 @@ fn is_safe_header(name: &[u8], value: &[u8]) -> bool {
         return true;
     }
 
-    // Only unquoted commas separate values. Keep quotes in the token.
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut start = 0;
-    for (i, &byte) in value.iter().enumerate() {
-        match byte {
-            _ if escaped => escaped = false,
-            b'\\' if quoted => escaped = true,
-            b'"' => quoted = !quoted,
-            b',' if !quoted => {
-                if forbidden_method(&value[start..i]) {
-                    return false;
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    !forbidden_method(&value[start..])
+    !header_values(value).any(forbidden_method)
 }
 
 fn valid_value(value: &[u8]) -> bool {
