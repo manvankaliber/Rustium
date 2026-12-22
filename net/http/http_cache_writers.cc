@@ -22,6 +22,7 @@
 #include "net/disk_cache/disk_cache.h"
 #include "net/http/cache_body_compressor.h"
 #include "net/http/http_cache_transaction.h"
+#include "net/http/http_cache_writers.rs.h"
 #include "net/http/http_response_info.h"
 #include "net/http/http_status_code.h"
 #include "net/http/partial_data.h"

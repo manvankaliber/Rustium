@@ -14,10 +14,15 @@
 #include "base/time/time.h"
 #include "net/base/completion_once_callback.h"
 #include "net/http/http_cache.h"
-#include "net/http/http_cache_writers.rs.h"
 #include "net/http/http_response_info.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace http_cache_writers {
+struct IoResult;
+struct WritersState;
+}  // namespace http_cache_writers
 
 class CacheBodyCompressor;
 class HttpResponseInfo;
