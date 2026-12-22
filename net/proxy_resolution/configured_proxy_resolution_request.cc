@@ -12,6 +12,7 @@
 #include "net/base/net_errors.h"
 #include "net/log/net_log_event_type.h"
 #include "net/log/net_log_source_type.h"
+#include "net/proxy_resolution/configured_proxy_policy.rs.h"
 #include "net/proxy_resolution/configured_proxy_resolution_service.h"
 #include "net/proxy_resolution/proxy_info.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
@@ -20,15 +21,10 @@ namespace net {
 
 namespace {
 
-bool CheckDnsCondition(
-    const ProxyConfig::ProxyOverrideRule::DnsProbeCondition& dns_condition,
-    const ResolveHostResult& dns_result) {
-  switch (dns_condition.result) {
-    case ProxyConfig::ProxyOverrideRule::DnsProbeCondition::Result::kNotFound:
-      return dns_result.is_address_list_empty;
-    case ProxyConfig::ProxyOverrideRule::DnsProbeCondition::Result::kResolved:
-      return !dns_result.is_address_list_empty;
-  }
+bool ExpectsEmptyAddressList(
+    const ProxyConfig::ProxyOverrideRule::DnsProbeCondition& condition) {
+  return condition.result ==
+         ProxyConfig::ProxyOverrideRule::DnsProbeCondition::Result::kNotFound;
 }
 
 base::DictValue CreateEndHostResolutionNetLogParams(
@@ -90,40 +86,41 @@ int ConfiguredProxyResolutionRequest::Start() {
   if (!service_->config_->value().proxy_override_rules().empty()) {
     net_log_.BeginEvent(NetLogEventType::PROXY_RESOLUTION_OVERRIDE_RULES);
 
+    using configured_proxy_policy::DnsProgress;
     for (const auto& rule : service_->config_->value().proxy_override_rules()) {
-      if (rule.MatchesDestination(url_)) {
-        bool skip_rule = false;
-        for (const auto& dns_condition : rule.dns_conditions) {
-          // DNS resolution requests are keyed by the host and the network
-          // anonymization key, but not by listeners. This means that a given
-          // request may end up as listener multiple times for the same DNS host
-          // resolution requests (e.g. if the same host is in multiple rules).
-          // This is fine, as long as `OnDnsHostResolved` knows how to handle
-          // multiple calls for the same host.
-          auto result = service_->RequestHostResolution(
-              dns_condition, weak_factory_.GetWeakPtr(),
-              network_anonymization_key_, target_network_, net_log_, priority_);
-          if (result) {
-            net_log_.AddEvent(
-                NetLogEventType::PROXY_OVERRIDE_END_HOST_RESOLUTION, [&] {
-                  return CreateEndHostResolutionNetLogParams(
-                      dns_condition.host, result.value(),
-                      /*was_resolved_sync=*/true);
-                });
+      if (!rule.MatchesDestination(url_)) {
+        continue;
+      }
 
-            if (!CheckDnsCondition(dns_condition, result.value())) {
-              // No need to trigger DNS resolutions for the remaining hosts
-              // in this rule, as it does not apply.
-              skip_rule = true;
-              break;
-            }
+      // A synchronous mismatch skips the remaining probes for this rule. An
+      // asynchronous probe leaves the rule eligible until its result arrives.
+      bool eligible = true;
+      for (const auto& condition : rule.dns_conditions) {
+        // A host can appear in more than one rule, so completion may arrive
+        // more than once for the same host.
+        auto result = service_->RequestHostResolution(
+            condition, weak_factory_.GetWeakPtr(), network_anonymization_key_,
+            target_network_, net_log_, priority_);
+        if (!result) {
+          continue;
+        }
 
-            dns_results_.emplace(dns_condition.host, result.value());
-          }
+        net_log_.AddEvent(
+            NetLogEventType::PROXY_OVERRIDE_END_HOST_RESOLUTION, [&] {
+              return CreateEndHostResolutionNetLogParams(
+                  condition.host, *result, /*was_resolved_sync=*/true);
+            });
+        if (configured_proxy_policy::observe_dns(
+                DnsProgress::Satisfied, /*available=*/true,
+                ExpectsEmptyAddressList(condition),
+                result->is_address_list_empty) == DnsProgress::Failed) {
+          eligible = false;
+          break;
         }
-        if (!skip_rule) {
-          applicable_override_rules_.push(rule);
-        }
+        dns_results_.emplace(condition.host, *result);
+      }
+      if (eligible) {
+        applicable_override_rules_.push(rule);
       }
     }
 
@@ -245,11 +242,13 @@ void ConfiguredProxyResolutionRequest::EndWaitEvent() {
 
 LoadState ConfiguredProxyResolutionRequest::GetLoadState() const {
   LoadState load_state = LOAD_STATE_IDLE;
-  if (service_ && service_->GetLoadStateIfAvailable(&load_state))
+  if (service_ && service_->GetLoadStateIfAvailable(&load_state)) {
     return load_state;
+  }
 
-  if (is_started())
+  if (is_started()) {
     return resolve_job_->GetLoadState();
+  }
   return LOAD_STATE_RESOLVING_PROXY_FOR_URL;
 }
 
@@ -274,33 +273,35 @@ void ConfiguredProxyResolutionRequest::OnAsyncResolutionComplete(
 }
 
 int ConfiguredProxyResolutionRequest::ContinueProxyResolution() {
+  int rv = OK;
+  bool selected_proxy = false;
   if (!applicable_override_rules_.empty()) {
-    int rv = EvaluateApplicableOverrideRules();
-    if (rv == ERR_IO_PENDING || !results_->is_empty()) {
+    rv = EvaluateApplicableOverrideRules();
+    selected_proxy = rv != ERR_IO_PENDING && !results_->is_empty();
+  }
+  const bool pending = rv == ERR_IO_PENDING;
+  const bool ready = !pending && !selected_proxy && service_->IsReady();
+  using configured_proxy_policy::RequestAction;
+  switch (configured_proxy_policy::after_override_rules(pending, selected_proxy,
+                                                        ready)) {
+    case RequestAction::Return:
       return rv;
-    }
+    case RequestAction::WaitForRoutes:
+      // A dynamic update can start while override-rule probes are in flight.
+      CHECK(service_->IsPacReady());
+      BeginWaitEvent(
+          NetLogEventType::
+              PROXY_RESOLUTION_SERVICE_WAITING_FOR_DYNAMIC_PROXY_CONFIGS);
+      return ERR_IO_PENDING;
+    case RequestAction::TrySynchronous:
+      break;
   }
 
-  if (!service_->IsReady()) {
-    // A dynamic routing config update started while override rule DNS probes
-    // were in flight. Pause here (with `is_started() == false`) so the service
-    // resumes this request once ready.
-    CHECK(service_->IsPacReady());
-    BeginWaitEvent(
-        NetLogEventType::
-            PROXY_RESOLUTION_SERVICE_WAITING_FOR_DYNAMIC_PROXY_CONFIGS);
-    return ERR_IO_PENDING;
-  }
-
-  // Required in case some override rules needed to run asynchronously, but
-  // ended up not applying, and there are e.g. dynamic routing rules or manual
-  // proxy settings as fallback.
-  int rv = service_->TryResolveSynchronously(
-      url_, /*bypass_override_rules=*/true, net_log_, results_);
+  rv = service_->TryResolveSynchronously(url_, /*bypass_override_rules=*/true,
+                                         net_log_, results_);
   if (rv != ERR_IO_PENDING) {
     return rv;
   }
-
   if (service_->ApplyPacBypassRules(url_, results_)) {
     return OK;
   }
@@ -353,22 +354,20 @@ int ConfiguredProxyResolutionRequest::EvaluateApplicableOverrideRules() {
   while (!applicable_override_rules_.empty()) {
     const auto& applicable_rule = applicable_override_rules_.front();
 
-    // Not having any conditions means they are all satisfied.
-    bool conditions_satisfied = true;
-    for (const auto& dns_condition : applicable_rule.dns_conditions) {
-      // If no results are found in the DNS results map, it means that the DNS
-      // resolution request owned by the service is still pending.
-      auto dns_result_it = dns_results_.find(dns_condition.host);
-      if (dns_result_it == dns_results_.end()) {
+    using configured_proxy_policy::DnsProgress;
+    auto progress = DnsProgress::Satisfied;
+    for (const auto& condition : applicable_rule.dns_conditions) {
+      const auto result = dns_results_.find(condition.host);
+      const bool available = result != dns_results_.end();
+      progress = configured_proxy_policy::observe_dns(
+          progress, available, ExpectsEmptyAddressList(condition),
+          available && result->second.is_address_list_empty);
+      if (progress == DnsProgress::Pending) {
         return ERR_IO_PENDING;
       }
-
-      conditions_satisfied =
-          conditions_satisfied &&
-          CheckDnsCondition(dns_condition, dns_result_it->second);
     }
 
-    if (conditions_satisfied) {
+    if (progress == DnsProgress::Satisfied) {
       net_log_.AddEvent(NetLogEventType::PROXY_RESOLUTION_OVERRIDE_RULE_APPLIED,
                         [&] { return applicable_rule.ToDict(); });
       results_->UseProxyList(applicable_rule.proxy_list);

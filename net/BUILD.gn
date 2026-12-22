@@ -523,6 +523,22 @@ rust_static_library("no_vary_search_cache_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("configured_proxy_policy_rust") {
+  crate_root = "proxy_resolution/configured_proxy_policy.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("simple_synchronous_entry_rust") {
+  crate_root = "disk_cache/simple/simple_synchronous_entry.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2103,6 +2119,7 @@ component("net") {
     ":backoff_entry_rust",
     ":cache_entries_rust",
     ":cache_transaction_policy_rust",
+    ":configured_proxy_policy_rust",
     ":connection_jobs_rust",
     ":content_disposition_parser",
     ":cookie_inclusion_status_rust",
@@ -2162,6 +2179,7 @@ component("net") {
     ":reporting_header_parser_rust",
     ":request_http_job_rust",
     ":request_lifecycle_rust",
+    ":simple_synchronous_entry_rust",
     ":socks_handshake_rust",
     ":stream_job_policy_rust",
     ":stream_pool_attempts_rust",
