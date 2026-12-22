@@ -392,6 +392,22 @@ rust_static_library("quality_estimate_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("cache_transaction_policy_rust") {
+  crate_root = "http/cache_transaction_policy.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("redirect_policy_rust") {
+  crate_root = "url_request/redirect_policy.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -1970,6 +1986,7 @@ component("net") {
     ":alternative_service_policy_rust",
     ":auth_challenge_rust",
     ":backoff_entry_rust",
+    ":cache_transaction_policy_rust",
     ":connection_jobs_rust",
     ":content_disposition_parser",
     ":cookie_inclusion_status_rust",
@@ -2016,6 +2033,7 @@ component("net") {
     ":quality_estimate_rust",
     ":quality_observations_rust",
     ":quality_parameters_rust",
+    ":redirect_policy_rust",
     ":referrer_policy_parser",
     ":socks_handshake_rust",
     ":stream_job_policy_rust",

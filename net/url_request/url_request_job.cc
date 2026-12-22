@@ -5,10 +5,12 @@
 #include "net/url_request/url_request_job.h"
 
 #include <optional>
+#include <string_view>
 #include <utility>
 
 #include "base/byte_size.h"
 #include "base/compiler_specific.h"
+#include "base/containers/span_rust.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/location.h"
@@ -40,6 +42,7 @@
 #include "net/nqe/network_quality_estimator.h"
 #include "net/ssl/ssl_private_key.h"
 #include "net/url_request/redirect_info.h"
+#include "net/url_request/redirect_policy.rs.h"
 #include "net/url_request/redirect_util.h"
 #include "net/url_request/url_request_context.h"
 #include "net/url_request/url_request_http_transaction_factory_override.h"
@@ -106,14 +109,11 @@ URLRequestJob::URLRequestJob(URLRequest* request) : request_(request) {}
 
 URLRequestJob::~URLRequestJob() = default;
 
-void URLRequestJob::SetUpload(UploadDataStream* upload) {
-}
+void URLRequestJob::SetUpload(UploadDataStream* upload) {}
 
-void URLRequestJob::SetExtraRequestHeaders(const HttpRequestHeaders& headers) {
-}
+void URLRequestJob::SetExtraRequestHeaders(const HttpRequestHeaders& headers) {}
 
-void URLRequestJob::SetPriority(RequestPriority priority) {
-}
+void URLRequestJob::SetPriority(RequestPriority priority) {}
 
 void URLRequestJob::Kill() {
   weak_factory_.InvalidateWeakPtrs();
@@ -137,8 +137,9 @@ int URLRequestJob::Read(IOBuffer* buf, int buf_size) {
       buf, buf_size,
       base::BindOnce(&URLRequestJob::SourceStreamReadComplete,
                      weak_factory_.GetWeakPtr(), false));
-  if (result == ERR_IO_PENDING)
+  if (result == ERR_IO_PENDING) {
     return ERR_IO_PENDING;
+  }
 
   SourceStreamReadComplete(true, result);
   return result;
@@ -167,8 +168,7 @@ bool URLRequestJob::GetCharset(std::string* charset) {
 void URLRequestJob::GetClientSideContentDecodingTypes(
     std::vector<net::SourceStreamType>* types) const {}
 
-void URLRequestJob::GetResponseInfo(HttpResponseInfo* info) {
-}
+void URLRequestJob::GetResponseInfo(HttpResponseInfo* info) {}
 
 void URLRequestJob::GetLoadTimingInfo(LoadTimingInfo* load_timing_info) const {
   // Only certain request types return more than just request start times.
@@ -192,21 +192,24 @@ bool URLRequestJob::IsRedirectResponse(GURL* location,
                                        bool* insecure_scheme_was_upgraded) {
   // For non-HTTP jobs, headers will be null.
   HttpResponseHeaders* headers = request_->response_headers();
-  if (!headers)
+  if (!headers) {
     return false;
+  }
 
   std::string value;
-  if (!headers->IsRedirect(&value))
+  if (!headers->IsRedirect(&value)) {
     return false;
+  }
   *insecure_scheme_was_upgraded = false;
   *location = request_->url().Resolve(value);
-  // If this a redirect to HTTP of a request that had the
-  // 'upgrade-insecure-requests' policy set, upgrade it to HTTPS.
+  // Apply upgrade-insecure-requests to HTTP destinations.
   if (request_->upgrade_if_insecure()) {
-    if (location->SchemeIs("http")) {
+    const std::string_view replacement_scheme(redirect_policy::upgrade_scheme(
+        base::SpanToRustSlice(base::as_byte_span(location->scheme()))));
+    if (!replacement_scheme.empty()) {
       *insecure_scheme_was_upgraded = true;
       GURL::Replacements replacements;
-      replacements.SetSchemeStr("https");
+      replacements.SetSchemeStr(replacement_scheme);
       *location = location->ReplaceComponents(replacements);
     }
   }
@@ -274,8 +277,9 @@ bool URLRequestJob::GetMimeType(std::string* mime_type) const {
 
 int URLRequestJob::GetResponseCode() const {
   HttpResponseHeaders* headers = request_->response_headers();
-  if (!headers)
+  if (!headers) {
     return -1;
+  }
   return headers->response_code();
 }
 
@@ -283,8 +287,7 @@ IPEndPoint URLRequestJob::GetResponseRemoteEndpoint() const {
   return IPEndPoint();
 }
 
-void URLRequestJob::NotifyURLRequestDestroyed() {
-}
+void URLRequestJob::NotifyURLRequestDestroyed() {}
 
 ConnectionAttempts URLRequestJob::GetConnectionAttempts() const {
   return {};
@@ -296,104 +299,33 @@ bool URLRequestJob::NeedsRetryWithStorageAccess() {
   return false;
 }
 
-namespace {
-
-// Assuming |url| has already been stripped for use as a referrer, if
-// |should_strip_to_origin| is true, this method returns the output of the
-// "Strip `url` for use as a referrer" algorithm from the Referrer Policy spec
-// with its "origin-only" flag set to true:
-// https://w3c.github.io/webappsec-referrer-policy/#strip-url
-GURL MaybeStripToOrigin(GURL url, bool should_strip_to_origin) {
-  if (!should_strip_to_origin)
-    return url;
-
-  return url.DeprecatedGetOriginAsURL();
-}
-
-}  // namespace
-
 // static
 GURL URLRequestJob::ComputeReferrerForPolicy(
     ReferrerPolicy policy,
     const GURL& original_referrer,
     const GURL& destination,
     bool* same_origin_out_for_metrics) {
-  // Here and below, numbered lines are from the Referrer Policy spec's
-  // "Determine request's referrer" algorithm:
-  // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
-  //
-  // 4. Let referrerURL be the result of stripping referrerSource for use as a
-  // referrer.
   GURL stripped_referrer = original_referrer.GetAsReferrer();
-
-  // 5. Let referrerOrigin be the result of stripping referrerSource for use as
-  // a referrer, with the origin-only flag set to true.
-  //
-  // (We use a boolean instead of computing the URL right away in order to avoid
-  // constructing a new GURL when it's not necessary.)
-  bool should_strip_to_origin = false;
-
-  // 6. If the result of serializing referrerURL is a string whose length is
-  // greater than 4096, set referrerURL to referrerOrigin.
-  if (stripped_referrer.spec().size() > 4096)
-    should_strip_to_origin = true;
-
-  bool same_origin = url::IsSameOriginWith(original_referrer, destination);
-
-  if (same_origin_out_for_metrics)
+  const size_t stripped_length = stripped_referrer.spec().size();
+  const bool same_origin =
+      url::IsSameOriginWith(original_referrer, destination);
+  if (same_origin_out_for_metrics) {
     *same_origin_out_for_metrics = same_origin;
-
-  bool secure_referrer_but_insecure_destination =
-      original_referrer.SchemeIsCryptographic() &&
-      !destination.SchemeIsCryptographic();
-
-  switch (policy) {
-    case ReferrerPolicy::CLEAR_ON_TRANSITION_FROM_SECURE_TO_INSECURE:
-      if (secure_referrer_but_insecure_destination)
-        return GURL();
-      return MaybeStripToOrigin(std::move(stripped_referrer),
-                                should_strip_to_origin);
-
-    case ReferrerPolicy::REDUCE_GRANULARITY_ON_TRANSITION_CROSS_ORIGIN:
-      if (secure_referrer_but_insecure_destination)
-        return GURL();
-      if (!same_origin)
-        should_strip_to_origin = true;
-      return MaybeStripToOrigin(std::move(stripped_referrer),
-                                should_strip_to_origin);
-
-    case ReferrerPolicy::ORIGIN_ONLY_ON_TRANSITION_CROSS_ORIGIN:
-      if (!same_origin)
-        should_strip_to_origin = true;
-      return MaybeStripToOrigin(std::move(stripped_referrer),
-                                should_strip_to_origin);
-
-    case ReferrerPolicy::NEVER_CLEAR:
-      return MaybeStripToOrigin(std::move(stripped_referrer),
-                                should_strip_to_origin);
-
-    case ReferrerPolicy::ORIGIN:
-      should_strip_to_origin = true;
-      return MaybeStripToOrigin(std::move(stripped_referrer),
-                                should_strip_to_origin);
-
-    case ReferrerPolicy::CLEAR_ON_TRANSITION_CROSS_ORIGIN:
-      if (!same_origin)
-        return GURL();
-      return MaybeStripToOrigin(std::move(stripped_referrer),
-                                should_strip_to_origin);
-
-    case ReferrerPolicy::ORIGIN_CLEAR_ON_TRANSITION_FROM_SECURE_TO_INSECURE:
-      if (secure_referrer_but_insecure_destination)
-        return GURL();
-      should_strip_to_origin = true;
-      return MaybeStripToOrigin(std::move(stripped_referrer),
-                                should_strip_to_origin);
-
-    case ReferrerPolicy::NO_REFERRER:
-      return GURL();
   }
 
+  const bool is_downgrade = original_referrer.SchemeIsCryptographic() &&
+                            !destination.SchemeIsCryptographic();
+  switch (redirect_policy::referrer_action(
+      static_cast<int>(policy), stripped_length, same_origin, is_downgrade)) {
+    case redirect_policy::ReferrerAction::Clear:
+      return GURL();
+    case redirect_policy::ReferrerAction::Keep:
+      return stripped_referrer;
+    case redirect_policy::ReferrerAction::Origin:
+      return stripped_referrer.DeprecatedGetOriginAsURL();
+    case redirect_policy::ReferrerAction::InvalidPolicy:
+      break;
+  }
   NOTREACHED();
 }
 
@@ -425,8 +357,9 @@ bool URLRequestJob::CanSetCookie(
 }
 
 void URLRequestJob::NotifyHeadersComplete() {
-  if (has_handled_response_)
+  if (has_handled_response_) {
     return;
+  }
 
   // Initialize to the current time, and let the subclass optionally override
   // the time stamps if it has that information.  The default request_time is
@@ -496,14 +429,16 @@ void URLRequestJob::NotifyHeadersComplete() {
 void URLRequestJob::NotifyFinalHeadersReceived() {
   DCHECK(!NeedsAuth() || !GetAuthChallengeInfo());
 
-  if (has_handled_response_)
+  if (has_handled_response_) {
     return;
+  }
 
   // While the request's status is normally updated in NotifyHeadersComplete(),
   // URLRequestHttpJob::CancelAuth() posts a task to invoke this method
   // directly, which bypasses that logic.
-  if (request_->status() == ERR_IO_PENDING)
+  if (request_->status() == ERR_IO_PENDING) {
     request_->set_status(OK);
+  }
 
   has_handled_response_ = true;
   if (request_->status() == OK) {
@@ -579,8 +514,9 @@ void URLRequestJob::NotifyStartError(int net_error) {
 void URLRequestJob::OnDone(int net_error, bool notify_done) {
   DCHECK_NE(ERR_IO_PENDING, net_error);
   DCHECK(!done_) << "Job sending done notification twice";
-  if (done_)
+  if (done_) {
     return;
+  }
   done_ = true;
 
   // Unless there was an error, we should have at least tried to handle
@@ -630,8 +566,9 @@ void URLRequestJob::NotifyDone() {
 }
 
 void URLRequestJob::NotifyCanceled() {
-  if (!done_)
+  if (!done_) {
     OnDone(ERR_ABORTED, true /* notify_done */);
+  }
 }
 
 void URLRequestJob::OnCallToDelegate(NetLogEventType type) {
@@ -650,8 +587,7 @@ void URLRequestJob::DoneReading() {
   // Do nothing.
 }
 
-void URLRequestJob::DoneReadingRedirectResponse() {
-}
+void URLRequestJob::DoneReadingRedirectResponse() {}
 
 void URLRequestJob::DoneReadingRetryResponse() {}
 
@@ -689,8 +625,9 @@ void URLRequestJob::SourceStreamReadComplete(bool synchronous, int result) {
     OnDone(OK, false /* notify_done */);
   }
 
-  if (!synchronous)
+  if (!synchronous) {
     request_->NotifyReadCompleted(result);
+  }
 }
 
 int URLRequestJob::ReadRawDataHelper(IOBuffer* buf,
@@ -717,13 +654,16 @@ int URLRequestJob::ReadRawDataHelper(IOBuffer* buf,
 }
 
 int URLRequestJob::CanFollowRedirect(const GURL& new_url) {
-  if (request_->redirect_limit_ <= 0) {
-    DVLOG(1) << "disallowing redirect: exceeds limit";
-    return ERR_TOO_MANY_REDIRECTS;
+  switch (redirect_policy::redirect_target_action(request_->redirect_limit_,
+                                                  new_url.is_valid())) {
+    case redirect_policy::RedirectTargetAction::TooManyRedirects:
+      DVLOG(1) << "disallowing redirect: exceeds limit";
+      return ERR_TOO_MANY_REDIRECTS;
+    case redirect_policy::RedirectTargetAction::InvalidUrl:
+      return ERR_INVALID_REDIRECT;
+    case redirect_policy::RedirectTargetAction::CheckSafety:
+      break;
   }
-
-  if (!new_url.is_valid())
-    return ERR_INVALID_REDIRECT;
 
   if (!IsSafeRedirect(new_url)) {
     DVLOG(1) << "disallowing redirect: unsafe protocol";
