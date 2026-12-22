@@ -1,7 +1,6 @@
 // Copyright 2026 The Chromium Authors
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
-#include "net/socket/transport_client_socket_pool_scheduling_ffi.h"
 
 #include <algorithm>
 #include <array>
@@ -11,6 +10,7 @@
 #include <vector>
 
 #include "net/base/net_errors.h"
+#include "net/socket/transport_client_socket_pool_scheduling_ffi.h"
 #include "net/socket/transport_client_socket_pool_scheduling_original.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -105,7 +105,9 @@ struct BackupTimerObservations {
 TEST(TransportSchedulingPolicyTest, DifferentialBackupTimerChecks) {
   using Result = transport_oracle::BackupTimerResult;
   constexpr std::array kExpectedActions = {
-      TimerAction::kNoJobs, TimerAction::kStop, TimerAction::kCheckTimerRunning,
+      TimerAction::kNoJobs,
+      TimerAction::kStop,
+      TimerAction::kCheckTimerRunning,
       TimerAction::kCreateJob,
   };
   for (unsigned mask = 0; mask < 64; ++mask) {
@@ -148,7 +150,8 @@ TEST(TransportSchedulingPolicyTest, DifferentialPreconnectRequestResults) {
   };
   for (const auto& results : cases) {
     const size_t num_sockets = 3;
-    const auto expected = transport_oracle::RequestSockets(num_sockets, results);
+    const auto expected =
+        transport_oracle::RequestSockets(num_sockets, results);
     int last_result = OK;
     size_t pending = 0;
     size_t attempted = 0;
@@ -198,7 +201,9 @@ struct PreconnectObservations {
 
 TEST(TransportSchedulingPolicyTest, DifferentialPreconnectCompletion) {
   const std::vector<int> cases[] = {
-      {ERR_CONNECTION_FAILED, ERR_FAILED}, {OK, ERR_CONNECTION_FAILED}, {OK},
+      {ERR_CONNECTION_FAILED, ERR_FAILED},
+      {OK, ERR_CONNECTION_FAILED},
+      {OK},
   };
   EXPECT_EQ(
       PreconnectCompletionStep(CompletionAction::kCheckPropagationEnabled, 0),
@@ -209,8 +214,8 @@ TEST(TransportSchedulingPolicyTest, DifferentialPreconnectCompletion) {
     for (bool group_exists : {false, true}) {
       for (int idle_socket_count : {0, 1}) {
         for (int init_result : {OK, ERR_IO_PENDING, ERR_CONNECTION_FAILED}) {
-          PreconnectObservations original{group_exists, idle_socket_count,
-                                          init_result, false, {}};
+          PreconnectObservations original{
+              group_exists, idle_socket_count, init_result, false, {}};
           const bool success =
               transport_oracle::OnPreconnectComplete(true, results, original);
           auto action = PreconnectCompletionStep(

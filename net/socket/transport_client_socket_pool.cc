@@ -33,6 +33,7 @@
 #include "net/log/net_log_source.h"
 #include "net/socket/connect_job_factory.h"
 #include "net/socket/retained_queue_ffi.h"
+#include "net/socket/socket_pool_policy_ffi.h"
 #include "net/socket/transport_assignment_ffi.h"
 #include "net/socket/transport_client_socket_pool_scheduling_ffi.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
@@ -55,9 +56,9 @@ net::PreconnectRequestOutcome rust_transport_preconnect_request_finish(
     size_t num_sockets,
     size_t pending_count);
 int32_t rust_transport_preconnect_result_combine(int32_t accumulated,
-                                                int32_t next);
+                                                 int32_t next);
 int32_t rust_transport_preconnect_completion_step(int32_t action,
-                                                 int32_t observed);
+                                                  int32_t observed);
 int32_t rust_transport_idle_usable_step(int32_t state, bool value);
 int32_t rust_transport_idle_release_step(int32_t state, bool value);
 bool rust_transport_idle_expired(int64_t elapsed, int64_t timeout);
@@ -105,8 +106,8 @@ PreconnectAttemptAction ClassifyPreconnectAttempt(int32_t result) {
 }
 
 PreconnectRequestOutcome FinishPreconnectRequest(int32_t last_result,
-                                                size_t num_sockets,
-                                                size_t pending_count) {
+                                                 size_t num_sockets,
+                                                 size_t pending_count) {
   return rust_transport_preconnect_request_finish(last_result, num_sockets,
                                                   pending_count);
 }
@@ -146,43 +147,9 @@ TransportIdlePolicy::Selection TransportIdlePolicy::SelectCandidate(
 
 namespace {
 
-// Scalar results from transport_client_socket_pool_scheduling_rust.rs.
-// Only the native pool can release sockets, run callbacks or remove groups.
-enum class Admission : int32_t {
-  kConnect = 0,
-  kWaitForGroup = 1,
-  kWaitForPool = 2,
-  kReclaimIdle = 3,
-  kStillCapped = 4,
-};
-
-enum class CancelJob : int32_t {
-  kKeep = 0,
-  kRemove = 1,
-  kRemoveAndWake = 2,
-};
-
-enum class BoundCompletion : int32_t {
-  kDeliver = 0,
-  kFailWithPendingError = 1,
-  kRequeue = 2,
-};
-
-extern "C" {
-Admission rust_transport_pool_pressure(bool capped, size_t idle);
-Admission rust_transport_admission(bool respect_limits,
-                                   bool group_has_slot,
-                                   bool capped,
-                                   size_t idle);
-Admission rust_transport_after_reclaim(bool closed, bool capped, size_t idle);
-CancelJob rust_transport_cancel_job(size_t jobs,
-                                    size_t waiting,
-                                    bool cancel_requested,
-                                    bool capped);
-BoundCompletion rust_transport_bound_completion(bool has_pending_error,
-                                                int64_t job_generation,
-                                                int64_t group_generation);
-}
+using socket_pool_policy::Admission;
+using socket_pool_policy::BoundCompletion;
+using socket_pool_policy::CancelJob;
 
 // These values are the Rust state-machine protocol. Socket calls are kept here
 // so that each provider observation occurs only when Rust requests it.
@@ -600,7 +567,7 @@ int TransportClientSocketPool::RequestSocketInternal(
 
   // Never close higher-layer sockets synchronously here. RequestSocket posts
   // that work after queueing a pending request, avoiding reentrancy.
-  Admission admission = rust_transport_admission(
+  Admission admission = socket_pool_policy::rust_transport_admission(
       request.respect_limits() == RespectLimits::ENABLED,
       !group || group->HasAvailableSocketSlot(max_sockets_per_group_),
       Expandability() == SocketPoolExpandability::kCapped, idle_socket_count_);
@@ -611,7 +578,7 @@ int TransportClientSocketPool::RequestSocketInternal(
     if (closed) {
       UpdateExpandabilityBeforeAllocation();
     }
-    admission = rust_transport_after_reclaim(
+    admission = socket_pool_policy::rust_transport_after_reclaim(
         closed, Expandability() == SocketPoolExpandability::kCapped,
         idle_socket_count_);
   }
@@ -820,8 +787,9 @@ void TransportClientSocketPool::CancelRequest(const GroupId& group_id,
     request->net_log().AddEvent(NetLogEventType::CANCELLED);
     request->net_log().EndEvent(NetLogEventType::SOCKET_POOL);
 
-    const CancelJob action = rust_transport_cancel_job(
-        group->jobs().size(), group->unbound_request_count(), cancel_connect_job,
+    const CancelJob action = socket_pool_policy::rust_transport_cancel_job(
+        group->jobs().size(), group->unbound_request_count(),
+        cancel_connect_job,
         Expandability() == SocketPoolExpandability::kCapped);
     if (action != CancelJob::kKeep) {
       RemoveConnectJob(group->jobs().begin()->get(), group);
@@ -1283,8 +1251,9 @@ void TransportClientSocketPool::CheckForStalledSocketGroups() {
     if (!FindTopStalledGroup(&top_group, &top_group_id))
       return;
 
-    const Admission pressure = rust_transport_pool_pressure(
-        Expandability() == SocketPoolExpandability::kCapped, idle_socket_count_);
+    const Admission pressure = socket_pool_policy::rust_transport_pool_pressure(
+        Expandability() == SocketPoolExpandability::kCapped,
+        idle_socket_count_);
     if (pressure == Admission::kWaitForPool) {
       return;
     }
@@ -1552,9 +1521,10 @@ void TransportClientSocketPool::OnConnectJobComplete(Group* group,
   if (bound_request) {
     --connecting_socket_count_;
 
-    const BoundCompletion action = rust_transport_bound_completion(
-        bound_request->pending_error != OK, bound_request->generation,
-        group->generation());
+    const BoundCompletion action =
+        socket_pool_policy::rust_transport_bound_completion(
+            bound_request->pending_error != OK, bound_request->generation,
+            group->generation());
     if (action != BoundCompletion::kDeliver) {
       if (action == BoundCompletion::kFailWithPendingError) {
         InvokeUserCallbackLater(bound_request->request->handle(),
@@ -1759,8 +1729,8 @@ void TransportClientSocketPool::OnPreconnectConnectJobComplete(
         break;
       case Action::kCheckIdleSockets:
         // An actual request may have retrieved the socket before this callback.
-        action = PreconnectCompletionStep(
-            action, IdleSocketCountInGroup(group_id) > 0);
+        action = PreconnectCompletionStep(action,
+                                          IdleSocketCountInGroup(group_id) > 0);
         break;
       case Action::kInitHandle: {
         handle = std::make_unique<ClientSocketHandle>();
@@ -1911,14 +1881,13 @@ void TransportClientSocketPool::Group::OnBackupJobTimerFired(
             BackupTimerStep(action, jobs_.front()->HasEstablishedConnection());
         break;
       case Action::kCheckPoolCapped:
-        action = BackupTimerStep(
-            action, client_socket_pool_->Expandability() ==
-                        SocketPoolExpandability::kCapped);
+        action = BackupTimerStep(action, client_socket_pool_->Expandability() ==
+                                             SocketPoolExpandability::kCapped);
         break;
       case Action::kCheckGroupSlot:
         action = BackupTimerStep(
-            action,
-            HasAvailableSocketSlot(client_socket_pool_->max_sockets_per_group_));
+            action, HasAvailableSocketSlot(
+                        client_socket_pool_->max_sockets_per_group_));
         break;
       case Action::kCheckResolvingHost:
         action = BackupTimerStep(

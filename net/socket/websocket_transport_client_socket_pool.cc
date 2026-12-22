@@ -24,6 +24,7 @@
 #include "net/socket/client_socket_handle.h"
 #include "net/socket/connect_job.h"
 #include "net/socket/connect_job_factory.h"
+#include "net/socket/socket_pool_policy_ffi.h"
 #include "net/socket/stream_socket_handle.h"
 #include "net/socket/websocket_endpoint_lock_manager.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
@@ -87,8 +88,11 @@ int WebSocketTransportClientSocketPool::RequestSocket(
   request_net_log.BeginEvent(NetLogEventType::SOCKET_POOL);
   UpdateExpandabilityBeforeAllocation();
 
-  if (Expandability() == SocketPoolExpandability::kCapped &&
-      respect_limits == ClientSocketPool::RespectLimits::ENABLED) {
+  // This pool has neither a per-group limit nor reusable idle sockets.
+  const auto admission = socket_pool_policy::rust_transport_admission(
+      respect_limits == RespectLimits::ENABLED, /*group_has_slot=*/true,
+      Expandability() == SocketPoolExpandability::kCapped, /*idle=*/0);
+  if (admission == socket_pool_policy::Admission::kWaitForPool) {
     request_net_log.AddEvent(NetLogEventType::SOCKET_POOL_STALLED_MAX_SOCKETS);
     stalled_request_queue_.emplace_back(group_id, params, proxy_annotation_tag,
                                         priority, handle, std::move(callback),
@@ -440,8 +444,12 @@ void WebSocketTransportClientSocketPool::ActivateStalledRequest() {
   // Usually we will only be able to activate one stalled request at a time,
   // however if all the connects fail synchronously for some reason, we may be
   // able to clear the whole queue at once.
-  while (!stalled_request_queue_.empty() &&
-         Expandability() == SocketPoolExpandability::kUncapped) {
+  while (!stalled_request_queue_.empty()) {
+    const auto pressure = socket_pool_policy::rust_transport_pool_pressure(
+        Expandability() == SocketPoolExpandability::kCapped, /*idle=*/0);
+    if (pressure != socket_pool_policy::Admission::kConnect) {
+      break;
+    }
     StalledRequest request = std::move(stalled_request_queue_.front());
     stalled_request_queue_.pop_front();
     stalled_request_map_.erase(request.handle);

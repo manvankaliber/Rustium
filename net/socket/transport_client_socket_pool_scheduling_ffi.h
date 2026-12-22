@@ -37,7 +37,7 @@ enum class BackupTimerAction : int32_t {
 };
 
 NET_EXPORT_PRIVATE BackupTimerAction BackupTimerStep(BackupTimerAction check,
-                                                    bool observed);
+                                                     bool observed);
 
 enum class PreconnectAttemptAction : int32_t {
   kContinue = 0,
@@ -51,12 +51,12 @@ struct PreconnectRequestOutcome {
   size_t barrier_fill_count;
 };
 
-NET_EXPORT_PRIVATE PreconnectAttemptAction ClassifyPreconnectAttempt(
-    int32_t result);
-NET_EXPORT_PRIVATE PreconnectRequestOutcome FinishPreconnectRequest(
-    int32_t last_result,
-    size_t num_sockets,
-    size_t pending_count);
+NET_EXPORT_PRIVATE PreconnectAttemptAction
+ClassifyPreconnectAttempt(int32_t result);
+NET_EXPORT_PRIVATE PreconnectRequestOutcome
+FinishPreconnectRequest(int32_t last_result,
+                        size_t num_sockets,
+                        size_t pending_count);
 
 enum class PreconnectCompletionAction : int32_t {
   kInvalid = -1,
@@ -70,12 +70,11 @@ enum class PreconnectCompletionAction : int32_t {
 };
 
 NET_EXPORT_PRIVATE int32_t CombinePreconnectResults(int32_t accumulated,
-                                                   int32_t next);
+                                                    int32_t next);
 // The observation is a net error code for kCombineResults and kInitHandle,
 // and a boolean for each kCheck action.
-NET_EXPORT_PRIVATE PreconnectCompletionAction PreconnectCompletionStep(
-    PreconnectCompletionAction action,
-    int32_t observed);
+NET_EXPORT_PRIVATE PreconnectCompletionAction
+PreconnectCompletionStep(PreconnectCompletionAction action, int32_t observed);
 
 }  // namespace net
 
