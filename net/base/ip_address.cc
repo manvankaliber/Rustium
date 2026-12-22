@@ -30,7 +30,7 @@ namespace net {
 namespace {
 
 ::rust::Slice<uint8_t> WritableBytes(base::span<uint8_t> bytes) {
-  return ::rust::Slice<uint8_t>(bytes.data(), bytes.size());
+  return ::rust::Slice<uint8_t>(bytes);
 }
 
 bool CreateIPMask(IPAddressBytes* address,

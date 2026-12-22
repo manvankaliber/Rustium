@@ -50,7 +50,7 @@ auto AsRustBytes(std::string_view bytes) {
 
 template <typename T>
 rust::Slice<const T> AsRustSlice(const std::vector<T>& entries) {
-  return {entries.data(), entries.size()};
+  return rust::Slice<const T>(entries);
 }
 
 // Project the structured fields parser's result without interpreting its keys
@@ -205,8 +205,10 @@ std::string HttpNoVarySearchData::CanonicalizeQuery(const GURL& url) const {
         return no_vary_search::Bytes{AsRustBytes(value)};
       });
   const auto canonical = no_vary_search::serialize_query(
-      query.entries(), AsRustSlice(values),
-      rust::Slice<const size_t>(order.data(), order.size()));
+      query.entries(), AsRustSlice(values), rust::Slice<const size_t>(order));
+  if (canonical.empty()) {
+    return {};
+  }
   return std::string(base::as_string_view(base::span(canonical)));
 }
 
