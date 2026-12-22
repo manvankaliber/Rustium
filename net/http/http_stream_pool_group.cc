@@ -53,17 +53,23 @@ SocketObservation ObserveSocket(StreamSocket& socket, bool require_idle) {
 }
 
 std::string_view CloseReason(SocketStatus status) {
-  // Indexed by the explicit SocketStatus discriminants in stream_pool.rs.
-  constexpr std::string_view reasons[] = {
-      {},  // Usable.
-      HttpStreamPool::kIdleTimeLimitExpired,
-      HttpStreamPool::kDataReceivedUnexpectedly,
-      HttpStreamPool::kRemoteSideClosedConnection,
-      HttpStreamPool::kClosedConnectionReturnedToPool,
-      HttpStreamPool::kSocketGenerationOutOfDate,
-      HttpStreamPool::kExceededSocketLimits,
-  };
-  return reasons[static_cast<size_t>(status)];
+  switch (status) {
+    case SocketStatus::Usable:
+      return {};
+    case SocketStatus::IdleTimeLimitExpired:
+      return HttpStreamPool::kIdleTimeLimitExpired;
+    case SocketStatus::UnexpectedData:
+      return HttpStreamPool::kDataReceivedUnexpectedly;
+    case SocketStatus::RemoteClosed:
+      return HttpStreamPool::kRemoteSideClosedConnection;
+    case SocketStatus::ReturnedClosed:
+      return HttpStreamPool::kClosedConnectionReturnedToPool;
+    case SocketStatus::OutdatedGeneration:
+      return HttpStreamPool::kSocketGenerationOutOfDate;
+    case SocketStatus::ExceededLimits:
+      return HttpStreamPool::kExceededSocketLimits;
+  }
+  NOTREACHED();
 }
 
 auto DiscardIdleSocket(auto& sockets,
