@@ -10,7 +10,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -19,14 +18,13 @@
 #include "base/containers/flat_set.h"
 #include "base/containers/span.h"
 #include "base/containers/span_reader.h"
+#include "base/containers/span_rust.h"
 #include "base/containers/to_vector.h"
 #include "base/dcheck_is_on.h"
-#include "base/immediate_crash.h"
-#include "base/memory/ptr_util.h"
-#include "base/numerics/byte_conversions.h"
 #include "base/strings/string_view_util.h"
 #include "net/base/ip_address.h"
 #include "net/dns/dns_names_util.h"
+#include "net/dns/https_record_parser.rs.h"
 #include "net/dns/public/dns_protocol.h"
 
 namespace net {
@@ -46,131 +44,65 @@ constexpr auto kSupportedKeys = base::MakeFixedFlatSet<uint16_t>(
         dns_protocol::kHttpsServiceParamKeyTrustAnchorIDs,
     });
 
-bool ReadNextServiceParam(std::optional<uint16_t> last_key,
-                          base::SpanReader<const uint8_t>& reader,
-                          uint16_t* out_param_key,
-                          base::span<const uint8_t>* out_param_value) {
-  DCHECK(out_param_key);
-  DCHECK(out_param_value);
+using https_record_parser::ByteRange;
+using https_record_parser::RecordForm;
 
-  uint16_t key;
-  if (!reader.ReadU16BigEndian(key)) {
-    return false;
+struct ParsedHttpsRecord {
+  std::string target_name;
+  base::span<const uint8_t> params;
+  https_record_parser::ParsedRecord fields;
+};
+
+std::optional<ParsedHttpsRecord> ParseRecord(base::span<const uint8_t> data,
+                                             RecordForm form) {
+  auto reader = base::SpanReader(data);
+  const auto priority_bytes = reader.Read<sizeof(uint16_t)>();
+  if (!priority_bytes) {
+    return std::nullopt;
   }
-  if (last_key.has_value() && last_key.value() >= key)
-    return false;
-
-  base::span<const uint8_t> value;
-  if (!dns_names_util::ReadU16LengthPrefixed(reader, &value)) {
-    return false;
+  auto target_name =
+      dns_names_util::NetworkToDottedName(reader, true /* require_complete */);
+  if (!target_name) {
+    return std::nullopt;
   }
 
-  *out_param_key = key;
-  *out_param_value = value;
-  return true;
+  const auto params = reader.remaining_span();
+  auto fields =
+      https_record_parser::parse_record(base::SpanToRustSlice(*priority_bytes),
+                                        base::SpanToRustSlice(params), form);
+  if (!fields.valid) {
+    return std::nullopt;
+  }
+  return ParsedHttpsRecord{std::move(*target_name), params, std::move(fields)};
 }
 
-bool ParseMandatoryKeys(base::span<const uint8_t> param_value,
-                        base::flat_set<uint16_t>* out_parsed) {
-  DCHECK(out_parsed);
-
-  auto reader = base::SpanReader(param_value);
-
-  std::vector<uint16_t> mandatory_keys;
-  // Do/while to require at least one key.
-  do {
-    uint16_t key;
-    if (!reader.ReadU16BigEndian(key)) {
-      return false;
-    }
-
-    // Mandatory key itself is disallowed from its list.
-    if (key == dns_protocol::kHttpsServiceParamKeyMandatory) {
-      return false;
-    }
-    // Keys required to be listed in ascending order.
-    if (!mandatory_keys.empty() && key <= mandatory_keys.back()) {
-      return false;
-    }
-
-    mandatory_keys.push_back(key);
-  } while (reader.remaining() > 0u);
-
-  // The parsing process ensures the keys are already in sorted order.
-  *out_parsed =
-      base::flat_set<uint16_t>(base::sorted_unique, std::move(mandatory_keys));
-  return true;
-}
-
-bool ParseAlpnIds(base::span<const uint8_t> param_value,
-                  std::vector<std::string>* out_parsed) {
-  DCHECK(out_parsed);
-
-  auto reader = base::SpanReader(param_value);
-
-  std::vector<std::string> alpn_ids;
-  // Do/while to require at least one ID.
-  do {
-    base::span<const uint8_t> alpn_id;
-    if (!dns_names_util::ReadU8LengthPrefixed(reader, &alpn_id)) {
-      return false;
-    }
-    if (alpn_id.size() < 1u) {
-      return false;
-    }
-    DCHECK_LE(alpn_id.size(), 255u);
-
-    alpn_ids.emplace_back(base::as_string_view(alpn_id));
-  } while (reader.remaining() > 0u);
-
-  *out_parsed = std::move(alpn_ids);
-  return true;
-}
-
-template <size_t ADDRESS_SIZE>
-bool ParseIpAddresses(base::span<const uint8_t> param_value,
-                      std::vector<IPAddress>* out_addresses) {
-  DCHECK(out_addresses);
-
-  auto reader = base::SpanReader(param_value);
-
-  std::vector<IPAddress> addresses;
-  do {
-    if (auto addr_bytes = reader.template Read<ADDRESS_SIZE>();
-        !addr_bytes.has_value()) {
-      return false;
-    } else {
-      addresses.emplace_back(*addr_bytes);
-    }
-    DCHECK(addresses.back().IsValid());
-  } while (reader.remaining() > 0u);
-
-  *out_addresses = std::move(addresses);
-  return true;
-}
-
-bool ParseTrustAnchorIDs(
-    base::span<const uint8_t> param_value,
-    std::vector<std::vector<uint8_t>>* out_trust_anchor_ids) {
-  DCHECK(out_trust_anchor_ids);
-
-  auto reader = base::SpanReader(param_value);
-  std::vector<std::vector<uint8_t>> trust_anchor_ids;
-  do {
-    base::span<const uint8_t> trust_anchor_id;
-    if (!dns_names_util::ReadU8LengthPrefixed(reader, &trust_anchor_id)) {
-      return false;
-    }
-    if (trust_anchor_id.size() < 1u) {
-      return false;
-    }
-    DCHECK_LE(trust_anchor_id.size(), 255u);
-
-    trust_anchor_ids.emplace_back(base::ToVector(trust_anchor_id));
-  } while (reader.remaining() > 0u);
-
-  *out_trust_anchor_ids = std::move(trust_anchor_ids);
-  return true;
+std::unique_ptr<ServiceFormHttpsRecordRdata> MakeServiceRecord(
+    ParsedHttpsRecord record) {
+  const auto bytes_at = [params = record.params](const ByteRange& range) {
+    return params.subspan(range.offset, range.length);
+  };
+  const auto make_address = [&bytes_at](const ByteRange& range) {
+    return IPAddress(bytes_at(range));
+  };
+  const auto& fields = record.fields;
+  auto alpn_ids =
+      base::ToVector(fields.alpn_ids, [&bytes_at](const ByteRange& range) {
+        return std::string(base::as_string_view(bytes_at(range)));
+      });
+  auto trust_anchor_ids = base::ToVector(
+      fields.trust_anchor_ids, [&bytes_at](const ByteRange& range) {
+        return base::ToVector(bytes_at(range));
+      });
+  return std::make_unique<ServiceFormHttpsRecordRdata>(
+      fields.priority, std::move(record.target_name),
+      base::flat_set<uint16_t>(base::sorted_unique,
+                               base::ToVector(fields.mandatory_keys)),
+      std::move(alpn_ids), !fields.no_default_alpn,
+      fields.has_port ? std::optional<uint16_t>(fields.port) : std::nullopt,
+      base::ToVector(fields.ipv4_hint, make_address),
+      bytes_at(fields.ech_config),
+      base::ToVector(fields.ipv6_hint, make_address),
+      std::move(trust_anchor_ids));
 }
 
 }  // namespace
@@ -178,17 +110,19 @@ bool ParseTrustAnchorIDs(
 // static
 std::unique_ptr<HttpsRecordRdata> HttpsRecordRdata::Parse(
     base::span<const uint8_t> data) {
-  if (!HasValidSize(data, kType))
+  if (!HasValidSize(data, kType)) {
     return nullptr;
-
-  auto reader = base::SpanReader(data);
-  uint16_t priority;
-  CHECK(reader.ReadU16BigEndian(priority));
-
-  if (priority == 0) {
-    return AliasFormHttpsRecordRdata::Parse(data);
   }
-  return ServiceFormHttpsRecordRdata::Parse(data);
+
+  auto record = ParseRecord(data, RecordForm::Either);
+  if (!record) {
+    return nullptr;
+  }
+  if (record->fields.priority == 0) {
+    return std::make_unique<AliasFormHttpsRecordRdata>(
+        std::move(record->target_name));
+  }
+  return MakeServiceRecord(std::move(*record));
 }
 
 HttpsRecordRdata::~HttpsRecordRdata() = default;
@@ -196,8 +130,9 @@ HttpsRecordRdata::~HttpsRecordRdata() = default;
 bool HttpsRecordRdata::IsEqual(const RecordRdata* other) const {
   DCHECK(other);
 
-  if (other->Type() != kType)
+  if (other->Type() != kType) {
     return false;
+  }
 
   const HttpsRecordRdata* https = static_cast<const HttpsRecordRdata*>(other);
   return IsEqual(https);
@@ -231,40 +166,20 @@ AliasFormHttpsRecordRdata::AliasFormHttpsRecordRdata(std::string alias_name)
 // static
 std::unique_ptr<AliasFormHttpsRecordRdata> AliasFormHttpsRecordRdata::Parse(
     base::span<const uint8_t> data) {
-  auto reader = base::SpanReader(data);
-
-  uint16_t priority;
-  if (!reader.ReadU16BigEndian(priority)) {
+  auto record = ParseRecord(data, RecordForm::Alias);
+  if (!record) {
     return nullptr;
   }
-  if (priority != 0u) {
-    return nullptr;
-  }
-
-  std::optional<std::string> alias_name =
-      dns_names_util::NetworkToDottedName(reader, true /* require_complete */);
-  if (!alias_name.has_value())
-    return nullptr;
-
-  // Ignore any params.
-  std::optional<uint16_t> last_param_key;
-  while (reader.remaining() > 0u) {
-    uint16_t param_key;
-    base::span<const uint8_t> param_value;
-    if (!ReadNextServiceParam(last_param_key, reader, &param_key, &param_value))
-      return nullptr;
-    last_param_key = param_key;
-  }
-
   return std::make_unique<AliasFormHttpsRecordRdata>(
-      std::move(alias_name).value());
+      std::move(record->target_name));
 }
 
 bool AliasFormHttpsRecordRdata::IsEqual(const HttpsRecordRdata* other) const {
   DCHECK(other);
 
-  if (!other->IsAlias())
+  if (!other->IsAlias()) {
     return false;
+  }
 
   const AliasFormHttpsRecordRdata* alias = other->AsAliasForm();
   return alias_name_ == alias->alias_name_;
@@ -314,8 +229,9 @@ ServiceFormHttpsRecordRdata::~ServiceFormHttpsRecordRdata() = default;
 bool ServiceFormHttpsRecordRdata::IsEqual(const HttpsRecordRdata* other) const {
   DCHECK(other);
 
-  if (other->IsAlias())
+  if (other->IsAlias()) {
     return false;
+  }
 
   const ServiceFormHttpsRecordRdata* service = other->AsServiceForm();
   return priority_ == service->priority_ &&
@@ -336,157 +252,11 @@ bool ServiceFormHttpsRecordRdata::IsAlias() const {
 // static
 std::unique_ptr<ServiceFormHttpsRecordRdata> ServiceFormHttpsRecordRdata::Parse(
     base::span<const uint8_t> data) {
-  auto reader = base::SpanReader(data);
-
-  uint16_t priority;
-  if (!reader.ReadU16BigEndian(priority)) {
+  auto record = ParseRecord(data, RecordForm::Service);
+  if (!record) {
     return nullptr;
   }
-  if (priority == 0u) {
-    return nullptr;
-  }
-
-  std::optional<std::string> service_name =
-      dns_names_util::NetworkToDottedName(reader, true /* require_complete */);
-  if (!service_name.has_value())
-    return nullptr;
-
-  if (reader.remaining() == 0u) {
-    return std::make_unique<ServiceFormHttpsRecordRdata>(
-        HttpsRecordPriority{priority}, std::move(service_name).value(),
-        base::flat_set<uint16_t>() /* mandatory_keys */,
-        std::vector<std::string>() /* alpn_ids */, true /* default_alpn */,
-        std::nullopt /* port */, std::vector<IPAddress>() /* ipv4_hint */,
-        std::vector<uint8_t>() /* ech_config */,
-        std::vector<IPAddress>() /* ipv6_hint */,
-        std::vector<std::vector<uint8_t>>() /* trust_anchor_ids */);
-  }
-
-  uint16_t param_key = 0;
-  base::span<const uint8_t> param_value;
-  if (!ReadNextServiceParam(std::nullopt /* last_key */, reader, &param_key,
-                            &param_value)) {
-    return nullptr;
-  }
-
-  // Assume keys less than Mandatory are not possible.
-  DCHECK_GE(param_key, dns_protocol::kHttpsServiceParamKeyMandatory);
-
-  base::flat_set<uint16_t> mandatory_keys;
-  if (param_key == dns_protocol::kHttpsServiceParamKeyMandatory) {
-    DCHECK(IsSupportedKey(param_key));
-    if (!ParseMandatoryKeys(param_value, &mandatory_keys))
-      return nullptr;
-    if (reader.remaining() > 0 &&
-        !ReadNextServiceParam(param_key, reader, &param_key, &param_value)) {
-      return nullptr;
-    }
-  }
-
-  std::vector<std::string> alpn_ids;
-  if (param_key == dns_protocol::kHttpsServiceParamKeyAlpn) {
-    DCHECK(IsSupportedKey(param_key));
-    if (!ParseAlpnIds(param_value, &alpn_ids))
-      return nullptr;
-    if (reader.remaining() > 0 &&
-        !ReadNextServiceParam(param_key, reader, &param_key, &param_value)) {
-      return nullptr;
-    }
-  }
-
-  bool default_alpn = true;
-  if (param_key == dns_protocol::kHttpsServiceParamKeyNoDefaultAlpn) {
-    DCHECK(IsSupportedKey(param_key));
-    if (!param_value.empty())
-      return nullptr;
-    default_alpn = false;
-    if (reader.remaining() > 0 &&
-        !ReadNextServiceParam(param_key, reader, &param_key, &param_value)) {
-      return nullptr;
-    }
-  }
-
-  std::optional<uint16_t> port;
-  if (param_key == dns_protocol::kHttpsServiceParamKeyPort) {
-    DCHECK(IsSupportedKey(param_key));
-    if (param_value.size() != 2)
-      return nullptr;
-    uint16_t port_val =
-        base::U16FromBigEndian(base::as_byte_span(param_value).first<2>());
-    port = port_val;
-    if (reader.remaining() > 0 &&
-        !ReadNextServiceParam(param_key, reader, &param_key, &param_value)) {
-      return nullptr;
-    }
-  }
-
-  std::vector<IPAddress> ipv4_hint;
-  if (param_key == dns_protocol::kHttpsServiceParamKeyIpv4Hint) {
-    DCHECK(IsSupportedKey(param_key));
-    if (!ParseIpAddresses<IPAddress::kIPv4AddressSize>(param_value, &ipv4_hint))
-      return nullptr;
-    if (reader.remaining() > 0 &&
-        !ReadNextServiceParam(param_key, reader, &param_key, &param_value)) {
-      return nullptr;
-    }
-  }
-
-  std::vector<uint8_t> ech_config;
-  if (param_key == dns_protocol::kHttpsServiceParamKeyEchConfig) {
-    DCHECK(IsSupportedKey(param_key));
-    ech_config = std::vector<uint8_t>(param_value.begin(), param_value.end());
-    if (reader.remaining() > 0 &&
-        !ReadNextServiceParam(param_key, reader, &param_key, &param_value)) {
-      return nullptr;
-    }
-  }
-
-  std::vector<IPAddress> ipv6_hint;
-  if (param_key == dns_protocol::kHttpsServiceParamKeyIpv6Hint) {
-    DCHECK(IsSupportedKey(param_key));
-    if (!ParseIpAddresses<IPAddress::kIPv6AddressSize>(param_value, &ipv6_hint))
-      return nullptr;
-    if (reader.remaining() > 0 &&
-        !ReadNextServiceParam(param_key, reader, &param_key, &param_value)) {
-      return nullptr;
-    }
-  }
-
-  // Above kHttpsServiceParamKeyIpv6Hint, supported keys are no longer
-  // contiguous. Read the remainder of the record data (if there is any),
-  // processing the non-contiguous supported key if present and otherwise just
-  // checking that the unsupported keys are well-formed.
-  std::vector<std::vector<uint8_t>> trust_anchor_ids;
-  while (reader.remaining() > 0 &&
-         param_key < dns_protocol::kHttpsServiceParamKeyTrustAnchorIDs) {
-    DCHECK(!IsSupportedKey(param_key));
-    if (!ReadNextServiceParam(param_key, reader, &param_key, &param_value)) {
-      return nullptr;
-    }
-  }
-
-  if (param_key == dns_protocol::kHttpsServiceParamKeyTrustAnchorIDs) {
-    DCHECK(IsSupportedKey(param_key));
-    if (!ParseTrustAnchorIDs(param_value, &trust_anchor_ids)) {
-      return nullptr;
-    }
-  }
-
-  for (;;) {
-    if (reader.remaining() == 0) {
-      break;
-    }
-    if (!ReadNextServiceParam(param_key, reader, &param_key, &param_value)) {
-      return nullptr;
-    }
-    DCHECK(!IsSupportedKey(param_key));
-  }
-
-  return std::make_unique<ServiceFormHttpsRecordRdata>(
-      HttpsRecordPriority{priority}, std::move(service_name).value(),
-      std::move(mandatory_keys), std::move(alpn_ids), default_alpn, port,
-      std::move(ipv4_hint), ech_config, std::move(ipv6_hint),
-      std::move(trust_anchor_ids));
+  return MakeServiceRecord(std::move(*record));
 }
 
 bool ServiceFormHttpsRecordRdata::IsCompatible() const {
@@ -497,16 +267,6 @@ bool ServiceFormHttpsRecordRdata::IsCompatible() const {
     }
   }
   return true;
-}
-
-// static
-bool ServiceFormHttpsRecordRdata::IsSupportedKey(uint16_t key) {
-#if DCHECK_IS_ON()
-  return kSupportedKeys.contains(key);
-#else
-  // Only intended for DCHECKs.
-  base::ImmediateCrash();
-#endif  // DCHECK_IS_ON()
 }
 
 }  // namespace net

@@ -9,6 +9,30 @@ import("//third_party/protobuf/proto_library.gni")
 
 enable_built_in_dns = use_blink
 
+rust_static_library("https_record_parser_rust") {
+  crate_root = "https_record_parser.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":dns" ]
+}
+
+rust_static_library("opt_record_parser_rust") {
+  crate_root = "opt_record_parser.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":dns" ]
+}
+
+rust_static_library("record_data_parser_rust") {
+  crate_root = "record_data_parser.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":dns" ]
+}
+
 source_set("dns") {
   # Due to circular dependencies, should only be depended on through //net.
   visibility = [
@@ -197,6 +221,9 @@ source_set("dns") {
   deps = [
     ":dns_request_family_ffi",
     ":dns_resolution_policy_ffi",
+    ":https_record_parser_rust",
+    ":opt_record_parser_rust",
+    ":record_data_parser_rust",
     "//net:dns_host_cache_rust",
     "//net:dns_names_rust",
     "//net:dns_query_rust",

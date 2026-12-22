@@ -114,8 +114,6 @@ class NET_EXPORT_PRIVATE ServiceFormHttpsRecordRdata : public HttpsRecordRdata {
   bool IsCompatible() const;
 
  private:
-  static bool IsSupportedKey(uint16_t key);
-
   const HttpsRecordPriority priority_;
   const std::string service_name_;
 

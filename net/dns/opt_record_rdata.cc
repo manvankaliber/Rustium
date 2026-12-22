@@ -9,26 +9,25 @@
 
 #include <algorithm>
 #include <memory>
-#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "base/check.h"
 #include "base/check_is_test.h"
 #include "base/containers/span.h"
-#include "base/containers/span_reader.h"
-#include "base/containers/span_writer.h"
+#include "base/containers/span_rust.h"
+#include "base/feature_list.h"
 #include "base/json/json_reader.h"
-#include "base/logging.h"
 #include "base/memory/ptr_util.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/string_view_util.h"
-#include "base/types/optional_util.h"
 #include "base/values.h"
 #include "net/base/features.h"
+#include "net/dns/opt_record_parser.rs.h"
 #include "net/dns/public/dns_protocol.h"
 
 namespace net {
@@ -36,12 +35,10 @@ namespace net {
 namespace {
 std::vector<uint8_t> SerializeEdeOpt(uint16_t info_code,
                                      std::string_view extra_text) {
-  std::vector<uint8_t> buf(2 + extra_text.size());
-
-  auto writer = base::SpanWriter(base::as_writable_byte_span(buf));
-  CHECK(writer.WriteU16BigEndian(info_code));
-  CHECK(writer.Write(base::as_byte_span(extra_text)));
-  CHECK_EQ(writer.remaining(), 0u);
+  std::vector<uint8_t> buf(sizeof(info_code) + extra_text.size());
+  CHECK(opt_record_parser::write_ede(
+      info_code, base::SpanToRustSlice(base::as_byte_span(extra_text)),
+      rust::Slice<uint8_t>(buf)));
   return buf;
 }
 
@@ -108,9 +105,19 @@ bool OptRecordRdata::Opt::IsEqual(const OptRecordRdata::Opt& other) const {
 OptRecordRdata::EdeOpt::EdeOpt(uint16_t info_code, std::string extra_text)
     : Opt(SerializeEdeOpt(info_code, extra_text)),
       info_code_(info_code),
-      extra_text_(std::move(extra_text)) {
-  CHECK(base::IsStringUTF8(extra_text_));
+      extra_text_(std::move(extra_text)) {}
+
+OptRecordRdata::EdeOpt::EdeOpt(base::span<const uint8_t> data,
+                               uint16_t info_code,
+                               size_t extra_text_size)
+    : Opt(data),
+      info_code_(info_code),
+      extra_text_(base::as_string_view(data.last(extra_text_size))) {
+  if (base::FeatureList::IsEnabled(net::features::kUseStructuredDnsErrors)) {
+    filtering_details_ = ParseFilteringDetails(extra_text_);
+  }
 }
+
 OptRecordRdata::EdeOpt::FilteringDetails::FilteringDetails() = default;
 OptRecordRdata::EdeOpt::FilteringDetails::~FilteringDetails() = default;
 OptRecordRdata::EdeOpt::FilteringDetails::FilteringDetails(
@@ -128,26 +135,12 @@ OptRecordRdata::EdeOpt::~EdeOpt() = default;
 
 std::unique_ptr<OptRecordRdata::EdeOpt> OptRecordRdata::EdeOpt::Create(
     base::span<const uint8_t> data) {
-  uint16_t info_code;
-  auto edeReader = base::SpanReader(data);
-
-  // size must be at least 2: info_code + optional extra_text
-  base::span<const uint8_t> extra_text;
-  if (!edeReader.ReadU16BigEndian(info_code) ||
-      !base::OptionalUnwrapTo(edeReader.Read(edeReader.remaining()),
-                              extra_text)) {
+  const auto parsed = opt_record_parser::parse_ede(base::SpanToRustSlice(data));
+  if (!parsed.valid) {
     return nullptr;
   }
-
-  if (!base::IsStringUTF8(base::as_string_view(extra_text))) {
-    return nullptr;
-  }
-  auto ede = std::make_unique<EdeOpt>(
-      info_code, std::string(base::as_string_view(extra_text)));
-  if (base::FeatureList::IsEnabled(net::features::kUseStructuredDnsErrors)) {
-    ede->filtering_details_ = ParseFilteringDetails(ede->extra_text());
-  }
-  return ede;
+  return base::WrapUnique(
+      new EdeOpt(data, parsed.info_code, parsed.extra_text_size));
 }
 
 std::unique_ptr<OptRecordRdata::EdeOpt>
@@ -166,66 +159,9 @@ OptRecordRdata::EdeOpt::GetEnumFromInfoCode() const {
 
 OptRecordRdata::EdeOpt::EdeInfoCode OptRecordRdata::EdeOpt::GetEnumFromInfoCode(
     uint16_t info_code) {
-  switch (info_code) {
-    case 0:
-      return EdeInfoCode::kOtherError;
-    case 1:
-      return EdeInfoCode::kUnsupportedDnskeyAlgorithm;
-    case 2:
-      return EdeInfoCode::kUnsupportedDsDigestType;
-    case 3:
-      return EdeInfoCode::kStaleAnswer;
-    case 4:
-      return EdeInfoCode::kForgedAnswer;
-    case 5:
-      return EdeInfoCode::kDnssecIndeterminate;
-    case 6:
-      return EdeInfoCode::kDnssecBogus;
-    case 7:
-      return EdeInfoCode::kSignatureExpired;
-    case 8:
-      return EdeInfoCode::kSignatureNotYetValid;
-    case 9:
-      return EdeInfoCode::kDnskeyMissing;
-    case 10:
-      return EdeInfoCode::kRrsigsMissing;
-    case 11:
-      return EdeInfoCode::kNoZoneKeyBitSet;
-    case 12:
-      return EdeInfoCode::kNsecMissing;
-    case 13:
-      return EdeInfoCode::kCachedError;
-    case 14:
-      return EdeInfoCode::kNotReady;
-    case 15:
-      return EdeInfoCode::kBlocked;
-    case 16:
-      return EdeInfoCode::kCensored;
-    case 17:
-      return EdeInfoCode::kFiltered;
-    case 18:
-      return EdeInfoCode::kProhibited;
-    case 19:
-      return EdeInfoCode::kStaleNxdomainAnswer;
-    case 20:
-      return EdeInfoCode::kNotAuthoritative;
-    case 21:
-      return EdeInfoCode::kNotSupported;
-    case 22:
-      return EdeInfoCode::kNoReachableAuthority;
-    case 23:
-      return EdeInfoCode::kNetworkError;
-    case 24:
-      return EdeInfoCode::kInvalidData;
-    case 25:
-      return EdeInfoCode::kSignatureExpiredBeforeValid;
-    case 26:
-      return EdeInfoCode::kTooEarly;
-    case 27:
-      return EdeInfoCode::kUnsupportedNsec3IterationsValue;
-    default:
-      return EdeInfoCode::kUnrecognizedErrorCode;
-  }
+  // Known enum values match the contiguous range of wire codes from zero.
+  return static_cast<EdeInfoCode>(opt_record_parser::classify_ede_info_code(
+      info_code, EdeInfoCode::kUnrecognizedErrorCode));
 }
 
 OptRecordRdata::PaddingOpt::PaddingOpt(base::span<const uint8_t> padding)
@@ -271,48 +207,33 @@ bool OptRecordRdata::operator==(const OptRecordRdata& other) const {
 // static
 std::unique_ptr<OptRecordRdata> OptRecordRdata::Create(
     base::span<const uint8_t> data) {
+  const auto parsed = opt_record_parser::parse_options(
+      base::SpanToRustSlice(data), EdeOpt::kOptCode);
   auto rdata = std::make_unique<OptRecordRdata>();
   rdata->buf_.assign(data.begin(), data.end());
-
-  auto reader = base::SpanReader(data);
-  while (reader.remaining() > 0u) {
-    uint16_t opt_code, opt_data_size;
-    base::span<const uint8_t> opt_data;
-    if (!reader.ReadU16BigEndian(opt_code) ||
-        !reader.ReadU16BigEndian(opt_data_size) ||
-        !base::OptionalUnwrapTo(reader.Read(opt_data_size), opt_data)) {
-      return nullptr;
-    }
-
-    // After the Opt object has been parsed, parse the contents (the data)
-    // depending on the opt_code. The specific Opt subclasses all inherit from
-    // Opt. If an opt code does not have a matching Opt subclass, a simple Opt
-    // object will be created, and data won't be parsed.
-
+  // Process the valid prefix before rejecting a malformed record so EDE
+  // feature checks still occur in wire order.
+  for (const auto& option : parsed.options) {
+    const auto opt_data = data.subspan(option.data_offset, option.data_size);
     std::unique_ptr<Opt> opt;
-
-    switch (opt_code) {
-      case dns_protocol::kEdnsPadding:
-        opt = std::make_unique<OptRecordRdata::PaddingOpt>(opt_data);
+    switch (option.code) {
+      case PaddingOpt::kOptCode:
+        opt = std::make_unique<PaddingOpt>(opt_data);
         break;
-      case dns_protocol::kEdnsExtendedDnsError:
-        opt = OptRecordRdata::EdeOpt::Create(opt_data);
+      case EdeOpt::kOptCode:
+        opt = base::WrapUnique(
+            new EdeOpt(opt_data, option.ede_info_code, option.ede_text_size));
         break;
       default:
-        opt = base::WrapUnique(
-            new OptRecordRdata::UnknownOpt(opt_code, opt_data));
+        opt = base::WrapUnique(new UnknownOpt(option.code, opt_data));
         break;
     }
-
-    // Confirm that opt is not null, which would be the result of a failed
-    // parse.
-    if (!opt) {
-      return nullptr;
-    }
-
-    rdata->opts_.emplace(opt->GetCode(), std::move(opt));
+    rdata->opts_.emplace(option.code, std::move(opt));
   }
 
+  if (!parsed.valid) {
+    return nullptr;
+  }
   return rdata;
 }
 
@@ -331,16 +252,12 @@ bool OptRecordRdata::IsEqual(const RecordRdata* other) const {
 void OptRecordRdata::AddOpt(std::unique_ptr<Opt> opt) {
   base::span<const uint8_t> opt_data = opt->data();
 
-  // Resize buffer to accommodate new OPT.
   const size_t orig_rdata_size = buf_.size();
   buf_.resize(orig_rdata_size + Opt::kHeaderSize + opt_data.size());
-
-  // Start writing from the end of the existing rdata.
-  auto writer = base::SpanWriter(base::as_writable_byte_span(buf_));
-  CHECK(writer.Skip(orig_rdata_size));
-  bool success = writer.WriteU16BigEndian(opt->GetCode()) &&
-                 writer.WriteU16BigEndian(opt_data.size()) &&
-                 writer.Write(base::as_byte_span(opt_data));
+  auto output = base::as_writable_byte_span(buf_).subspan(orig_rdata_size);
+  const bool success = opt_record_parser::write_option(
+      opt->GetCode(), base::SpanToRustSlice(opt_data),
+      rust::Slice<uint8_t>(output.data(), output.size()));
   DCHECK(success);
 
   opts_.emplace(opt->GetCode(), std::move(opt));
