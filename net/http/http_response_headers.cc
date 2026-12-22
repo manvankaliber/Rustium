@@ -20,6 +20,7 @@
 #include "base/byte_size.h"
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "base/format_macros.h"
 #include "base/logging.h"
 #include "base/metrics/histogram_macros.h"
@@ -40,6 +41,7 @@
 #include "net/http/http_log_util.h"
 #include "net/http/http_status_code.h"
 #include "net/http/http_util.h"
+#include "net/http/response_cache.rs.h"
 #include "net/http/response_parse.rs.h"
 #include "net/http/structured_headers.h"
 #include "net/log/net_log_capture_mode.h"
@@ -48,8 +50,6 @@
 #include "third_party/abseil-cpp/absl/strings/ascii.h"
 
 using base::Time;
-
-#include "net/http/response_cache.rs.h"
 
 namespace net {
 
@@ -154,9 +154,8 @@ ALWAYS_INLINE void CheckDoesNotHaveEmbeddedNulls(std::string_view str) {
   CHECK(!HasEmbeddedNulls(str));
 }
 
-rust::Slice<const uint8_t> ResponseParseBytes(std::string_view input) {
-  const auto bytes = base::as_byte_span(input);
-  return rust::Slice<const uint8_t>(bytes);
+rust::Slice<const uint8_t> ResponseBytes(std::string_view input) {
+  return base::SpanToRustSlice(base::as_byte_span(input));
 }
 
 void LogVersionError(response_parse::VersionError error) {
@@ -276,7 +275,7 @@ HttpResponseHeaders::HttpResponseHeaders(
   // avoiding the overhead of parsing is the point of this constructor.
 
   const auto parsed_status =
-      response_parse::parse_status(ResponseParseBytes(status));
+      response_parse::parse_status(ResponseBytes(status));
   const auto [code, text] = GetStatusParts(status, parsed_status);
   response_code_ = parsed_status.response_code;
   const size_t formatted_status_size =
@@ -640,7 +639,7 @@ void HttpResponseHeaders::UpdateWithNewRange(const HttpByteRange& byte_range,
 
 void HttpResponseHeaders::Parse(std::string_view raw_input) {
   const auto block =
-      response_parse::parse_raw_headers(ResponseParseBytes(raw_input));
+      response_parse::parse_raw_headers(ResponseBytes(raw_input));
   raw_headers_.reserve(raw_input.size());
   ParseStatusLine(raw_input.substr(0, block.status_end), block.has_headers);
   raw_headers_.push_back('\0');
@@ -798,7 +797,7 @@ HttpResponseHeaders::~HttpResponseHeaders() = default;
 
 // static
 HttpVersion HttpResponseHeaders::ParseVersion(std::string_view line) {
-  const auto version = response_parse::parse_version(ResponseParseBytes(line));
+  const auto version = response_parse::parse_version(ResponseBytes(line));
   LogVersionError(version.error);
   return HttpVersion(version.major, version.minor);
 }
@@ -806,7 +805,7 @@ HttpVersion HttpResponseHeaders::ParseVersion(std::string_view line) {
 void HttpResponseHeaders::ParseStatusLine(std::string_view line,
                                           bool has_headers) {
   const auto result =
-      response_parse::parse_status_line(ResponseParseBytes(line), has_headers);
+      response_parse::parse_status_line(ResponseBytes(line), has_headers);
   LogVersionError(result.original_version.error);
   http_version_ = HttpVersion(result.major, result.minor);
   if (http_version_ != HttpVersion(result.original_version.major,
@@ -848,8 +847,8 @@ size_t HttpResponseHeaders::FindHeader(size_t from,
 
 std::optional<base::TimeDelta> HttpResponseHeaders::ParseSeconds(
     std::string_view value) const {
-  const int64_t micros = response_cache::parse_cache_seconds(
-      rust::Slice<const uint8_t>(base::as_byte_span(value)));
+  const int64_t micros =
+      response_cache::parse_cache_seconds(ResponseBytes(value));
   if (micros < 0) {
     return std::nullopt;
   }
@@ -857,10 +856,6 @@ std::optional<base::TimeDelta> HttpResponseHeaders::ParseSeconds(
 }
 
 namespace {
-
-rust::Slice<const uint8_t> ResponseCacheBytes(std::string_view value) {
-  return rust::Slice<const uint8_t>(base::as_byte_span(value));
-}
 
 std::optional<base::TimeDelta> ResponseCacheDelta(int64_t micros) {
   if (micros < 0) {
@@ -1011,7 +1006,7 @@ void HttpResponseHeaders::AddHeaderNotContainingCommas(size_t name_begin,
 
 void HttpResponseHeaders::AddNonCacheableHeaders(HeaderSet* result) const {
   for (size_t iter = 0; auto value = EnumerateHeader(&iter, kCacheControl);) {
-    const auto bytes = ResponseCacheBytes(*value);
+    const auto bytes = ResponseBytes(*value);
     for (size_t offset = 0;;) {
       const auto name = response_cache::next_non_cacheable_name(bytes, offset);
       if (name.len == 0) {
@@ -1183,7 +1178,7 @@ ValidationType HttpResponseHeaders::RequiresValidation(
 
 bool HttpResponseHeaders::HasCacheRestriction() const {
   for (size_t iter = 0; auto value = EnumerateHeader(&iter, kCacheControl);) {
-    if (response_cache::is_cache_restriction(ResponseCacheBytes(*value))) {
+    if (response_cache::is_cache_restriction(ResponseBytes(*value))) {
       return true;
     }
   }
@@ -1194,7 +1189,7 @@ HttpResponseHeaders::CacheControlFreshnessDirectives
 HttpResponseHeaders::ParseCacheControlDirectivesForFreshness() const {
   response_cache::FreshnessDirectives directives{false, false, -1, -1};
   for (size_t iter = 0; auto value = EnumerateHeader(&iter, kCacheControl);) {
-    response_cache::update_freshness_directives(ResponseCacheBytes(*value),
+    response_cache::update_freshness_directives(ResponseBytes(*value),
                                                 directives);
   }
   return {directives.immutable, directives.must_revalidate,
@@ -1260,7 +1255,7 @@ std::optional<base::TimeDelta> HttpResponseHeaders::GetAgeValue() const {
     return std::nullopt;
   }
   return ResponseCacheDelta(
-      response_cache::parse_age_seconds(ResponseCacheBytes(*value)));
+      response_cache::parse_age_seconds(ResponseBytes(*value)));
 }
 
 std::optional<Time> HttpResponseHeaders::GetDateValue() const {
@@ -1288,7 +1283,7 @@ std::optional<Time> HttpResponseHeaders::GetTimeValuedHeader(
   }
 
   if (name == "Expires" &&
-      response_cache::is_expired_expires_value(ResponseCacheBytes(*value))) {
+      response_cache::is_expired_expires_value(ResponseBytes(*value))) {
     return Time::Min();
   }
 
