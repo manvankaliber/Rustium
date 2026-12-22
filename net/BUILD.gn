@@ -298,14 +298,6 @@ rust_static_library("data_url_parser_rust") {
   visibility = [ ":*" ]
 }
 
-rust_static_library("ip_address_policy_rust") {
-  crate_root = "base/ip_address_policy.rs"
-  sources = [ crate_root ]
-  cxx_bindings = [ crate_root ]
-  allow_unsafe = true  # Generated CXX bindings.
-  visibility = [ ":*" ]
-}
-
 rust_static_library("no_vary_search_rust") {
   crate_root = "http/no_vary_search.rs"
   sources = [ crate_root ]
@@ -346,14 +338,6 @@ rust_static_library("partial_data_policy_rust") {
 
 rust_static_library("stream_job_policy_rust") {
   crate_root = "http/stream_job_policy.rs"
-  sources = [ crate_root ]
-  cxx_bindings = [ crate_root ]
-  allow_unsafe = true  # Generated CXX bindings.
-  visibility = [ ":*" ]
-}
-
-rust_static_library("url_policy_rust") {
-  crate_root = "base/url_policy.rs"
   sources = [ crate_root ]
   cxx_bindings = [ crate_root ]
   allow_unsafe = true  # Generated CXX bindings.
@@ -2021,7 +2005,6 @@ component("net") {
     ":http_response_info_rust",
     ":http_status_code_rust",
     ":http_vary_data_rust",
-    ":ip_address_policy_rust",
     ":mime_policy_rust",
     ":mime_sniffer_parser",
     ":mime_type_parser",
@@ -2052,7 +2035,6 @@ component("net") {
     ":transport_client_socket_pool_idle_rust",
     ":retained_request_order_rust",
     ":transport_client_socket_pool_scheduling_rust",
-    ":url_policy_rust",
     ":websocket_assembly_rust",
     ":websocket_compression_rust",
     ":websocket_extension_rust",
