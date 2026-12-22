@@ -240,10 +240,14 @@ test("gzip_header_unittests") {
 rust_static_library("gzip_header_parser") {
   crate_root = "filter/gzip_header_ffi.rs"
   sources = [
+    "filter/content_decoder.rs",
     "filter/gzip_header_ffi.rs",
     "filter/gzip_header_parser.rs",
   ]
-  cxx_bindings = [ "filter/gzip_header_ffi.rs" ]
+  cxx_bindings = [
+    "filter/content_decoder.rs",
+    "filter/gzip_header_ffi.rs",
+  ]
   visibility = [ ":*" ]
 
   # The FFI layout declaration and generated cxx glue need unsafe.

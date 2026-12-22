@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+mod content_decoder;
 mod gzip_header_parser;
 
 // SAFETY: State is repr(C), Copy, and contains only fixed-width integers.
