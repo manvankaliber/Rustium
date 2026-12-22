@@ -5,6 +5,7 @@
 #include "net/base/isolation_info.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 
 #include "base/check_op.h"
@@ -15,100 +16,80 @@
 #include "net/base/isolation_info.pb.h"
 #include "net/base/network_anonymization_key.h"
 #include "net/base/network_isolation_partition.h"
+#include "net/base/network_isolation_policy.rs.h"
 #include "net/base/proxy_server.h"
 #include "net/base/url_util.h"
 #include "url/gurl.h"
+#include "url/url_constants.h"
 
 namespace net {
 
 namespace {
 
-// Checks that |origin| is consistent with |site_for_cookies|.
-bool ValidateSameSite(const url::Origin& origin,
-                      const SiteForCookies& site_for_cookies) {
-  // If not sending SameSite cookies, or sending them for a non-scheme, consider
-  // all origins consistent. Note that SiteForCookies should never be created
-  // for websocket schemes for valid navigations, since frames can't be
-  // navigated to those schemes.
-  if (site_for_cookies.IsNull() ||
-      (site_for_cookies.scheme() != url::kHttpScheme &&
-       site_for_cookies.scheme() != url::kHttpsScheme)) {
-    return true;
-  }
+using RequestType = IsolationInfo::RequestType;
+using FrameAncestorRelation = IsolationInfo::FrameAncestorRelation;
+using network_isolation_policy::CookieCheck;
 
-  // Shouldn't send cookies for opaque origins.
-  if (origin.opaque())
-    return false;
+static_assert(static_cast<int32_t>(RequestType::kMainFrame) == 0);
+static_assert(static_cast<int32_t>(RequestType::kSubFrame) == 1);
+static_assert(static_cast<int32_t>(RequestType::kOther) == 2);
+static_assert(static_cast<int32_t>(FrameAncestorRelation::kSameOrigin) == 0);
+static_assert(static_cast<int32_t>(FrameAncestorRelation::kSameSite) == 1);
+static_assert(static_cast<int32_t>(FrameAncestorRelation::kCrossSite) == 2);
 
-  // TODO(crbug.com/40122112): GetURL() is expensive. Maybe make a
-  // version of IsFirstParty that works on origins?
-  return site_for_cookies.IsFirstParty(origin.GetURL());
+constexpr int64_t kNoRelation = static_cast<int64_t>(INT32_MIN) - 1;
+
+int64_t EncodeRelation(std::optional<FrameAncestorRelation> relation) {
+  return relation ? static_cast<int32_t>(*relation) : kNoRelation;
 }
 
-// Checks if these values are consistent. See IsolationInfo::Create() for
-// descriptions of consistent sets of values. Also allows values used by the
-// 0-argument constructor.
-bool IsConsistent(IsolationInfo::RequestType request_type,
-                  const std::optional<url::Origin>& top_frame_origin,
-                  const std::optional<url::Origin>& frame_origin,
-                  const SiteForCookies& site_for_cookies,
-                  const std::optional<base::UnguessableToken>& nonce,
-                  std::optional<IsolationInfo::FrameAncestorRelation>
-                      frame_ancestor_relation) {
-  // Check for the default-constructed case.
-  if (!top_frame_origin) {
-    return request_type == IsolationInfo::RequestType::kOther &&
-           !frame_origin && !nonce && site_for_cookies.IsNull();
+std::optional<FrameAncestorRelation> DecodeRelation(int64_t relation) {
+  if (relation == kNoRelation) {
+    return std::nullopt;
   }
+  return static_cast<FrameAncestorRelation>(relation);
+}
 
-  // As long as there is a |top_frame_origin|, |site_for_cookies| must be
-  // consistent with the |top_frame_origin|.
-  if (!ValidateSameSite(*top_frame_origin, site_for_cookies))
-    return false;
-
-  // Validate frame `frame_origin`
-  // IsolationInfo must have a `frame_origin` when frame origins are enabled
-  // and the IsolationInfo is not default-constructed.
-  if (!frame_origin) {
-    return false;
+bool ApplyCookieCheck(CookieCheck check,
+                      const std::optional<url::Origin>& origin,
+                      const SiteForCookies& site_for_cookies) {
+  if (check == CookieCheck::kFirstParty) {
+    // Converting an origin to a URL can be expensive.
+    return site_for_cookies.IsFirstParty(origin->GetURL());
   }
-  switch (request_type) {
-    case IsolationInfo::RequestType::kMainFrame:
-      if (frame_ancestor_relation !=
-          IsolationInfo::FrameAncestorRelation::kSameOrigin) {
-        return false;
-      }
+  return check == CookieCheck::kSkip;
+}
 
-      // TODO(crbug.com/40677006): Check that |top_frame_origin| and
-      // |frame_origin| are the same, once the ViewSource code creates a
-      // consistent IsolationInfo object.
-      //
-      // TODO(crbug.com/40122112): Once CreatePartial() is removed,
-      // check if SiteForCookies is non-null if the scheme is HTTP or HTTPS.
-      break;
-    case IsolationInfo::RequestType::kSubFrame:
-      // For subframe navigations, the subframe's origin may not be consistent
-      // with the SiteForCookies, so SameSite cookies may be sent if there's a
-      // redirect to main frames site.
-      break;
-    case IsolationInfo::RequestType::kOther:
-      // Check whether `frame_ancestor_relation` is consistent with
-      // `frame_origin` and `top_frame_origin`. This is only relevant for
-      // subresource requests.
-      if (frame_ancestor_relation &&
-          frame_ancestor_relation !=
-              IsolationInfo::FrameAncestorRelation::kCrossSite &&
-          frame_ancestor_relation <
-              IsolationInfo::OriginRelationToFrameAncestorRelation(
-                  GetOriginRelation(top_frame_origin.value(),
-                                    frame_origin.value()))) {
-        return false;
-      }
-      // SiteForCookies must consistent with the frame origin as well for
-      // subresources.
-      return ValidateSameSite(*frame_origin, site_for_cookies);
-  }
-  return true;
+bool IsConsistent(
+    RequestType request_type,
+    const std::optional<url::Origin>& top_frame_origin,
+    const std::optional<url::Origin>& frame_origin,
+    const SiteForCookies& site_for_cookies,
+    const std::optional<base::UnguessableToken>& nonce,
+    std::optional<FrameAncestorRelation> frame_ancestor_relation) {
+  const bool null_cookies = site_for_cookies.IsNull();
+  const bool http_cookies = top_frame_origin && !null_cookies &&
+                            (site_for_cookies.scheme() == url::kHttpScheme ||
+                             site_for_cookies.scheme() == url::kHttpsScheme);
+  const int64_t ancestor = EncodeRelation(frame_ancestor_relation);
+  const auto plan = network_isolation_policy::consistency_plan(
+      static_cast<int32_t>(request_type), top_frame_origin.has_value(),
+      frame_origin.has_value(), nonce.has_value(), null_cookies, http_cookies,
+      top_frame_origin && top_frame_origin->opaque(),
+      frame_origin && frame_origin->opaque(), ancestor);
+
+  // Keep the native URL and origin operations in their original order and
+  // skip them when an earlier check determines the result.
+  return ApplyCookieCheck(plan.top_cookie, top_frame_origin,
+                          site_for_cookies) &&
+         plan.valid &&
+         (!plan.check_origin_relation ||
+          network_isolation_policy::ancestor_allows_origin_relation(
+              ancestor,
+              EncodeRelation(
+                  IsolationInfo::OriginRelationToFrameAncestorRelation(
+                      GetOriginRelation(*top_frame_origin, *frame_origin))))) &&
+         ApplyCookieCheck(plan.frame_cookie, frame_origin, site_for_cookies);
 }
 
 proto::FrameAncestorRelation SerializeFrameAncestorRelation(
@@ -186,16 +167,19 @@ IsolationInfo IsolationInfo::CreateEmptyWithPartition(
 std::optional<IsolationInfo> IsolationInfo::Deserialize(
     const std::string& serialized) {
   proto::IsolationInfo proto;
-  if (!proto.ParseFromString(serialized))
+  if (!proto.ParseFromString(serialized)) {
     return std::nullopt;
+  }
 
   std::optional<url::Origin> top_frame_origin;
-  if (proto.has_top_frame_origin())
+  if (proto.has_top_frame_origin()) {
     top_frame_origin = url::Origin::Create(GURL(proto.top_frame_origin()));
+  }
 
   std::optional<url::Origin> frame_origin;
-  if (proto.has_frame_origin())
+  if (proto.has_frame_origin()) {
     frame_origin = url::Origin::Create(GURL(proto.frame_origin()));
+  }
 
   NetworkIsolationPartition network_isolation_partition =
       NetworkIsolationPartition::kGeneral;
@@ -232,9 +216,10 @@ IsolationInfo IsolationInfo::Create(
   // TODO(crbug.com/420876079): Remove this "recovery" and force all callers to
   // supply a `frame_ancestor_relation` that is consistent (e.g. kSameSite if
   // their `request_type` is kMainFrame).
-  if (request_type == RequestType::kMainFrame && !frame_ancestor_relation) {
-    frame_ancestor_relation = FrameAncestorRelation::kSameOrigin;
-  }
+  frame_ancestor_relation =
+      DecodeRelation(network_isolation_policy::normalize_ancestor(
+          static_cast<int32_t>(request_type),
+          EncodeRelation(frame_ancestor_relation)));
   return IsolationInfo(request_type, std::move(top_frame_origin),
                        std::move(frame_origin), std::move(site_for_cookies),
                        std::move(nonce), network_isolation_partition,
@@ -243,7 +228,10 @@ IsolationInfo IsolationInfo::Create(
 
 IsolationInfo IsolationInfo::DoNotUseCreatePartialFromNak(
     const net::NetworkAnonymizationKey& network_anonymization_key) {
-  if (network_anonymization_key.IsEmpty()) {
+  const auto frame = network_isolation_policy::partial_frame_source(
+      network_anonymization_key.IsEmpty(),
+      network_anonymization_key.IsCrossSite());
+  if (frame == network_isolation_policy::PartialFrameSource::kEmpty) {
     return IsolationInfo::CreateEmptyWithPartition(
         network_anonymization_key.network_isolation_partition());
   }
@@ -251,15 +239,11 @@ IsolationInfo IsolationInfo::DoNotUseCreatePartialFromNak(
   url::Origin top_frame_origin =
       network_anonymization_key.GetTopFrameSite()->site_as_origin_;
 
+  // Create a distinct opaque origin only for a key known to be cross-site.
   std::optional<url::Origin> frame_origin;
-  if (network_anonymization_key.IsCrossSite()) {
-    // If we know that the origin is cross site to the top level site, create an
-    // empty origin to use as the frame origin for the isolation info. This
-    // should be cross site with the top level origin.
+  if (frame == network_isolation_policy::PartialFrameSource::kOpaque) {
     frame_origin = url::Origin();
   } else {
-    // If we don't know that it's cross site to the top level site, use the top
-    // frame site to set the frame origin.
     frame_origin = top_frame_origin;
   }
 
@@ -285,9 +269,10 @@ std::optional<IsolationInfo> IsolationInfo::CreateIfConsistent(
   // TODO(crbug.com/420876079): Remove this "recovery" and force all callers to
   // supply a `frame_ancestor_relation` that is consistent (e.g. kSameSite if
   // their `request_type` is kMainFrame).
-  if (request_type == RequestType::kMainFrame && !frame_ancestor_relation) {
-    frame_ancestor_relation = FrameAncestorRelation::kSameOrigin;
-  }
+  frame_ancestor_relation =
+      DecodeRelation(network_isolation_policy::normalize_ancestor(
+          static_cast<int32_t>(request_type),
+          EncodeRelation(frame_ancestor_relation)));
   if (!IsConsistent(request_type, top_frame_origin, frame_origin,
                     site_for_cookies, nonce, frame_ancestor_relation)) {
     return std::nullopt;
@@ -300,11 +285,13 @@ std::optional<IsolationInfo> IsolationInfo::CreateIfConsistent(
 
 IsolationInfo IsolationInfo::CreateForRedirect(
     const url::Origin& new_origin) const {
-  if (request_type() == RequestType::kOther) {
+  const auto action = network_isolation_policy::redirect_action(
+      static_cast<int32_t>(request_type()));
+  if (action == network_isolation_policy::RedirectAction::kKeep) {
     return *this;
   }
 
-  if (request_type() == RequestType::kSubFrame) {
+  if (action == network_isolation_policy::RedirectAction::kReplaceFrame) {
     return IsolationInfo(
         request_type(), top_frame_origin(), new_origin, site_for_cookies(),
         nonce(), GetNetworkIsolationPartition(), frame_ancestor_relation());
@@ -336,8 +323,9 @@ bool IsolationInfo::IsEqualForTesting(const IsolationInfo& other) const {
 }
 
 std::string IsolationInfo::Serialize() const {
-  if (network_isolation_key().IsTransient())
+  if (network_isolation_key().IsTransient()) {
     return "";
+  }
 
   proto::IsolationInfo info;
 
@@ -445,21 +433,16 @@ IsolationInfo::ComputeNewFrameAncestorRelation(
     std::optional<FrameAncestorRelation> cur_relation,
     const url::Origin& frame_origin,
     const url::Origin& top_frame_origin) {
-  if (!cur_relation) {
-    return std::nullopt;
+  const int64_t ancestor = EncodeRelation(cur_relation);
+  if (!network_isolation_policy::should_measure_origin_relation(ancestor)) {
+    return cur_relation;
   }
 
-  // A value of `kCrossSite` cannot be superceded, so skip computation.
-  if (cur_relation == FrameAncestorRelation::kCrossSite) {
-    return FrameAncestorRelation::kCrossSite;
-  }
-  std::optional<FrameAncestorRelation> new_relation =
-      OriginRelationToFrameAncestorRelation(
-          GetOriginRelation(frame_origin, top_frame_origin));
-
+  const auto new_relation = OriginRelationToFrameAncestorRelation(
+      GetOriginRelation(frame_origin, top_frame_origin));
   CHECK(new_relation);
-
-  return std::max({cur_relation, new_relation});
+  return DecodeRelation(network_isolation_policy::merge_ancestor_relation(
+      ancestor, EncodeRelation(new_relation)));
 }
 
 std::string_view IsolationInfo::FrameAncestorRelationString(

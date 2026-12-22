@@ -563,6 +563,30 @@ rust_static_library("network_change_notifier_policy_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("network_isolation_policy_rust") {
+  crate_root = "base/network_isolation_policy.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("shared_dictionary_transaction_policy_rust") {
+  crate_root = "shared_dictionary/shared_dictionary_transaction_policy.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("simple_entry_impl_rust") {
+  crate_root = "disk_cache/simple/simple_entry_impl.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2184,6 +2208,7 @@ component("net") {
     ":net_error_rust",
     ":net_log_values_rust",
     ":network_change_notifier_policy_rust",
+    ":network_isolation_policy_rust",
     ":no_vary_search_cache_rust",
     ":no_vary_search_rust",
     ":pac_decider_rust",
@@ -2205,6 +2230,8 @@ component("net") {
     ":request_http_job_rust",
     ":request_lifecycle_rust",
     ":server_request_rust",
+    ":shared_dictionary_transaction_policy_rust",
+    ":simple_entry_impl_rust",
     ":simple_synchronous_entry_rust",
     ":socks_handshake_rust",
     ":stream_job_policy_rust",

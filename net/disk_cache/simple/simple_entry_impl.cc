@@ -5,9 +5,9 @@
 #include "net/disk_cache/simple/simple_entry_impl.h"
 
 #include <algorithm>
-#include <cstring>
 #include <limits>
 #include <optional>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -17,7 +17,8 @@
 #include "base/functional/callback_helpers.h"
 #include "base/location.h"
 #include "base/memory/raw_ptr.h"
-#include "base/notreached.h"
+#include "base/numerics/checked_math.h"
+#include "base/numerics/safe_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/task_runner.h"
 #include "base/time/time.h"
@@ -37,10 +38,11 @@
 #include "net/disk_cache/simple/simple_util.h"
 #include "net/log/net_log.h"
 #include "net/log/net_log_source_type.h"
-#include "third_party/zlib/zlib.h"
 
 namespace disk_cache {
 namespace {
+
+namespace entry = net::simple_entry_impl;
 
 // An entry can store sparse data taking up to 1 / kMaxSparseDataSizeDivisor of
 // the cache.
@@ -72,10 +74,12 @@ constexpr int64_t kStream1SizeLimit = ((1LL << 38) - (1LL << 32)) / 2 -
 
 OpenEntryIndexEnum ComputeIndexState(SimpleBackendImpl* backend,
                                      uint64_t entry_hash) {
-  if (!backend->index()->initialized())
+  if (!backend->index()->initialized()) {
     return INDEX_NOEXIST;
-  if (backend->index()->Has(entry_hash))
+  }
+  if (backend->index()->Has(entry_hash)) {
     return INDEX_HIT;
+  }
   return INDEX_MISS;
 }
 
@@ -94,8 +98,9 @@ void InvokeCallbackIfBackendIsAlive(
     net::CompletionOnceCallback completion_callback,
     int result) {
   DCHECK(!completion_callback.is_null());
-  if (!backend.get())
+  if (!backend.get()) {
     return;
+  }
   std::move(completion_callback).Run(result);
 }
 
@@ -104,8 +109,9 @@ void InvokeEntryResultCallbackIfBackendIsAlive(
     EntryResultCallback completion_callback,
     EntryResult result) {
   DCHECK(!completion_callback.is_null());
-  if (!backend.get())
+  if (!backend.get()) {
     return;
+  }
   std::move(completion_callback).Run(std::move(result));
 }
 
@@ -125,21 +131,17 @@ int PostToCallbackIfNeeded(bool sync_possible,
 
 }  // namespace
 
-using base::OnceClosure;
 using base::FilePath;
+using base::OnceClosure;
 using base::Time;
-using base::TaskRunner;
 
 // A helper class to insure that RunNextOperationIfNeeded() is called when
 // exiting the current stack frame.
 class SimpleEntryImpl::ScopedOperationRunner {
  public:
-  explicit ScopedOperationRunner(SimpleEntryImpl* entry) : entry_(entry) {
-  }
+  explicit ScopedOperationRunner(SimpleEntryImpl* entry) : entry_(entry) {}
 
-  ~ScopedOperationRunner() {
-    entry_->RunNextOperationIfNeeded();
-  }
+  ~ScopedOperationRunner() { entry_->RunNextOperationIfNeeded(); }
 
  private:
   const raw_ptr<SimpleEntryImpl> entry_;
@@ -165,24 +167,17 @@ SimpleEntryImpl::SimpleEntryImpl(
       cache_type_(cache_type),
       path_(path),
       entry_hash_(entry_hash),
-      use_optimistic_operations_(operations_mode == OPTIMISTIC_OPERATIONS),
       last_used_(Time::Now()),
+      entry_state_(
+          entry::new_entry_state(operations_mode == OPTIMISTIC_OPERATIONS)),
       prioritized_task_runner_(backend_->prioritized_task_runner()),
       net_log_(
           net::NetLogWithSource::Make(net_log,
                                       net::NetLogSourceType::DISK_CACHE_ENTRY)),
       stream_0_data_(base::MakeRefCounted<net::GrowableIOBuffer>()),
       entry_priority_(entry_priority) {
-  static_assert(std::tuple_size<decltype(data_size_)>() ==
-                    std::tuple_size<decltype(crc32s_end_offset_)>(),
-                "arrays should be the same size");
-  static_assert(std::tuple_size<decltype(data_size_)>() ==
-                    std::tuple_size<decltype(crc32s_)>(),
-                "arrays should be the same size");
-  static_assert(std::tuple_size<decltype(data_size_)>() ==
-                    std::tuple_size<decltype(have_written_)>(),
-                "arrays should be the same size");
-  ResetEntry();
+  static_assert(kSimpleEntryStreamCount ==
+                std::tuple_size_v<decltype(entry::EntryData::sizes)>);
   NetLogSimpleEntryConstruction(net_log_,
                                 net::NetLogEventType::SIMPLE_CACHE_ENTRY,
                                 net::NetLogEventPhase::BEGIN, this);
@@ -210,8 +205,7 @@ EntryResult SimpleEntryImpl::OpenEntry(EntryResultCallback callback) {
     return EntryResult::MakeError(net::ERR_FAILED);
   }
 
-  pending_operations_.push(SimpleEntryOperation::OpenOperation(
-      this, SimpleEntryOperation::ENTRY_NEEDS_CALLBACK, std::move(callback)));
+  QueueOperation({.kind = entry::OperationKind::Open}, std::move(callback));
   RunNextOperationIfNeeded();
   return EntryResult::MakeError(net::ERR_IO_PENDING);
 }
@@ -222,27 +216,21 @@ EntryResult SimpleEntryImpl::CreateEntry(EntryResultCallback callback) {
   net_log_.AddEvent(net::NetLogEventType::SIMPLE_CACHE_ENTRY_CREATE_CALL);
 
   EntryResult result = EntryResult::MakeError(net::ERR_IO_PENDING);
-  if (use_optimistic_operations_ &&
-      state_ == STATE_UNINITIALIZED && pending_operations_.size() == 0) {
+  if (entry_state_->can_create_optimistically()) {
     net_log_.AddEvent(
         net::NetLogEventType::SIMPLE_CACHE_ENTRY_CREATE_OPTIMISTIC);
 
     ReturnEntryToCaller();
     result = EntryResult::MakeCreated(this);
-    pending_operations_.push(SimpleEntryOperation::CreateOperation(
-        this, SimpleEntryOperation::ENTRY_ALREADY_RETURNED,
-        EntryResultCallback()));
+    QueueOperation({.kind = entry::OperationKind::Create},
+                   EntryResultCallback());
 
-    // If we are optimistically returning before a preceeding doom, we need to
-    // wait for that IO, about which we will be notified externally.
-    if (optimistic_create_pending_doom_state_ != CREATE_NORMAL) {
-      CHECK_EQ(CREATE_OPTIMISTIC_PENDING_DOOM,
-               optimistic_create_pending_doom_state_);
-      state_ = STATE_IO_PENDING;
-    }
+    // Optimistic creation must wait for I/O from a preceding doom.
+    entry_state_->wait_for_prior_doom(/*open_or_create=*/false);
   } else {
-    pending_operations_.push(SimpleEntryOperation::CreateOperation(
-        this, SimpleEntryOperation::ENTRY_NEEDS_CALLBACK, std::move(callback)));
+    QueueOperation(
+        {.kind = entry::OperationKind::Create, .needs_callback = true},
+        std::move(callback));
   }
 
   // We insert the entry in the index before creating the entry files in the
@@ -269,23 +257,23 @@ EntryResult SimpleEntryImpl::OpenOrCreateEntry(EntryResultCallback callback) {
               index_state);
 
   EntryResult result = EntryResult::MakeError(net::ERR_IO_PENDING);
-  if (index_state == INDEX_MISS && use_optimistic_operations_ &&
-      state_ == STATE_UNINITIALIZED && pending_operations_.size() == 0) {
+  if (index_state == INDEX_MISS && entry_state_->can_create_optimistically()) {
     net_log_.AddEvent(
         net::NetLogEventType::SIMPLE_CACHE_ENTRY_CREATE_OPTIMISTIC);
 
     ReturnEntryToCaller();
     result = EntryResult::MakeCreated(this);
-    pending_operations_.push(SimpleEntryOperation::OpenOrCreateOperation(
-        this, index_state, SimpleEntryOperation::ENTRY_ALREADY_RETURNED,
-        EntryResultCallback()));
+    QueueOperation({.kind = entry::OperationKind::OpenOrCreate,
+                    .index_state = index_state},
+                   EntryResultCallback());
 
-    // The post-doom stuff should go through CreateEntry, not here.
-    CHECK_EQ(CREATE_NORMAL, optimistic_create_pending_doom_state_);
+    // Only CreateEntry can run while waiting for an earlier doom.
+    entry_state_->wait_for_prior_doom(/*open_or_create=*/true);
   } else {
-    pending_operations_.push(SimpleEntryOperation::OpenOrCreateOperation(
-        this, index_state, SimpleEntryOperation::ENTRY_NEEDS_CALLBACK,
-        std::move(callback)));
+    QueueOperation({.kind = entry::OperationKind::OpenOrCreate,
+                    .index_state = index_state,
+                    .needs_callback = true},
+                   std::move(callback));
   }
 
   // We insert the entry in the index before creating the entry files in the
@@ -300,52 +288,32 @@ EntryResult SimpleEntryImpl::OpenOrCreateEntry(EntryResultCallback callback) {
 }
 
 net::Error SimpleEntryImpl::DoomEntry(net::CompletionOnceCallback callback) {
-  if (doom_state_ != DOOM_NONE)
+  if (entry_state_->is_doomed()) {
     return net::OK;
+  }
   net_log_.AddEvent(net::NetLogEventType::SIMPLE_CACHE_ENTRY_DOOM_CALL);
   net_log_.AddEvent(net::NetLogEventType::SIMPLE_CACHE_ENTRY_DOOM_BEGIN);
 
-  MarkAsDoomed(DOOM_QUEUED);
-  if (backend_.get()) {
-    if (optimistic_create_pending_doom_state_ == CREATE_NORMAL) {
-      post_doom_waiting_ = backend_->OnDoomStart(entry_hash_);
-    } else {
-      CHECK_EQ(STATE_IO_PENDING, state_);
-      CHECK_EQ(CREATE_OPTIMISTIC_PENDING_DOOM,
-               optimistic_create_pending_doom_state_);
-      // If we are in this state, we went ahead with making the entry even
-      // though the backend was already keeping track of a doom, so it can't
-      // keep track of ours. So we delay notifying it until
-      // NotifyDoomBeforeCreateComplete is called.  Since this path is invoked
-      // only when the queue of post-doom callbacks was previously empty, while
-      // the CompletionOnceCallback for the op is posted,
-      // NotifyDoomBeforeCreateComplete() will be the first thing running after
-      // the previous doom completes, so at that point we can immediately grab
-      // a spot in entries_pending_doom_.
-      optimistic_create_pending_doom_state_ =
-          CREATE_OPTIMISTIC_PENDING_DOOM_FOLLOWED_BY_DOOM;
-    }
+  entry_state_->mark_doom_queued();
+  RemoveFromBackend();
+  if (backend_ && entry_state_->start_doom_waiter()) {
+    post_doom_waiting_ = backend_->OnDoomStart(entry_hash_);
   }
-  pending_operations_.push(
-      SimpleEntryOperation::DoomOperation(this, std::move(callback)));
+  QueueOperation({.kind = entry::OperationKind::Doom}, std::move(callback));
   RunNextOperationIfNeeded();
   return net::ERR_IO_PENDING;
 }
 
 void SimpleEntryImpl::SetCreatePendingDoom() {
-  CHECK_EQ(CREATE_NORMAL, optimistic_create_pending_doom_state_);
-  optimistic_create_pending_doom_state_ = CREATE_OPTIMISTIC_PENDING_DOOM;
+  entry_state_->set_create_pending_doom();
 }
 
 void SimpleEntryImpl::NotifyDoomBeforeCreateComplete() {
-  CHECK_EQ(STATE_IO_PENDING, state_);
-  CHECK_NE(CREATE_NORMAL, optimistic_create_pending_doom_state_);
-  if (backend_.get() && optimistic_create_pending_doom_state_ ==
-                            CREATE_OPTIMISTIC_PENDING_DOOM_FOLLOWED_BY_DOOM)
+  if (entry_state_->needs_deferred_doom_waiter() && backend_) {
     post_doom_waiting_ = backend_->OnDoomStart(entry_hash_);
+  }
 
-  state_ = STATE_UNINITIALIZED;
-  optimistic_create_pending_doom_state_ = CREATE_NORMAL;
+  entry_state_->prior_doom_complete();
   RunNextOperationIfNeeded();
 }
 
@@ -361,17 +329,17 @@ void SimpleEntryImpl::Doom() {
 
 void SimpleEntryImpl::Close() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  CHECK_LT(0, open_count_);
+  CHECK(entry_state_->has_clients());
 
   net_log_.AddEvent(net::NetLogEventType::SIMPLE_CACHE_ENTRY_CLOSE_CALL);
 
-  if (--open_count_ > 0) {
+  if (!entry_state_->release_client()) {
     DCHECK(!HasOneRef());
     Release();  // Balanced in ReturnEntryToCaller().
     return;
   }
 
-  pending_operations_.push(SimpleEntryOperation::CloseOperation(this));
+  QueueOperation({.kind = entry::OperationKind::Close});
   DCHECK(!HasOneRef());
   Release();  // Balanced in ReturnEntryToCaller().
   RunNextOperationIfNeeded();
@@ -390,8 +358,9 @@ Time SimpleEntryImpl::GetLastUsed() const {
 
 int64_t SimpleEntryImpl::GetDataSize(int stream_index) const {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  DCHECK_LE(0, data_size_[stream_index]);
-  return data_size_[stream_index];
+  const int64_t size = entry_state_->data_size(stream_index);
+  DCHECK_LE(0, size);
+  return size;
 }
 
 int SimpleEntryImpl::ReadData(int stream_index,
@@ -422,16 +391,16 @@ int SimpleEntryImpl::ReadData(int stream_index,
   // in-memory data to handle it synchronously. In principle, multiple reads can
   // be parallelized, but past studies have shown that parallelizable ones
   // happen <1% of the time, so it's probably not worth the effort.
-  bool alone_in_queue =
-      pending_operations_.size() == 0 && state_ == STATE_READY;
-
-  if (alone_in_queue) {
-    return ReadDataInternal(/*sync_possible = */ true, stream_index, offset,
-                            buf, buf_len, std::move(callback));
+  if (entry_state_->can_read_inline()) {
+    return ReadDataInternal(/*sync_possible=*/true, stream_index, offset, buf,
+                            buf_len, std::move(callback));
   }
 
-  pending_operations_.push(SimpleEntryOperation::ReadOperation(
-      this, stream_index, offset, buf_len, buf, std::move(callback)));
+  QueueOperation({.kind = entry::OperationKind::Read,
+                  .stream = stream_index,
+                  .offset = offset,
+                  .length = buf_len},
+                 std::move(callback), buf);
   RunNextOperationIfNeeded();
   return net::ERR_IO_PENDING;
 }
@@ -486,26 +455,17 @@ int SimpleEntryImpl::WriteData(int stream_index,
 
   ScopedOperationRunner operation_runner(this);
 
-  // Stream 0 data is kept in memory, so can be written immediatly if there are
-  // no IO operations pending.
-  if (stream_index == 0 && state_ == STATE_READY &&
-      pending_operations_.size() == 0) {
-    state_ = STATE_IO_PENDING;
-    SetStream0Data(buf, base::checked_cast<int32_t>(offset), buf_len, truncate);
-    state_ = STATE_READY;
+  const auto dispatch = entry_state_->write_dispatch(stream_index);
+  if (dispatch == entry::WriteDispatch::Inline) {
+    const auto plan =
+        entry_state_->begin_write(stream_index, offset, buf_len, truncate);
+    DCHECK_EQ(plan.path, entry::IoPath::Memory);
+    SetStream0Data(buf, base::checked_cast<size_t>(offset), buf_len, plan);
+    entry_state_->finish_success();
     return buf_len;
   }
 
-  // We can only do optimistic Write if there is no pending operations, so
-  // that we are sure that the next call to RunNextOperationIfNeeded will
-  // actually run the write operation that sets the stream size. It also
-  // prevents from previous possibly-conflicting writes that could be stacked
-  // in the |pending_operations_|. We could optimize this for when we have
-  // only read operations enqueued, but past studies have shown that that such
-  // parallelizable cases are very rare.
-  const bool optimistic =
-      (use_optimistic_operations_ && state_ == STATE_READY &&
-       pending_operations_.size() == 0);
+  const bool optimistic = dispatch == entry::WriteDispatch::Optimistic;
   CompletionOnceCallback op_callback;
   scoped_refptr<net::IOBuffer> op_buf;
   int ret_value = net::ERR_FAILED;
@@ -531,9 +491,12 @@ int SimpleEntryImpl::WriteData(int stream_index,
     }
   }
 
-  pending_operations_.push(SimpleEntryOperation::WriteOperation(
-      this, stream_index, offset, buf_len, op_buf.get(), truncate, optimistic,
-      std::move(op_callback)));
+  QueueOperation({.kind = entry::OperationKind::Write,
+                  .stream = stream_index,
+                  .offset = offset,
+                  .length = buf_len,
+                  .truncate = truncate},
+                 std::move(op_callback), op_buf.get());
   return ret_value;
 }
 
@@ -560,14 +523,14 @@ int SimpleEntryImpl::ReadSparseData(int64_t offset,
 
   // Truncate `buf_len` to make sure that `offset + buf_len` does not overflow.
   // This is OK since one can't write that far anyway.
-  // The result of std::min is guaranteed to fit into size_t since `buf_len`
-  // did.
-  size_t length = std::min(static_cast<int64_t>(buf_len),
-                           std::numeric_limits<int64_t>::max() - offset);
+  const int length = std::min(static_cast<int64_t>(buf_len),
+                              std::numeric_limits<int64_t>::max() - offset);
 
   ScopedOperationRunner operation_runner(this);
-  pending_operations_.push(SimpleEntryOperation::ReadSparseOperation(
-      this, static_cast<uint64_t>(offset), length, buf, std::move(callback)));
+  QueueOperation({.kind = entry::OperationKind::ReadSparse,
+                  .offset = offset,
+                  .length = length},
+                 std::move(callback), buf);
   return net::ERR_IO_PENDING;
 }
 
@@ -593,9 +556,10 @@ int SimpleEntryImpl::WriteSparseData(int64_t offset,
   }
 
   ScopedOperationRunner operation_runner(this);
-  pending_operations_.push(SimpleEntryOperation::WriteSparseOperation(
-      this, static_cast<uint64_t>(offset), static_cast<size_t>(buf_len), buf,
-      std::move(callback)));
+  QueueOperation({.kind = entry::OperationKind::WriteSparse,
+                  .offset = offset,
+                  .length = buf_len},
+                 std::move(callback), buf);
   return net::ERR_IO_PENDING;
 }
 
@@ -603,19 +567,20 @@ RangeResult SimpleEntryImpl::GetAvailableRange(int64_t offset,
                                                int len,
                                                RangeResultCallback callback) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (offset < 0 || len < 0)
+  if (offset < 0 || len < 0) {
     return RangeResult(net::ERR_INVALID_ARGUMENT);
+  }
 
   // Truncate `buf_len` to make sure that `offset + buf_len` does not overflow.
   // This is OK since one can't write that far anyway.
-  // The result of std::min is guaranteed to fit into size_t since `buf_len`
-  // did.
-  size_t length = std::min(static_cast<int64_t>(len),
-                           std::numeric_limits<int64_t>::max() - offset);
+  const int length = std::min(static_cast<int64_t>(len),
+                              std::numeric_limits<int64_t>::max() - offset);
 
   ScopedOperationRunner operation_runner(this);
-  pending_operations_.push(SimpleEntryOperation::GetAvailableRangeOperation(
-      this, static_cast<uint64_t>(offset), length, std::move(callback)));
+  QueueOperation({.kind = entry::OperationKind::GetAvailableRange,
+                  .offset = offset,
+                  .length = length},
+                 std::move(callback));
   return RangeResult(net::ERR_IO_PENDING);
 }
 
@@ -657,22 +622,19 @@ void SimpleEntryImpl::SetPriority(uint32_t entry_priority) {
 
 SimpleEntryImpl::~SimpleEntryImpl() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  DCHECK_EQ(0U, pending_operations_.size());
+  DCHECK(entry_state_->queue_empty());
+  DCHECK(pending_resources_.empty());
 
-  // This used to DCHECK on `state_`, but it turns out that destruction
-  // happening on thread shutdown, when closures holding `this` get deleted
-  // can happen in circumstances not possible during normal use, such as when
-  // I/O for Close operation is keeping the entry alive in STATE_IO_PENDING, or
-  // an entry that's STATE_READY has callbacks pending to hand it over to the
-  // user right as the thread is shutdown (this would also have a non-null
-  // `synchronous_entry_`).
+  // Thread shutdown can destroy the entry while a close task or an entry
+  // delivery callback still holds a reference to it.
   net_log_.EndEvent(net::NetLogEventType::SIMPLE_CACHE_ENTRY);
 }
 
 void SimpleEntryImpl::PostClientCallback(net::CompletionOnceCallback callback,
                                          int result) {
-  if (callback.is_null())
+  if (callback.is_null()) {
     return;
+  }
   // Note that the callback is posted rather than directly invoked to avoid
   // reentrancy issues.
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
@@ -682,8 +644,9 @@ void SimpleEntryImpl::PostClientCallback(net::CompletionOnceCallback callback,
 
 void SimpleEntryImpl::PostClientCallback(EntryResultCallback callback,
                                          EntryResult result) {
-  if (callback.is_null())
+  if (callback.is_null()) {
     return;
+  }
   // Note that the callback is posted rather than directly invoked to avoid
   // reentrancy issues.
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
@@ -692,20 +655,9 @@ void SimpleEntryImpl::PostClientCallback(EntryResultCallback callback,
                      std::move(callback), std::move(result)));
 }
 
-void SimpleEntryImpl::ResetEntry() {
-  // If we're doomed, we can't really do anything else with the entry, since
-  // we no longer own the name and are disconnected from the active entry table.
-  // We preserve doom_state_ accross this entry for this same reason.
-  state_ = doom_state_ == DOOM_COMPLETED ? STATE_FAILURE : STATE_UNINITIALIZED;
-  std::ranges::fill(crc32s_end_offset_, 0);
-  std::ranges::fill(crc32s_, 0);
-  std::ranges::fill(have_written_, 0);
-  std::ranges::fill(data_size_, 0);
-}
-
 void SimpleEntryImpl::ReturnEntryToCaller() {
   DCHECK(backend_);
-  ++open_count_;
+  entry_state_->add_client();
   AddRef();  // Balanced in Close()
 }
 
@@ -713,9 +665,9 @@ void SimpleEntryImpl::ReturnEntryToCallerAsync(bool is_open,
                                                EntryResultCallback callback) {
   DCHECK(!callback.is_null());
 
-  // |open_count_| must be incremented immediately, so that a Close on an alias
+  // The client count must be incremented immediately so a Close on an alias
   // doesn't try to wrap things up.
-  ++open_count_;
+  entry_state_->add_client();
 
   // Note that the callback is posted rather than directly invoked to avoid
   // reentrancy issues.
@@ -741,90 +693,102 @@ void SimpleEntryImpl::FinishReturnEntryToCallerAsync(
                                   : EntryResult::MakeCreated(this));
 }
 
-void SimpleEntryImpl::MarkAsDoomed(DoomState new_state) {
-  DCHECK_NE(DOOM_NONE, new_state);
-  doom_state_ = new_state;
-  if (!backend_.get())
+void SimpleEntryImpl::RemoveFromBackend() {
+  if (!backend_.get()) {
     return;
+  }
   backend_->index()->Remove(entry_hash_);
   active_entry_proxy_.reset();
 }
 
-void SimpleEntryImpl::RunNextOperationIfNeeded() {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (!pending_operations_.empty() && state_ != STATE_IO_PENDING) {
-    SimpleEntryOperation operation = std::move(pending_operations_.front());
-    pending_operations_.pop();
-    switch (operation.type()) {
-      case SimpleEntryOperation::TYPE_OPEN:
-        OpenEntryInternal(operation.entry_result_state(),
-                          operation.ReleaseEntryResultCallback());
-        break;
-      case SimpleEntryOperation::TYPE_CREATE:
-        CreateEntryInternal(operation.entry_result_state(),
-                            operation.ReleaseEntryResultCallback());
-        break;
-      case SimpleEntryOperation::TYPE_OPEN_OR_CREATE:
-        OpenOrCreateEntryInternal(operation.index_state(),
-                                  operation.entry_result_state(),
-                                  operation.ReleaseEntryResultCallback());
-        break;
-      case SimpleEntryOperation::TYPE_CLOSE:
-        CloseInternal();
-        break;
-      case SimpleEntryOperation::TYPE_READ:
-        ReadDataInternal(/* sync_possible= */ false, operation.index(),
-                         operation.offset(), operation.buf(),
-                         operation.length(), operation.ReleaseCallback());
-        break;
-      case SimpleEntryOperation::TYPE_WRITE:
-        WriteDataInternal(operation.index(), operation.offset(),
-                          operation.buf(), operation.length(),
-                          operation.ReleaseCallback(), operation.truncate());
-        break;
-      case SimpleEntryOperation::TYPE_READ_SPARSE:
-        ReadSparseDataInternal(operation.sparse_offset(), operation.buf(),
-                               operation.sparse_length(),
-                               operation.ReleaseCallback());
-        break;
-      case SimpleEntryOperation::TYPE_WRITE_SPARSE:
-        WriteSparseDataInternal(operation.sparse_offset(), operation.buf(),
-                                operation.sparse_length(),
-                                operation.ReleaseCallback());
-        break;
-      case SimpleEntryOperation::TYPE_GET_AVAILABLE_RANGE:
-        GetAvailableRangeInternal(operation.sparse_offset(),
-                                  operation.sparse_length(),
-                                  operation.ReleaseRangeResultCalback());
-        break;
-      case SimpleEntryOperation::TYPE_DOOM:
-        DoomEntryInternal(operation.ReleaseCallback());
-        break;
-      default:
-        NOTREACHED();
-    }
-    // |this| may have been deleted.
-  }
+void SimpleEntryImpl::QueueOperation(entry::Operation operation,
+                                     PendingCallback callback,
+                                     net::IOBuffer* buffer) {
+  pending_resources_.push({scoped_refptr<SimpleEntryImpl>(this),
+                           scoped_refptr<net::IOBuffer>(buffer),
+                           std::move(callback)});
+  entry_state_->enqueue(operation);
 }
 
-void SimpleEntryImpl::OpenEntryInternal(
-    SimpleEntryOperation::EntryResultState result_state,
-    EntryResultCallback callback) {
+void SimpleEntryImpl::RunNextOperationIfNeeded() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  entry::Operation operation{};
+  if (!entry_state_->take_next(operation)) {
+    return;
+  }
+
+  DCHECK(!pending_resources_.empty());
+  PendingResources resources = std::move(pending_resources_.front());
+  pending_resources_.pop();
+  switch (operation.kind) {
+    case entry::OperationKind::Open:
+      OpenEntryInternal(
+          std::get<EntryResultCallback>(std::move(resources.callback)));
+      break;
+    case entry::OperationKind::Create:
+      CreateEntryInternal(
+          operation.needs_callback,
+          std::get<EntryResultCallback>(std::move(resources.callback)));
+      break;
+    case entry::OperationKind::OpenOrCreate:
+      OpenOrCreateEntryInternal(
+          static_cast<OpenEntryIndexEnum>(operation.index_state),
+          operation.needs_callback,
+          std::get<EntryResultCallback>(std::move(resources.callback)));
+      break;
+    case entry::OperationKind::Close:
+      CloseInternal();
+      break;
+    case entry::OperationKind::Read:
+      ReadDataInternal(
+          /*sync_possible=*/false, operation.stream, operation.offset,
+          resources.buffer.get(), operation.length,
+          std::get<CompletionOnceCallback>(std::move(resources.callback)));
+      break;
+    case entry::OperationKind::Write:
+      WriteDataInternal(
+          operation.stream, operation.offset, resources.buffer.get(),
+          operation.length,
+          std::get<CompletionOnceCallback>(std::move(resources.callback)),
+          operation.truncate);
+      break;
+    case entry::OperationKind::ReadSparse:
+      ReadSparseDataInternal(
+          operation.offset, resources.buffer.get(), operation.length,
+          std::get<CompletionOnceCallback>(std::move(resources.callback)));
+      break;
+    case entry::OperationKind::WriteSparse:
+      WriteSparseDataInternal(
+          operation.offset, resources.buffer.get(), operation.length,
+          std::get<CompletionOnceCallback>(std::move(resources.callback)));
+      break;
+    case entry::OperationKind::GetAvailableRange:
+      GetAvailableRangeInternal(
+          operation.offset, operation.length,
+          std::get<RangeResultCallback>(std::move(resources.callback)));
+      break;
+    case entry::OperationKind::Doom:
+      DoomEntryInternal(
+          std::get<CompletionOnceCallback>(std::move(resources.callback)));
+      break;
+  }
+  // Releasing the resources can delete this entry.
+}
+
+void SimpleEntryImpl::OpenEntryInternal(EntryResultCallback callback) {
   ScopedOperationRunner operation_runner(this);
 
   net_log_.AddEvent(net::NetLogEventType::SIMPLE_CACHE_ENTRY_OPEN_BEGIN);
 
-  // No optimistic sync return possible on open.
-  DCHECK_EQ(SimpleEntryOperation::ENTRY_NEEDS_CALLBACK, result_state);
-
-  if (state_ == STATE_READY) {
-    ReturnEntryToCallerAsync(/* is_open = */ true, std::move(callback));
+  const auto action = entry_state_->begin_creation(/*allow_existing=*/true);
+  if (action == entry::CreationAction::OpenExisting) {
+    ReturnEntryToCallerAsync(/*is_open=*/true, std::move(callback));
     NetLogSimpleEntryCreation(net_log_,
                               net::NetLogEventType::SIMPLE_CACHE_ENTRY_OPEN_END,
                               net::NetLogEventPhase::NONE, this, net::OK);
     return;
   }
-  if (state_ == STATE_FAILURE) {
+  if (action == entry::CreationAction::Fail) {
     PostClientCallback(std::move(callback),
                        EntryResult::MakeError(net::ERR_FAILED));
     NetLogSimpleEntryCreation(
@@ -833,12 +797,10 @@ void SimpleEntryImpl::OpenEntryInternal(
     return;
   }
 
-  DCHECK_EQ(STATE_UNINITIALIZED, state_);
   DCHECK(!synchronous_entry_);
-  state_ = STATE_IO_PENDING;
   const base::TimeTicks start_time = base::TimeTicks::Now();
-  auto results = std::make_unique<SimpleEntryCreationResults>(
-      SimpleEntryStat(last_used_, data_size_, sparse_data_size_));
+  auto results =
+      std::make_unique<SimpleEntryCreationResults>(MakeEntryStat(last_used_));
 
   uint32_t trailer_prefetch_size = 0;
   base::Time last_used_time;
@@ -857,81 +819,74 @@ void SimpleEntryImpl::OpenEntryInternal(
       trailer_prefetch_size, results.get());
 
   base::OnceClosure reply = base::BindOnce(
-      &SimpleEntryImpl::CreationOperationComplete, this, result_state,
-      std::move(callback), start_time, last_used_time, std::move(results),
-      net::NetLogEventType::SIMPLE_CACHE_ENTRY_OPEN_END);
+      &SimpleEntryImpl::CreationOperationComplete, this,
+      /*needs_callback=*/true, std::move(callback), start_time, last_used_time,
+      std::move(results), net::NetLogEventType::SIMPLE_CACHE_ENTRY_OPEN_END);
 
   prioritized_task_runner_->PostTaskAndReply(FROM_HERE, std::move(task),
                                              std::move(reply), entry_priority_);
 }
 
-void SimpleEntryImpl::CreateEntryInternal(
-    SimpleEntryOperation::EntryResultState result_state,
-    EntryResultCallback callback) {
+void SimpleEntryImpl::CreateEntryInternal(bool needs_callback,
+                                          EntryResultCallback callback) {
   ScopedOperationRunner operation_runner(this);
 
   net_log_.AddEvent(net::NetLogEventType::SIMPLE_CACHE_ENTRY_CREATE_BEGIN);
 
-  if (state_ != STATE_UNINITIALIZED) {
+  if (entry_state_->begin_creation(/*allow_existing=*/false) ==
+      entry::CreationAction::Fail) {
     // There is already an active normal entry.
     NetLogSimpleEntryCreation(
         net_log_, net::NetLogEventType::SIMPLE_CACHE_ENTRY_CREATE_END,
         net::NetLogEventPhase::NONE, this, net::ERR_FAILED);
-    // If we have optimistically returned an entry, we would be the first entry
-    // in queue with state_ == STATE_UNINITIALIZED.
-    DCHECK_EQ(SimpleEntryOperation::ENTRY_NEEDS_CALLBACK, result_state);
+    DCHECK(needs_callback);
     PostClientCallback(std::move(callback),
                        EntryResult::MakeError(net::ERR_FAILED));
     return;
   }
-  DCHECK_EQ(STATE_UNINITIALIZED, state_);
   DCHECK(!synchronous_entry_);
-
-  state_ = STATE_IO_PENDING;
 
   // Since we don't know the correct value for |last_used_| yet, we make this
   // approximation.
   last_used_ = base::Time::Now();
 
   const base::TimeTicks start_time = base::TimeTicks::Now();
-  auto results = std::make_unique<SimpleEntryCreationResults>(
-      SimpleEntryStat(last_used_, data_size_, sparse_data_size_));
+  auto results =
+      std::make_unique<SimpleEntryCreationResults>(MakeEntryStat(last_used_));
 
   OnceClosure task =
       base::BindOnce(&SimpleSynchronousEntry::CreateEntry, cache_type_, path_,
                      *key_, entry_hash_, file_tracker_,
                      file_operations_factory_->CreateUnbound(), results.get());
   OnceClosure reply = base::BindOnce(
-      &SimpleEntryImpl::CreationOperationComplete, this, result_state,
+      &SimpleEntryImpl::CreationOperationComplete, this, needs_callback,
       std::move(callback), start_time, base::Time(), std::move(results),
       net::NetLogEventType::SIMPLE_CACHE_ENTRY_CREATE_END);
   prioritized_task_runner_->PostTaskAndReply(FROM_HERE, std::move(task),
                                              std::move(reply), entry_priority_);
 }
 
-void SimpleEntryImpl::OpenOrCreateEntryInternal(
-    OpenEntryIndexEnum index_state,
-    SimpleEntryOperation::EntryResultState result_state,
-    EntryResultCallback callback) {
+void SimpleEntryImpl::OpenOrCreateEntryInternal(OpenEntryIndexEnum index_state,
+                                                bool needs_callback,
+                                                EntryResultCallback callback) {
   ScopedOperationRunner operation_runner(this);
 
   net_log_.AddEvent(
       net::NetLogEventType::SIMPLE_CACHE_ENTRY_OPEN_OR_CREATE_BEGIN);
 
-  // result_state may be ENTRY_ALREADY_RETURNED only if an optimistic create is
-  // being performed, which must be in STATE_UNINITIALIZED.
-  bool optimistic_create =
-      (result_state == SimpleEntryOperation::ENTRY_ALREADY_RETURNED);
-  DCHECK(!optimistic_create || state_ == STATE_UNINITIALIZED);
+  const bool optimistic_create = !needs_callback;
+  DCHECK(!optimistic_create ||
+         entry_state_->state() == entry::State::Uninitialized);
 
-  if (state_ == STATE_READY) {
+  const auto action = entry_state_->begin_creation(/*allow_existing=*/true);
+  if (action == entry::CreationAction::OpenExisting) {
     ReturnEntryToCallerAsync(/* is_open = */ true, std::move(callback));
     NetLogSimpleEntryCreation(
         net_log_, net::NetLogEventType::SIMPLE_CACHE_ENTRY_OPEN_OR_CREATE_END,
         net::NetLogEventPhase::NONE, this, net::OK);
     return;
   }
-  if (state_ == STATE_FAILURE) {
+  if (action == entry::CreationAction::Fail) {
     PostClientCallback(std::move(callback),
                        EntryResult::MakeError(net::ERR_FAILED));
     NetLogSimpleEntryCreation(
@@ -940,12 +895,10 @@ void SimpleEntryImpl::OpenOrCreateEntryInternal(
     return;
   }
 
-  DCHECK_EQ(STATE_UNINITIALIZED, state_);
   DCHECK(!synchronous_entry_);
-  state_ = STATE_IO_PENDING;
   const base::TimeTicks start_time = base::TimeTicks::Now();
-  auto results = std::make_unique<SimpleEntryCreationResults>(
-      SimpleEntryStat(last_used_, data_size_, sparse_data_size_));
+  auto results =
+      std::make_unique<SimpleEntryCreationResults>(MakeEntryStat(last_used_));
 
   uint32_t trailer_prefetch_size = 0;
   base::Time last_used_time;
@@ -965,7 +918,7 @@ void SimpleEntryImpl::OpenOrCreateEntryInternal(
                      trailer_prefetch_size, results.get());
 
   base::OnceClosure reply = base::BindOnce(
-      &SimpleEntryImpl::CreationOperationComplete, this, result_state,
+      &SimpleEntryImpl::CreationOperationComplete, this, needs_callback,
       std::move(callback), start_time, last_used_time, std::move(results),
       net::NetLogEventType::SIMPLE_CACHE_ENTRY_OPEN_OR_CREATE_END);
 
@@ -976,7 +929,7 @@ void SimpleEntryImpl::OpenOrCreateEntryInternal(
 void SimpleEntryImpl::CloseInternal() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 
-  if (open_count_ != 0) {
+  if (entry_state_->has_clients()) {
     // Entry got resurrected in between Close and CloseInternal, nothing to do
     // for now.
     return;
@@ -987,30 +940,19 @@ void SimpleEntryImpl::CloseInternal() {
 
   net_log_.AddEvent(net::NetLogEventType::SIMPLE_CACHE_ENTRY_CLOSE_BEGIN);
 
-  if (state_ == STATE_READY) {
-    DCHECK(synchronous_entry_);
-    state_ = STATE_IO_PENDING;
-    for (int i = 0; i < kSimpleEntryStreamCount; ++i) {
-      if (have_written_[i]) {
-        if (GetDataSize(i) == crc32s_end_offset_[i]) {
-          int32_t crc = GetDataSize(i) == 0 ? crc32(0, Z_NULL, 0) : crc32s_[i];
-          crc32s_to_write->push_back(CRCRecord(i, true, crc));
-        } else {
-          crc32s_to_write->push_back(CRCRecord(i, false, 0));
-        }
-      }
+  const auto checksums = entry_state_->begin_close();
+  for (int i = 0; i < kSimpleEntryStreamCount; ++i) {
+    if (checksums.written[i]) {
+      crc32s_to_write->emplace_back(i, checksums.valid[i], checksums.crc[i]);
     }
-  } else {
-    DCHECK(STATE_UNINITIALIZED == state_ || STATE_FAILURE == state_);
   }
 
   auto results = std::make_unique<SimpleEntryCloseResults>();
   if (synchronous_entry_) {
     OnceClosure task = base::BindOnce(
         &SimpleSynchronousEntry::Close, base::Unretained(synchronous_entry_),
-        SimpleEntryStat(last_used_, data_size_, sparse_data_size_),
-        std::move(crc32s_to_write), base::RetainedRef(stream_0_data_),
-        results.get());
+        MakeEntryStat(last_used_), std::move(crc32s_to_write),
+        base::RetainedRef(stream_0_data_), results.get());
     OnceClosure reply = base::BindOnce(&SimpleEntryImpl::CloseOperationComplete,
                                        this, std::move(results));
     synchronous_entry_ = nullptr;
@@ -1036,7 +978,9 @@ int SimpleEntryImpl::ReadDataInternal(bool sync_possible,
         net::NetLogEventPhase::NONE, stream_index, offset, buf_len, false);
   }
 
-  if (state_ == STATE_FAILURE || state_ == STATE_UNINITIALIZED) {
+  const auto plan = entry_state_->begin_read(
+      stream_index, offset, buf_len, stream_1_prefetch_data_ != nullptr);
+  if (plan.path == entry::IoPath::Fail) {
     if (net_log_.IsCapturing()) {
       NetLogReadWriteComplete(net_log_,
                               net::NetLogEventType::SIMPLE_CACHE_ENTRY_READ_END,
@@ -1048,70 +992,35 @@ int SimpleEntryImpl::ReadDataInternal(bool sync_possible,
     return PostToCallbackIfNeeded(sync_possible, std::move(callback),
                                   net::ERR_FAILED);
   }
-  DCHECK_EQ(STATE_READY, state_);
-  if (offset >= GetDataSize(stream_index) || !buf_len) {
-    // If there is nothing to read, we bail out before setting state_ to
-    // STATE_IO_PENDING (so ScopedOperationRunner might start us on next op
-    // here).
+  if (plan.path == entry::IoPath::Empty) {
     return PostToCallbackIfNeeded(sync_possible, std::move(callback), 0);
   }
-
-  // Truncate read to not go past end of stream. Note that `buf_len` must fit
-  // within int range since it takes the minimum.
-  buf_len = std::min(static_cast<int64_t>(buf_len),
-                     GetDataSize(stream_index) - offset);
-
-  // Since stream 0 data is kept in memory, it is read immediately.
-  if (stream_index == 0) {
-    // Stream 0 data size limitation is int32_t max.
-    // TODO(crbug.com/433856002): int32 max is too large for stream 0 where
-    // stream 0 needs consecutive memory space. Set the proper size limitation.
-    CHECK_LE(GetDataSize(stream_index), std::numeric_limits<int32_t>::max());
-
-    state_ = STATE_IO_PENDING;
-    ReadFromBuffer(stream_0_data_.get(), static_cast<size_t>(offset), buf_len,
-                   buf);
-    state_ = STATE_READY;
-    return PostToCallbackIfNeeded(sync_possible, std::move(callback), buf_len);
-  }
-
-  // Sometimes we can read in-ram prefetched stream 1 data immediately, too.
-  if (stream_index == 1) {
-    if (stream_1_prefetch_data_) {
+  if (plan.path == entry::IoPath::Memory) {
+    auto* buffer = stream_0_data_.get();
+    if (stream_index == 1) {
       CHECK_EQ(stream_1_prefetch_data_->size(), GetDataSize(1));
-      // Prefetch data size limitation is int32_t max.
-      CHECK_LE(GetDataSize(stream_index), std::numeric_limits<int32_t>::max());
-
-      state_ = STATE_IO_PENDING;
-      ReadFromBuffer(stream_1_prefetch_data_.get(), static_cast<size_t>(offset),
-                     buf_len, buf);
-      state_ = STATE_READY;
-      return PostToCallbackIfNeeded(sync_possible, std::move(callback),
-                                    buf_len);
+      buffer = stream_1_prefetch_data_.get();
     }
+    ReadFromBuffer(buffer, base::checked_cast<size_t>(offset), plan.length,
+                   buf);
+    entry_state_->finish_success();
+    return PostToCallbackIfNeeded(sync_possible, std::move(callback),
+                                  plan.length);
   }
 
-  state_ = STATE_IO_PENDING;
-  if (doom_state_ == DOOM_NONE && backend_.get())
+  if (!entry_state_->is_doomed() && backend_) {
     backend_->index()->UseIfExists(entry_hash_);
-
-  SimpleSynchronousEntry::ReadRequest read_req(stream_index, offset, buf_len);
-  // Figure out if we should be computing the checksum for this read,
-  // and whether we should be verifying it, too.
-  if (crc32s_end_offset_[stream_index] == offset) {
-    read_req.request_update_crc = true;
-    read_req.previous_crc32 =
-        offset == 0 ? crc32(0, Z_NULL, 0) : crc32s_[stream_index];
-
-    // We can't verify the checksum if we already overwrote part of the file.
-    // (It may still make sense to compute it if the overwritten area and the
-    //  about-to-read-in area are adjoint).
-    read_req.request_verify_crc = !have_written_[stream_index];
   }
+
+  SimpleSynchronousEntry::ReadRequest read_req(stream_index, offset,
+                                               plan.length);
+  read_req.request_update_crc = plan.update_crc;
+  read_req.request_verify_crc = plan.verify_crc;
+  read_req.previous_crc32 = plan.previous_crc;
 
   auto result = std::make_unique<SimpleSynchronousEntry::ReadResult>();
-  auto entry_stat = std::make_unique<SimpleEntryStat>(last_used_, data_size_,
-                                                      sparse_data_size_);
+  auto entry_stat =
+      std::make_unique<SimpleEntryStat>(MakeEntryStat(last_used_));
   OnceClosure task = base::BindOnce(
       &SimpleSynchronousEntry::ReadData, base::Unretained(synchronous_entry_),
       read_req, entry_stat.get(), base::RetainedRef(buf), result.get());
@@ -1138,7 +1047,9 @@ void SimpleEntryImpl::WriteDataInternal(int stream_index,
         net::NetLogEventPhase::NONE, stream_index, offset, buf_len, truncate);
   }
 
-  if (state_ == STATE_FAILURE || state_ == STATE_UNINITIALIZED) {
+  const auto plan =
+      entry_state_->begin_write(stream_index, offset, buf_len, truncate);
+  if (plan.path == entry::IoPath::Fail) {
     if (net_log_.IsCapturing()) {
       NetLogReadWriteComplete(
           net_log_, net::NetLogEventType::SIMPLE_CACHE_ENTRY_WRITE_END,
@@ -1152,62 +1063,30 @@ void SimpleEntryImpl::WriteDataInternal(int stream_index,
     return;
   }
 
-  DCHECK_EQ(STATE_READY, state_);
-
-  // Since stream 0 data is kept in memory, it will be written immediatly.
-  if (stream_index == 0) {
-    state_ = STATE_IO_PENDING;
-    SetStream0Data(buf, base::checked_cast<int32_t>(offset), buf_len, truncate);
-    state_ = STATE_READY;
-    if (!callback.is_null()) {
-      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-          FROM_HERE, base::BindOnce(std::move(callback), buf_len));
-    }
+  if (plan.path == entry::IoPath::Memory) {
+    SetStream0Data(buf, base::checked_cast<size_t>(offset), buf_len, plan);
+    entry_state_->finish_success();
+    PostToCallbackIfNeeded(/*sync_possible=*/false, std::move(callback),
+                           buf_len);
     return;
   }
 
-  // Ignore zero-length writes that do not change the file size.
-  if (buf_len == 0) {
-    int64_t data_size = data_size_[stream_index];
-    if (truncate ? (offset == data_size) : (offset <= data_size)) {
-      if (!callback.is_null()) {
-        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-            FROM_HERE, base::BindOnce(std::move(callback), 0));
-      }
-      return;
-    }
+  if (plan.path == entry::IoPath::Empty) {
+    PostToCallbackIfNeeded(/*sync_possible=*/false, std::move(callback), 0);
+    return;
   }
-  state_ = STATE_IO_PENDING;
-  if (doom_state_ == DOOM_NONE && backend_.get())
+
+  if (!entry_state_->is_doomed() && backend_) {
     backend_->index()->UseIfExists(entry_hash_);
+  }
 
-  // Any stream 1 write invalidates the prefetched data.
-  if (stream_index == 1)
+  if (stream_index == 1) {
     stream_1_prefetch_data_ = nullptr;
-
-  bool request_update_crc = false;
-  uint32_t initial_crc = 0;
-
-  if (offset < crc32s_end_offset_[stream_index]) {
-    // If a range for which the crc32 was already computed is rewritten, the
-    // computation of the crc32 need to start from 0 again.
-    crc32s_end_offset_[stream_index] = 0;
   }
 
-  if (crc32s_end_offset_[stream_index] == offset) {
-    request_update_crc = true;
-    initial_crc = (offset != 0) ? crc32s_[stream_index] : crc32(0, Z_NULL, 0);
-  }
-
-  // |entry_stat| needs to be initialized before modifying |data_size_|.
-  auto entry_stat = std::make_unique<SimpleEntryStat>(last_used_, data_size_,
-                                                      sparse_data_size_);
-  if (truncate) {
-    data_size_[stream_index] = offset + buf_len;
-  } else {
-    data_size_[stream_index] = std::max(offset + buf_len,
-                                        GetDataSize(stream_index));
-  }
+  // The worker needs the sizes from before the optimistic update.
+  auto entry_stat = std::make_unique<SimpleEntryStat>(
+      last_used_, plan.old_data.sizes, plan.old_data.sparse_size);
 
   auto write_result = std::make_unique<SimpleSynchronousEntry::WriteResult>();
 
@@ -1215,23 +1094,17 @@ void SimpleEntryImpl::WriteDataInternal(int stream_index,
   // approximation.
   last_used_ = base::Time::Now();
 
-  have_written_[stream_index] = true;
-  // Writing on stream 1 affects the placement of stream 0 in the file, the EOF
-  // record will have to be rewritten.
-  if (stream_index == 1)
-    have_written_[0] = true;
-
   // Retain a reference to |buf| in |reply| instead of |task|, so that we can
   // reduce cross thread malloc/free pairs. The cross thread malloc/free pair
   // increases the apparent memory usage due to the thread cached free list.
-  // TODO(morlovich): Remove the doom_state_ argument to WriteData, since with
+  // TODO(morlovich): Remove the doom state argument to WriteData, since with
   // renaming rather than delete, creating a new stream 2 of doomed entry will
   // just work.
   OnceClosure task = base::BindOnce(
       &SimpleSynchronousEntry::WriteData, base::Unretained(synchronous_entry_),
       SimpleSynchronousEntry::WriteRequest(
-          stream_index, offset, buf_len, initial_crc, truncate,
-          doom_state_ != DOOM_NONE, request_update_crc),
+          stream_index, offset, buf_len, plan.previous_crc, truncate,
+          entry_state_->is_doomed(), plan.update_crc),
       base::Unretained(buf), entry_stat.get(), write_result.get());
   OnceClosure reply =
       base::BindOnce(&SimpleEntryImpl::WriteOperationComplete, this,
@@ -1255,7 +1128,7 @@ void SimpleEntryImpl::ReadSparseDataInternal(
         net::NetLogEventPhase::NONE, sparse_offset, buf_len);
   }
 
-  if (state_ == STATE_FAILURE || state_ == STATE_UNINITIALIZED) {
+  if (!entry_state_->begin_ready_io()) {
     if (net_log_.IsCapturing()) {
       NetLogReadWriteComplete(
           net_log_, net::NetLogEventType::SIMPLE_CACHE_ENTRY_READ_SPARSE_END,
@@ -1268,9 +1141,6 @@ void SimpleEntryImpl::ReadSparseDataInternal(
     // |this| may be destroyed after return here.
     return;
   }
-
-  DCHECK_EQ(STATE_READY, state_);
-  state_ = STATE_IO_PENDING;
 
   auto result = std::make_unique<int>();
   auto last_used = std::make_unique<base::Time>();
@@ -1300,7 +1170,7 @@ void SimpleEntryImpl::WriteSparseDataInternal(
         net::NetLogEventPhase::NONE, sparse_offset, buf_len);
   }
 
-  if (state_ == STATE_FAILURE || state_ == STATE_UNINITIALIZED) {
+  if (!entry_state_->begin_ready_io()) {
     if (net_log_.IsCapturing()) {
       NetLogReadWriteComplete(
           net_log_, net::NetLogEventType::SIMPLE_CACHE_ENTRY_WRITE_SPARSE_END,
@@ -1314,17 +1184,14 @@ void SimpleEntryImpl::WriteSparseDataInternal(
     return;
   }
 
-  DCHECK_EQ(STATE_READY, state_);
-  state_ = STATE_IO_PENDING;
-
   uint64_t max_sparse_data_size = std::numeric_limits<int64_t>::max();
   if (backend_.get()) {
     uint64_t max_cache_size = backend_->index()->max_size();
     max_sparse_data_size = max_cache_size / kMaxSparseDataSizeDivisor;
   }
 
-  auto entry_stat = std::make_unique<SimpleEntryStat>(last_used_, data_size_,
-                                                      sparse_data_size_);
+  auto entry_stat =
+      std::make_unique<SimpleEntryStat>(MakeEntryStat(last_used_));
 
   last_used_ = base::Time::Now();
 
@@ -1348,7 +1215,7 @@ void SimpleEntryImpl::GetAvailableRangeInternal(int64_t sparse_offset,
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   ScopedOperationRunner operation_runner(this);
 
-  if (state_ == STATE_FAILURE || state_ == STATE_UNINITIALIZED) {
+  if (!entry_state_->begin_ready_io()) {
     if (!callback.is_null()) {
       base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
           FROM_HERE,
@@ -1357,9 +1224,6 @@ void SimpleEntryImpl::GetAvailableRangeInternal(int64_t sparse_offset,
     // |this| may be destroyed after return here.
     return;
   }
-
-  DCHECK_EQ(STATE_READY, state_);
-  state_ = STATE_IO_PENDING;
 
   auto result = std::make_unique<RangeResult>();
   OnceClosure task = base::BindOnce(
@@ -1374,10 +1238,10 @@ void SimpleEntryImpl::GetAvailableRangeInternal(int64_t sparse_offset,
 }
 
 void SimpleEntryImpl::DoomEntryInternal(net::CompletionOnceCallback callback) {
-  if (doom_state_ == DOOM_COMPLETED) {
+  if (entry_state_->doom_completed()) {
     // During the time we were sitting on a queue, some operation failed
     // and cleaned our files up, so we don't have to do anything.
-    DoomOperationComplete(std::move(callback), state_, net::OK);
+    DoomOperationComplete(std::move(callback), entry_state_->state(), net::OK);
     return;
   }
 
@@ -1397,11 +1261,11 @@ void SimpleEntryImpl::DoomEntryInternal(net::CompletionOnceCallback callback) {
                        entry_hash_, file_operations_factory_->CreateUnbound()),
         base::BindOnce(&SimpleEntryImpl::DoomOperationComplete, this,
                        std::move(callback),
-                       // Return to STATE_FAILURE after dooming, since no
+                       // Return to failure after dooming, since no
                        // operation can succeed on the truncated entry files.
-                       STATE_FAILURE),
+                       entry::State::Failure),
         entry_priority_);
-    state_ = STATE_IO_PENDING;
+    entry_state_->enter_pending();
     return;
   }
 
@@ -1414,34 +1278,34 @@ void SimpleEntryImpl::DoomEntryInternal(net::CompletionOnceCallback callback) {
                        base::Unretained(synchronous_entry_),
                        /*sparse_file_may_be_unchecked=*/false),
         base::BindOnce(&SimpleEntryImpl::DoomOperationComplete, this,
-                       std::move(callback), state_),
+                       std::move(callback), entry_state_->state()),
         entry_priority_);
   } else {
-    DCHECK_EQ(STATE_UNINITIALIZED, state_);
+    DCHECK_EQ(entry::State::Uninitialized, entry_state_->state());
     // If nothing is open, we can just delete the files. We know they have the
-    // base names, since if we ever renamed them our doom_state_ would be
-    // DOOM_COMPLETED, and we would exit at function entry.
+    // base names, since if we ever renamed them our doom would be
+    // complete, and we would exit at function entry.
     prioritized_task_runner_->PostTaskAndReplyWithResult(
         FROM_HERE,
         base::BindOnce(&SimpleSynchronousEntry::DeleteEntryFiles, path_,
                        cache_type_, entry_hash_,
                        file_operations_factory_->CreateUnbound()),
         base::BindOnce(&SimpleEntryImpl::DoomOperationComplete, this,
-                       std::move(callback), state_),
+                       std::move(callback), entry_state_->state()),
         entry_priority_);
   }
-  state_ = STATE_IO_PENDING;
+  entry_state_->enter_pending();
 }
 
 void SimpleEntryImpl::CreationOperationComplete(
-    SimpleEntryOperation::EntryResultState result_state,
+    bool needs_callback,
     EntryResultCallback completion_callback,
     const base::TimeTicks& start_time,
     const base::Time index_last_used_time,
     std::unique_ptr<SimpleEntryCreationResults> in_results,
     net::NetLogEventType end_event_type) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  DCHECK_EQ(state_, STATE_IO_PENDING);
+  DCHECK_EQ(entry_state_->state(), entry::State::IoPending);
   DCHECK(in_results);
   ScopedOperationRunner operation_runner(this);
   if (in_results->result != net::OK) {
@@ -1450,31 +1314,27 @@ void SimpleEntryImpl::CreationOperationComplete(
       // entries since we may have queued operations, and it would be
       // problematic to run further Creates, Opens, or Dooms if we are not
       // the active entry.  We can only do this because OpenEntryInternal
-      // and CreateEntryInternal have to start from STATE_UNINITIALIZED, so
-      // nothing else is going on which may be confused.
-      if (backend_)
+      // and CreateEntryInternal only post work from the uninitialized state.
+      if (backend_) {
         backend_->index()->Remove(entry_hash_);
+      }
     }
 
     net_log_.AddEventWithNetErrorCode(end_event_type, net::ERR_FAILED);
     PostClientCallback(std::move(completion_callback),
                        EntryResult::MakeError(net::ERR_FAILED));
-    ResetEntry();
+    entry_state_->reset();
     return;
   }
 
-  // If this is a successful creation (rather than open), mark all streams to be
-  // saved on close.
-  if (in_results->created) {
-    for (bool& have_written : have_written_)
-      have_written = true;
-  }
+  entry_state_->note_creation(in_results->created);
 
   // Make sure to keep the index up-to-date. We likely already did this when
   // CreateEntry was called, but it's possible we were sitting on a queue
   // after an op that removed us.
-  if (backend_ && doom_state_ == DOOM_NONE)
+  if (backend_ && !entry_state_->is_doomed()) {
     backend_->index()->Insert(entry_hash_);
+  }
 
   synchronous_entry_ = in_results->sync_entry;
 
@@ -1483,14 +1343,16 @@ void SimpleEntryImpl::CreationOperationComplete(
     const SimpleStreamPrefetchData& prefetched =
         in_results->stream_prefetch_data[stream];
     if (prefetched.data.get()) {
-      if (stream == 0)
+      if (stream == 0) {
         stream_0_data_ = prefetched.data;
-      else
+      } else {
         stream_1_prefetch_data_ = prefetched.data;
+      }
 
       // The crc was read in SimpleSynchronousEntry.
-      crc32s_[stream] = prefetched.stream_crc32;
-      crc32s_end_offset_[stream] = in_results->entry_stat.data_size(stream);
+      entry_state_->record_prefetch(stream,
+                                    in_results->entry_stat.data_size(stream),
+                                    prefetched.stream_crc32);
     }
   }
 
@@ -1506,16 +1368,16 @@ void SimpleEntryImpl::CreationOperationComplete(
   }
 
   // Prefer index last used time to disk's, since that may be pretty inaccurate.
-  if (!index_last_used_time.is_null())
+  if (!index_last_used_time.is_null()) {
     in_results->entry_stat.set_last_used(index_last_used_time);
+  }
 
   UpdateDataFromEntryStat(in_results->entry_stat);
   if (cache_type_ == net::APP_CACHE && backend_.get() && backend_->index()) {
     backend_->index()->SetTrailerPrefetchSize(
         entry_hash_, in_results->computed_trailer_prefetch_size);
   }
-  SIMPLE_CACHE_UMA(TIMES,
-                   "EntryCreationTime", cache_type_,
+  SIMPLE_CACHE_UMA(TIMES, "EntryCreationTime", cache_type_,
                    (base::TimeTicks::Now() - start_time));
 
   net_log_.AddEvent(end_event_type);
@@ -1528,8 +1390,8 @@ void SimpleEntryImpl::CreationOperationComplete(
   // dangling pointer here.
   in_results = nullptr;
 
-  state_ = STATE_READY;
-  if (result_state == SimpleEntryOperation::ENTRY_NEEDS_CALLBACK) {
+  entry_state_->finish_success();
+  if (needs_callback) {
     ReturnEntryToCallerAsync(!created, std::move(completion_callback));
   }
 }
@@ -1539,13 +1401,13 @@ void SimpleEntryImpl::UpdateStateAfterOperationComplete(
     int result) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DCHECK(synchronous_entry_);
-  DCHECK_EQ(STATE_IO_PENDING, state_);
+  DCHECK_EQ(entry_state_->state(), entry::State::IoPending);
   if (result < 0) {
-    state_ = STATE_FAILURE;
-    MarkAsDoomed(DOOM_COMPLETED);
+    entry_state_->finish_failure();
+    RemoveFromBackend();
   } else {
     UpdateDataFromEntryStat(entry_stat);
-    state_ = STATE_READY;
+    entry_state_->finish_success();
   }
 }
 
@@ -1569,21 +1431,13 @@ void SimpleEntryImpl::ReadOperationComplete(
     std::unique_ptr<SimpleSynchronousEntry::ReadResult> read_result) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DCHECK(synchronous_entry_);
-  DCHECK_EQ(STATE_IO_PENDING, state_);
+  DCHECK_EQ(entry_state_->state(), entry::State::IoPending);
   DCHECK(read_result);
   int result = read_result->result;
 
-  if (read_result->crc_updated) {
-    if (result > 0) {
-      DCHECK_EQ(crc32s_end_offset_[stream_index], offset);
-      crc32s_end_offset_[stream_index] += result;
-      crc32s_[stream_index] = read_result->updated_crc32;
-    }
-  }
-
-  if (result < 0) {
-    crc32s_end_offset_[stream_index] = 0;
-  }
+  entry_state_->read_complete(
+      stream_index, offset, result, read_result->crc_updated,
+      read_result->crc_updated ? read_result->updated_crc32 : 0);
 
   if (net_log_.IsCapturing()) {
     NetLogReadWriteComplete(net_log_,
@@ -1607,13 +1461,9 @@ void SimpleEntryImpl::WriteOperationComplete(
                             net::NetLogEventPhase::NONE, result);
   }
 
-  if (result < 0)
-    crc32s_end_offset_[stream_index] = 0;
-
-  if (result > 0 && write_result->crc_updated) {
-    crc32s_end_offset_[stream_index] += result;
-    crc32s_[stream_index] = write_result->updated_crc32;
-  }
+  entry_state_->write_complete(
+      stream_index, result, write_result->crc_updated,
+      write_result->crc_updated ? write_result->updated_crc32 : 0);
 
   EntryOperationComplete(std::move(completion_callback), *entry_stat, result);
 }
@@ -1632,8 +1482,8 @@ void SimpleEntryImpl::ReadSparseOperationComplete(
         net::NetLogEventPhase::NONE, *result);
   }
 
-  SimpleEntryStat entry_stat(*last_used, data_size_, sparse_data_size_);
-  EntryOperationComplete(std::move(completion_callback), entry_stat, *result);
+  EntryOperationComplete(std::move(completion_callback),
+                         MakeEntryStat(*last_used), *result);
 }
 
 void SimpleEntryImpl::WriteSparseOperationComplete(
@@ -1660,8 +1510,8 @@ void SimpleEntryImpl::GetAvailableRangeOperationComplete(
   DCHECK(synchronous_entry_);
   DCHECK(result);
 
-  SimpleEntryStat entry_stat(last_used_, data_size_, sparse_data_size_);
-  UpdateStateAfterOperationComplete(entry_stat, result->net_error);
+  UpdateStateAfterOperationComplete(MakeEntryStat(last_used_),
+                                    result->net_error);
   if (!completion_callback.is_null()) {
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE, base::BindOnce(std::move(completion_callback), *result));
@@ -1671,10 +1521,9 @@ void SimpleEntryImpl::GetAvailableRangeOperationComplete(
 
 void SimpleEntryImpl::DoomOperationComplete(
     net::CompletionOnceCallback callback,
-    State state_to_restore,
+    entry::State state_to_restore,
     int result) {
-  state_ = state_to_restore;
-  doom_state_ = DOOM_COMPLETED;
+  entry_state_->finish_doom(state_to_restore);
   net_log_.AddEvent(net::NetLogEventType::SIMPLE_CACHE_ENTRY_DOOM_END);
   PostClientCallback(std::move(callback), result);
   RunNextOperationIfNeeded();
@@ -1687,9 +1536,8 @@ void SimpleEntryImpl::DoomOperationComplete(
 void SimpleEntryImpl::CloseOperationComplete(
     std::unique_ptr<SimpleEntryCloseResults> in_results) {
   DCHECK(!synchronous_entry_);
-  DCHECK_EQ(0, open_count_);
-  DCHECK(STATE_IO_PENDING == state_ || STATE_FAILURE == state_ ||
-         STATE_UNINITIALIZED == state_);
+  DCHECK(!entry_state_->has_clients());
+  DCHECK_NE(entry_state_->state(), entry::State::Ready);
   net_log_.AddEvent(net::NetLogEventType::SIMPLE_CACHE_ENTRY_CLOSE_END);
   if (cache_type_ == net::APP_CACHE &&
       in_results->estimated_trailer_prefetch_size > 0 && backend_.get() &&
@@ -1697,7 +1545,7 @@ void SimpleEntryImpl::CloseOperationComplete(
     backend_->index()->SetTrailerPrefetchSize(
         entry_hash_, in_results->estimated_trailer_prefetch_size);
   }
-  ResetEntry();
+  entry_state_->reset();
   RunNextOperationIfNeeded();
 }
 
@@ -1705,31 +1553,39 @@ void SimpleEntryImpl::UpdateDataFromEntryStat(
     const SimpleEntryStat& entry_stat) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DCHECK(synchronous_entry_);
-  // We want to only be called in STATE_IO_PENDING so that if call to
-  // SimpleIndex::UpdateEntrySize() ends up triggering eviction and queuing
-  // Dooms it doesn't also run any queued operations.
-  CHECK_EQ(state_, STATE_IO_PENDING);
 
   last_used_ = entry_stat.last_used();
+  entry::EntryData data{.sizes = {},
+                        .sparse_size = entry_stat.sparse_data_size()};
   for (int i = 0; i < kSimpleEntryStreamCount; ++i) {
-    data_size_[i] = entry_stat.data_size(i);
+    data.sizes[i] = entry_stat.data_size(i);
   }
-  sparse_data_size_ = entry_stat.sparse_data_size();
-
-  SimpleBackendImpl* backend_ptr = backend_.get();
-  if (doom_state_ == DOOM_NONE && backend_ptr) {
-    backend_ptr->index()->UpdateEntrySize(entry_hash_, GetDiskUsage());
-  }
+  entry_state_->update_data(data);
+  UpdateIndexSize();
 }
 
-uint64_t SimpleEntryImpl::GetDiskUsage() const {
-  uint64_t file_size = 0;
-  for (int64_t data_size : data_size_) {
-    file_size += base::checked_cast<uint64_t>(
-        simple_util::GetFileSizeFromDataSize(key_->size(), data_size));
+SimpleEntryStat SimpleEntryImpl::MakeEntryStat(base::Time last_used) const {
+  const auto data = entry_state_->data();
+  return SimpleEntryStat(last_used, data.sizes, data.sparse_size);
+}
+
+void SimpleEntryImpl::UpdateIndexSize() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  DCHECK(synchronous_entry_);
+  // Updating the size can trigger eviction and queue more operations. Keep
+  // the queue paused until the entry's metadata has been fully updated.
+  CHECK_EQ(entry_state_->state(), entry::State::IoPending);
+  if (entry_state_->is_doomed() || !backend_) {
+    return;
   }
-  file_size += sparse_data_size_;
-  return file_size;
+
+  const auto data = entry_state_->data();
+  uint64_t file_size = 0;
+  for (int64_t size : data.sizes) {
+    file_size += base::checked_cast<uint64_t>(
+        simple_util::GetFileSizeFromDataSize(key_->size(), size));
+  }
+  backend_->index()->UpdateEntrySize(entry_hash_, file_size + data.sparse_size);
 }
 
 void SimpleEntryImpl::ReadFromBuffer(net::GrowableIOBuffer* in_buf,
@@ -1740,62 +1596,27 @@ void SimpleEntryImpl::ReadFromBuffer(net::GrowableIOBuffer* in_buf,
 
   out_buf->span().copy_prefix_from(
       in_buf->span().subspan(offset, base::checked_cast<size_t>(buf_len)));
-  UpdateDataFromEntryStat(
-      SimpleEntryStat(base::Time::Now(), data_size_, sparse_data_size_));
+  last_used_ = base::Time::Now();
+  UpdateIndexSize();
 }
 
 void SimpleEntryImpl::SetStream0Data(net::IOBuffer* buf,
-                                     int offset,
+                                     size_t offset,
                                      int buf_len,
-                                     bool truncate) {
-  // Currently, stream 0 is only used for HTTP headers, and always writes them
-  // with a single, truncating write. Detect these writes and record the size
-  // changes of the headers. Also, support writes to stream 0 that have
-  // different access patterns, as required by the API contract.
-  // All other clients of the Simple Cache are encouraged to use stream 1.
-
-  // stream 0 data size limitation is int32_t max.
-  CHECK_LE(GetDataSize(0), std::numeric_limits<int32_t>::max());
-  CHECK_LE(0, GetDataSize(0));
-  CHECK_LE(0, offset);
-  CHECK_LE(0, buf_len);
-  size_t u_offset = static_cast<size_t>(offset);
-
-  have_written_[0] = true;
-  size_t data_size = static_cast<size_t>(GetDataSize(0));
-  if (offset == 0 && truncate) {
-    stream_0_data_->SetCapacity(buf_len);
-    if (buf_len) {
-      stream_0_data_->span().copy_from(
-          buf->first(base::checked_cast<size_t>(buf_len)));
-    }
-    data_size_[0] = buf_len;
-  } else {
-    const size_t buffer_size =
-        truncate ? u_offset + buf_len : std::max(u_offset + buf_len, data_size);
-    stream_0_data_->SetCapacity(base::checked_cast<int>(buffer_size));
-    // If `stream_0_data_` was extended, the extension until offset needs to be
-    // zero-filled.
-    const size_t fill_size = u_offset <= data_size ? 0 : u_offset - data_size;
-    if (fill_size > 0) {
-      std::ranges::fill(stream_0_data_->span().subspan(data_size, fill_size),
-                        0);
-    }
-    if (buf) {
-      stream_0_data_->span().subspan(u_offset).copy_prefix_from(
-          buf->first(base::checked_cast<size_t>(buf_len)));
-    }
-    data_size_[0] = buffer_size;
+                                     const entry::WritePlan& plan) {
+  const size_t old_size = base::checked_cast<size_t>(plan.old_data.sizes[0]);
+  stream_0_data_->SetCapacity(base::checked_cast<int>(plan.new_size));
+  if (offset > old_size) {
+    std::ranges::fill(
+        stream_0_data_->span().subspan(old_size, offset - old_size), 0);
   }
-  RecordHeaderSize(cache_type_, data_size_[0]);
-  base::Time modification_time = base::Time::Now();
-
-  // Reset checksum; SimpleSynchronousEntry::Close will compute it for us,
-  // and do it off the source creation sequence.
-  crc32s_end_offset_[0] = 0;
-
-  UpdateDataFromEntryStat(
-      SimpleEntryStat(modification_time, data_size_, sparse_data_size_));
+  if (buf_len > 0) {
+    stream_0_data_->span().subspan(offset).copy_prefix_from(
+        buf->first(base::checked_cast<size_t>(buf_len)));
+  }
+  RecordHeaderSize(cache_type_, base::checked_cast<int>(plan.new_size));
+  last_used_ = base::Time::Now();
+  UpdateIndexSize();
 }
 
 }  // namespace disk_cache

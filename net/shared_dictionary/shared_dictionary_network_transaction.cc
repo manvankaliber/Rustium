@@ -10,6 +10,7 @@
 
 #include "base/base64.h"
 #include "base/byte_size.h"
+#include "base/containers/span.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
@@ -42,11 +43,18 @@
 #include "net/shared_dictionary/shared_dictionary_header_checker_source_stream.h"
 #include "net/shared_dictionary/shared_dictionary_isolation_key.h"
 #include "net/shared_dictionary/shared_dictionary_transaction_outcome.h"
+#include "net/shared_dictionary/shared_dictionary_transaction_policy.rs.h"
 #include "net/ssl/ssl_private_key.h"
 
 namespace net {
 
 namespace {
+
+namespace policy = shared_dictionary_transaction_policy;
+
+rust::Slice<const uint8_t> HeaderBytes(std::string_view value) {
+  return rust::Slice<const uint8_t>(base::as_byte_span(value));
+}
 
 // Convert the interface from HttpTransaction to SourceStream.
 class ProxyingSourceStream : public SourceStream {
@@ -99,16 +107,6 @@ class ProxyingSourceStream : public SourceStream {
   const NetLogWithSource net_log_;
 };
 
-void AddAcceptEncoding(HttpRequestHeaders* request_headers,
-                       std::string_view encoding_header) {
-  std::optional<std::string> accept_encoding =
-      request_headers->GetHeader(HttpRequestHeaders::kAcceptEncoding);
-  request_headers->SetHeader(
-      HttpRequestHeaders::kAcceptEncoding,
-      accept_encoding ? base::StrCat({*accept_encoding, ", ", encoding_header})
-                      : std::string(encoding_header));
-}
-
 }  // namespace
 
 SharedDictionaryNetworkTransaction::PendingReadTask::PendingReadTask(
@@ -123,7 +121,7 @@ SharedDictionaryNetworkTransaction::PendingReadTask::~PendingReadTask() =
 SharedDictionaryNetworkTransaction::SharedDictionaryNetworkTransaction(
     std::unique_ptr<HttpTransaction> network_transaction,
     bool enable_shared_zstd)
-    : enable_shared_zstd_(enable_shared_zstd),
+    : policy_(policy::new_transaction_policy(enable_shared_zstd)),
       network_transaction_(std::move(network_transaction)) {
   network_transaction_->SetConnectedCallback(
       base::BindRepeating(&SharedDictionaryNetworkTransaction::OnConnected,
@@ -147,7 +145,7 @@ int SharedDictionaryNetworkTransaction::Start(const HttpRequestInfo* request,
       SharedDictionaryIsolationKey::MaybeCreate(request->network_isolation_key,
                                                 request->frame_origin);
   shared_dictionary_getter_ = base::BindRepeating(request->dictionary_getter,
-                                                   isolation_key, request->url);
+                                                  isolation_key, request->url);
 
   // Safe to bind unretained `this` because the callback is owned by
   // `network_transaction_` which is owned by `this`.
@@ -159,24 +157,6 @@ int SharedDictionaryNetworkTransaction::Start(const HttpRequestInfo* request,
       base::BindOnce(&SharedDictionaryNetworkTransaction::OnStartCompleted,
                      base::Unretained(this), std::move(callback)),
       net_log);
-}
-
-SharedDictionaryNetworkTransaction::SharedDictionaryEncodingType
-SharedDictionaryNetworkTransaction::ParseSharedDictionaryEncodingType(
-    const HttpResponseHeaders& headers) {
-  std::optional<std::string> content_encoding =
-      headers.GetNormalizedHeader("Content-Encoding");
-  if (!content_encoding) {
-    return SharedDictionaryEncodingType::kNotUsed;
-  } else if (content_encoding ==
-             shared_dictionary::kSharedBrotliContentEncodingName) {
-    return SharedDictionaryEncodingType::kSharedBrotli;
-  } else if (enable_shared_zstd_ &&
-             content_encoding ==
-                 shared_dictionary::kSharedZstdContentEncodingName) {
-    return SharedDictionaryEncodingType::kSharedZstd;
-  }
-  return SharedDictionaryEncodingType::kNotUsed;
 }
 
 void SharedDictionaryNetworkTransaction::OnStartCompleted(
@@ -199,30 +179,38 @@ void SharedDictionaryNetworkTransaction::OnStartCompleted(
     return;
   }
 
-  shared_dictionary_encoding_type_ = ParseSharedDictionaryEncodingType(
-      *network_transaction_->GetResponseInfo()->headers);
+  const auto content_encoding =
+      network_transaction_->GetResponseInfo()->headers->GetNormalizedHeader(
+          "Content-Encoding");
+  const auto encoding = policy_->response_encoding(
+      HeaderBytes(content_encoding ? std::string_view(*content_encoding)
+                                   : std::string_view()));
+  static_assert(static_cast<int>(SharedDictionaryEncodingType::kNotUsed) ==
+                static_cast<int>(policy::Encoding::NotUsed));
+  static_assert(static_cast<int>(SharedDictionaryEncodingType::kSharedBrotli) ==
+                static_cast<int>(policy::Encoding::Brotli));
+  static_assert(static_cast<int>(SharedDictionaryEncodingType::kSharedZstd) ==
+                static_cast<int>(policy::Encoding::Zstd));
+  shared_dictionary_encoding_type_ =
+      static_cast<SharedDictionaryEncodingType>(encoding);
 
-  if (shared_dictionary_) {
-    // Log UMA for whether the server used the dictionary if one was advertised.
-    switch (shared_dictionary_encoding_type_) {
-      case SharedDictionaryEncodingType::kSharedBrotli:
-        base::UmaHistogramEnumeration(
-            "Net.SharedDictionary.Transaction.Outcome",
-            SharedDictionaryTransactionOutcome::kDictionaryUsedBrotli);
-        break;
-
-      case SharedDictionaryEncodingType::kSharedZstd:
-        base::UmaHistogramEnumeration(
-            "Net.SharedDictionary.Transaction.Outcome",
-            SharedDictionaryTransactionOutcome::kDictionaryUsedZstandard);
-        break;
-
-      case SharedDictionaryEncodingType::kNotUsed:
-        base::UmaHistogramEnumeration(
-            "Net.SharedDictionary.Transaction.Outcome",
-            SharedDictionaryTransactionOutcome::kDictionaryNotUsed);
-        break;
-    }
+  // Log UMA for whether the server used the dictionary if one was advertised.
+  switch (shared_dictionary_encoding_type_) {
+    case SharedDictionaryEncodingType::kSharedBrotli:
+      base::UmaHistogramEnumeration(
+          "Net.SharedDictionary.Transaction.Outcome",
+          SharedDictionaryTransactionOutcome::kDictionaryUsedBrotli);
+      break;
+    case SharedDictionaryEncodingType::kSharedZstd:
+      base::UmaHistogramEnumeration(
+          "Net.SharedDictionary.Transaction.Outcome",
+          SharedDictionaryTransactionOutcome::kDictionaryUsedZstandard);
+      break;
+    case SharedDictionaryEncodingType::kNotUsed:
+      base::UmaHistogramEnumeration(
+          "Net.SharedDictionary.Transaction.Outcome",
+          SharedDictionaryTransactionOutcome::kDictionaryNotUsed);
+      break;
   }
 
   if (shared_dictionary_encoding_type_ ==
@@ -267,15 +255,16 @@ void SharedDictionaryNetworkTransaction::ModifyRequestHeaders(
       base::StrCat({":", base::Base64Encode(shared_dictionary_->hash()), ":"});
   request_headers->SetHeader(shared_dictionary::kAvailableDictionaryHeaderName,
                              dictionary_hash_base64_);
-  if (enable_shared_zstd_) {
-    AddAcceptEncoding(
-        request_headers,
-        base::StrCat({shared_dictionary::kSharedBrotliContentEncodingName, ", ",
-                      shared_dictionary::kSharedZstdContentEncodingName}));
-  } else {
-    AddAcceptEncoding(request_headers,
-                      shared_dictionary::kSharedBrotliContentEncodingName);
-  }
+  const auto accept_encoding =
+      request_headers->GetHeader(HttpRequestHeaders::kAcceptEncoding);
+  const auto advertised_encoding = policy_->advertise_encodings(
+      HeaderBytes(accept_encoding ? std::string_view(*accept_encoding)
+                                  : std::string_view()),
+      accept_encoding.has_value());
+  request_headers->SetHeader(HttpRequestHeaders::kAcceptEncoding,
+                             std::string_view(reinterpret_cast<const char*>(
+                                                  advertised_encoding.data()),
+                                              advertised_encoding.size()));
 
   if (!shared_dictionary_->id().empty()) {
     std::optional<std::string> serialized_id =
@@ -286,8 +275,7 @@ void SharedDictionaryNetworkTransaction::ModifyRequestHeaders(
     }
   }
 
-  if (dictionary_status_ == DictionaryStatus::kNoDictionary) {
-    dictionary_status_ = DictionaryStatus::kReading;
+  if (policy_->begin_dictionary_read()) {
     auto split_callback = base::SplitOnceCallback(base::BindOnce(
         [](base::WeakPtr<SharedDictionaryNetworkTransaction> self,
            base::Time read_start_time, int result) {
@@ -322,13 +310,12 @@ void SharedDictionaryNetworkTransaction::OnReadSharedDictionary(
            request_destination_is_document_ ? "Document." : "Subresource.",
            succeeded ? "Success" : "Failure"}),
       base::Time::Now() - read_start_time);
-  if (!succeeded) {
-    dictionary_status_ = DictionaryStatus::kFailed;
-  } else {
-    dictionary_status_ = DictionaryStatus::kFinished;
+  const bool resume_read = policy_->finish_dictionary_read(succeeded);
+  if (succeeded) {
     CHECK(shared_dictionary_->data());
   }
-  if (pending_read_task_) {
+  if (resume_read) {
+    CHECK(pending_read_task_);
     auto task = std::move(pending_read_task_);
     auto split_callback = base::SplitOnceCallback(std::move(task->callback));
     int ret =
@@ -380,15 +367,15 @@ int SharedDictionaryNetworkTransaction::Read(IOBuffer* buf,
     return network_transaction_->Read(buf, buf_len, std::move(callback));
   }
 
-  switch (dictionary_status_) {
-    case DictionaryStatus::kNoDictionary:
+  switch (policy_->read_action()) {
+    case policy::ReadAction::Invalid:
       NOTREACHED();
-    case DictionaryStatus::kReading:
+    case policy::ReadAction::Defer:
       CHECK(!pending_read_task_);
       pending_read_task_ =
           std::make_unique<PendingReadTask>(buf, buf_len, std::move(callback));
       return ERR_IO_PENDING;
-    case DictionaryStatus::kFinished:
+    case policy::ReadAction::Decode:
       if (!shared_compression_stream_) {
         // Wrap the source `network_transaction_` with a
         // SharedDictionaryHeaderCheckerSourceStream to check the header
@@ -431,9 +418,10 @@ int SharedDictionaryNetworkTransaction::Read(IOBuffer* buf,
       }
       return shared_compression_stream_->Read(buf, buf_len,
                                               std::move(callback));
-    case DictionaryStatus::kFailed:
+    case policy::ReadAction::DictionaryLoadFailed:
       return ERR_DICTIONARY_LOAD_FAILED;
   }
+  NOTREACHED();
 }
 
 void SharedDictionaryNetworkTransaction::StopCaching() {

@@ -5,12 +5,13 @@
 #ifndef NET_DISK_CACHE_SIMPLE_SIMPLE_ENTRY_IMPL_H_
 #define NET_DISK_CACHE_SIMPLE_SIMPLE_ENTRY_IMPL_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
-#include <array>
 #include <memory>
 #include <optional>
 #include <string>
+#include <variant>
 
 #include "base/containers/queue.h"
 #include "base/files/file_path.h"
@@ -24,21 +25,18 @@
 #include "net/disk_cache/disk_cache.h"
 #include "net/disk_cache/simple/post_operation_waiter.h"
 #include "net/disk_cache/simple/simple_entry_format.h"
-#include "net/disk_cache/simple/simple_entry_operation.h"
+#include "net/disk_cache/simple/simple_entry_impl.rs.h"
+#include "net/disk_cache/simple/simple_histogram_enums.h"
 #include "net/disk_cache/simple/simple_synchronous_entry.h"
 #include "net/log/net_log_event_type.h"
 #include "net/log/net_log_with_source.h"
-
-namespace base {
-class TaskRunner;
-}
 
 namespace net {
 class GrowableIOBuffer;
 class IOBuffer;
 class NetLog;
 class PrioritizedTaskRunner;
-}
+}  // namespace net
 
 namespace disk_cache {
 
@@ -52,9 +50,11 @@ struct SimpleEntryCreationResults;
 // SimpleEntryImpl is the source task_runner interface to an entry in the very
 // simple disk cache. It proxies for the SimpleSynchronousEntry, which performs
 // IO on the worker thread.
-class NET_EXPORT_PRIVATE SimpleEntryImpl : public Entry,
-    public base::RefCounted<SimpleEntryImpl> {
+class NET_EXPORT_PRIVATE SimpleEntryImpl
+    : public Entry,
+      public base::RefCounted<SimpleEntryImpl> {
   friend class base::RefCounted<SimpleEntryImpl>;
+
  public:
   enum OperationsMode {
     NON_OPTIMISTIC_OPERATIONS,
@@ -156,36 +156,20 @@ class NET_EXPORT_PRIVATE SimpleEntryImpl : public Entry,
   class ScopedOperationRunner;
   friend class ScopedOperationRunner;
 
-  enum State {
-    // The state immediately after construction, but before |synchronous_entry_|
-    // has been assigned. This is the state at construction, and is one of the
-    // two states (along with failure) one can destruct an entry in.
-    STATE_UNINITIALIZED,
+  using PendingCallback = std::
+      variant<CompletionOnceCallback, EntryResultCallback, RangeResultCallback>;
 
-    // This entry is available for regular IO.
-    STATE_READY,
-
-    // IO is currently in flight, operations must wait for completion before
-    // launching.
-    STATE_IO_PENDING,
-
-    // A failure occurred in the current or previous operation. All operations
-    // after that must fail, until we receive a Close().
-    STATE_FAILURE,
+  // The Rust queue owns operation order and parameters. Keep the matching
+  // native resources alive through dispatch, including the entry itself.
+  struct PendingResources {
+    scoped_refptr<SimpleEntryImpl> entry;
+    scoped_refptr<net::IOBuffer> buffer;
+    PendingCallback callback;
   };
 
-  enum DoomState {
-    // No attempt to doom the entry has been made.
-    DOOM_NONE,
-
-    // We have moved ourselves to |entries_pending_doom_| and have queued an
-    // operation to actually update the disk, but haven't completed it yet.
-    DOOM_QUEUED,
-
-    // The disk has been updated. This corresponds to the state where we
-    // are in neither |entries_pending_doom_| nor |active_entries_|.
-    DOOM_COMPLETED,
-  };
+  void QueueOperation(net::simple_entry_impl::Operation operation,
+                      PendingCallback callback = CompletionOnceCallback(),
+                      net::IOBuffer* buffer = nullptr);
 
   ~SimpleEntryImpl() override;
 
@@ -195,12 +179,6 @@ class NET_EXPORT_PRIVATE SimpleEntryImpl : public Entry,
   // not expect).
   void PostClientCallback(CompletionOnceCallback callback, int result);
   void PostClientCallback(EntryResultCallback callback, EntryResult result);
-
-  // Clears entry state enough to prepare it for re-use. This will generally
-  // put it back into STATE_UNINITIALIZED, except if the entry is doomed and
-  // therefore disconnected from ownership of corresponding filename, in which
-  // case it will be put into STATE_FAILURE.
-  void ResetEntry();
 
   // Adjust ownership before return of this entry to a user of the API.
   // Increments the user count.
@@ -219,7 +197,7 @@ class NET_EXPORT_PRIVATE SimpleEntryImpl : public Entry,
   // SimpleSynchronousEntry has detected an error or because we are about to
   // be dooming it ourselves and want it to be tracked in
   // |entries_pending_doom_| instead.
-  void MarkAsDoomed(DoomState doom_state);
+  void RemoveFromBackend();
 
   // Runs the next operation in the queue, if any and if there is no other
   // operation running at the moment.
@@ -227,16 +205,13 @@ class NET_EXPORT_PRIVATE SimpleEntryImpl : public Entry,
   // the last reference.
   void RunNextOperationIfNeeded();
 
-  void OpenEntryInternal(SimpleEntryOperation::EntryResultState result_state,
-                         EntryResultCallback callback);
+  void OpenEntryInternal(EntryResultCallback callback);
 
-  void CreateEntryInternal(SimpleEntryOperation::EntryResultState result_state,
-                           EntryResultCallback callback);
+  void CreateEntryInternal(bool needs_callback, EntryResultCallback callback);
 
-  void OpenOrCreateEntryInternal(
-      OpenEntryIndexEnum index_state,
-      SimpleEntryOperation::EntryResultState result_state,
-      EntryResultCallback callback);
+  void OpenOrCreateEntryInternal(OpenEntryIndexEnum index_state,
+                                 bool needs_callback,
+                                 EntryResultCallback callback);
 
   void CloseInternal();
 
@@ -274,7 +249,7 @@ class NET_EXPORT_PRIVATE SimpleEntryImpl : public Entry,
   // OpenEntry(). If |in_results| is used to denote whether that was successful,
   // Posts either the produced entry or an error code to |completion_callback|.
   void CreationOperationComplete(
-      SimpleEntryOperation::EntryResultState result_state,
+      bool needs_callback,
       EntryResultCallback completion_callback,
       const base::TimeTicks& start_time,
       const base::Time index_last_used_time,
@@ -288,7 +263,7 @@ class NET_EXPORT_PRIVATE SimpleEntryImpl : public Entry,
       std::unique_ptr<SimpleEntryCloseResults> in_results);
 
   // Internal utility method used by other completion methods.
-  // Updaties state and dooms on errors.
+  // Updates state and dooms on errors.
   void UpdateStateAfterOperationComplete(const SimpleEntryStat& entry_stat,
                                          int result);
 
@@ -298,7 +273,7 @@ class NET_EXPORT_PRIVATE SimpleEntryImpl : public Entry,
                               const SimpleEntryStat& entry_stat,
                               int result);
 
-  // Called after an asynchronous read. Updates |crc32s_| if possible.
+  // Called after an asynchronous read. Updates the stream checksum if possible.
   void ReadOperationComplete(
       int stream_index,
       int64_t offset,
@@ -331,35 +306,29 @@ class NET_EXPORT_PRIVATE SimpleEntryImpl : public Entry,
 
   // Called after an asynchronous doom completes.
   void DoomOperationComplete(CompletionOnceCallback callback,
-                             State state_to_restore,
+                             net::simple_entry_impl::State state_to_restore,
                              int result);
 
-  // Called after completion of an operation, to either incoproprate file info
-  // received from I/O done on the worker pool, or to simply bump the
-  // timestamps. Updates the metadata both in |this| and in the index.
-  // Stream size information in particular may be important for following
-  // operations.
+  // Copies the worker's file sizes and timestamps back into the entry and
+  // updates the index.
   void UpdateDataFromEntryStat(const SimpleEntryStat& entry_stat);
 
-  uint64_t GetDiskUsage() const;
+  SimpleEntryStat MakeEntryStat(base::Time last_used) const;
+  void UpdateIndexSize();
 
-  // Completes a read from the stream data kept in memory, logging metrics
-  // and updating metadata. This assumes the caller has already range-checked
-  // offset and buf_len appropriately, and therefore always reads `buf_len`
-  // bytes.
+  // Reads from a stream kept in memory and updates its last-used time. This
+  // assumes the caller has already range-checked offset and buf_len
+  // appropriately, and therefore always reads `buf_len` bytes.
   void ReadFromBuffer(net::GrowableIOBuffer* in_buf,
                       size_t offset,
                       int buf_len,
                       net::IOBuffer* out_buf);
 
-  // Copies data from `buf` to the internal in-memory buffer for stream 0. If
-  // `truncate` is set to true, the target buffer will be truncated at `offset`
-  // + `buf_len` before being written.
-  // `offset` + `buf_len` must be smaller than int32_t max.
+  // Applies the stream 0 write plan to the native buffer.
   void SetStream0Data(net::IOBuffer* buf,
-                      int offset,
+                      size_t offset,
                       int buf_len,
-                      bool truncate);
+                      const net::simple_entry_impl::WritePlan& plan);
 
   // We want all async I/O on entries to complete before recycling the dir.
   scoped_refptr<BackendCleanupTracker> cleanup_tracker_;
@@ -377,57 +346,22 @@ class NET_EXPORT_PRIVATE SimpleEntryImpl : public Entry,
   const net::CacheType cache_type_;
   const base::FilePath path_;
   const uint64_t entry_hash_;
-  const bool use_optimistic_operations_;
   std::optional<std::string> key_;
 
-  // |last_used_|  and |data_size_| are copied from the
-  // synchronous entry at the completion of each item of asynchronous IO.
-  // TODO(clamy): Unify last_used_ with data in the index.
+  // Copied from the worker on I/O completion.
   base::Time last_used_;
-  std::array<int64_t, kSimpleEntryStreamCount> data_size_;
-  uint64_t sparse_data_size_ = 0;
-
-  // Number of times this object has been returned from Backend::OpenEntry() and
-  // Backend::CreateEntry() without subsequent Entry::Close() calls. Used to
-  // notify the backend when this entry not used by any callers.
-  int open_count_ = 0;
-
-  DoomState doom_state_ = DOOM_NONE;
-
-  enum {
-    CREATE_NORMAL,
-    CREATE_OPTIMISTIC_PENDING_DOOM,
-    CREATE_OPTIMISTIC_PENDING_DOOM_FOLLOWED_BY_DOOM,
-  } optimistic_create_pending_doom_state_ = CREATE_NORMAL;
-
-  State state_ = STATE_UNINITIALIZED;
-
-  // When possible, we compute a crc32, for the data in each entry as we read or
-  // write. For each stream, |crc32s_[index]| is the crc32 of that stream from
-  // [0 .. |crc32s_end_offset_|). If |crc32s_end_offset_[index] == 0| then the
-  // value of |crc32s_[index]| is undefined.
-  // Note at this can only be done in the current implementation in the case of
-  // a single entry reader that reads serially through the entire file.
-  // Extending this to multiple readers is possible, but isn't currently worth
-  // it; see http://crbug.com/488076#c3 for details.
-  std::array<int32_t, kSimpleEntryStreamCount> crc32s_end_offset_;
-  std::array<uint32_t, kSimpleEntryStreamCount> crc32s_;
-
-  // If |have_written_[index]| is true, we have written to the file that
-  // contains stream |index|.
-  std::array<bool, kSimpleEntryStreamCount> have_written_;
+  rust::Box<net::simple_entry_impl::EntryState> entry_state_;
 
   // The |synchronous_entry_| is the worker thread object that performs IO on
-  // entries. It's owned by this SimpleEntryImpl whenever |executing_operation_|
-  // is false (i.e. when an operation is not pending on the worker pool). When
-  // an operation is being executed no one owns the synchronous entry. Therefore
+  // entries. This SimpleEntryImpl owns it between worker operations. During an
+  // operation no one owns the synchronous entry. Therefore
   // SimpleEntryImpl should not be deleted while an operation is running as that
   // would leak the SimpleSynchronousEntry.
   raw_ptr<SimpleSynchronousEntry> synchronous_entry_ = nullptr;
 
   scoped_refptr<net::PrioritizedTaskRunner> prioritized_task_runner_;
 
-  base::queue<SimpleEntryOperation> pending_operations_;
+  base::queue<PendingResources> pending_resources_;
 
   net::NetLogWithSource net_log_;
 
