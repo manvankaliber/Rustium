@@ -281,6 +281,7 @@ TEST_F(SOCKS5ClientSocketTest, MalformedRepliesLogOffendingByte) {
     const auto events = net_log_observer_.GetEntriesWithType(test.event);
     ASSERT_EQ(1u, events.size());
     EXPECT_EQ(test.value, GetIntegerValueFromParams(events[0], test.param));
+    tcp_sock_ = nullptr;
     user_sock_.reset();
   }
 }
@@ -314,6 +315,7 @@ TEST_F(SOCKS5ClientSocketTest, ReplyLeavesTunnelPayloadUnread) {
     ASSERT_EQ(buffer->size(), user_sock_->Read(buffer.get(), buffer->size(),
                                               callback_.callback()));
     EXPECT_EQ(kPayload, base::as_string_view(buffer->span()));
+    tcp_sock_ = nullptr;
     user_sock_.reset();
   }
 }
