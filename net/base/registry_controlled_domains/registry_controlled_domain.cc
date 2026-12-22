@@ -45,19 +45,22 @@
 
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <ostream>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "base/check_op.h"
 #include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "base/metrics/histogram_macros.h"
 #include "base/no_destructor.h"
 #include "base/notreached.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/rand_util.h"
-#include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/synchronization/lock.h"
 #include "base/types/expected_macros.h"
@@ -65,6 +68,7 @@
 #include "net/base/lookup_string_in_fixed_set.h"
 #include "net/base/registry_controlled_domain_constants.h"
 #include "net/base/registry_controlled_domains/effective_tld_names-reversed-inc.cc"
+#include "net/base/registry_policy.rs.h"
 #include "net/base/url_util.h"
 #include "url/gurl.h"
 #include "url/origin.h"
@@ -175,78 +179,8 @@ struct RegistryResult {
   bool is_registry_identifier = false;
 };
 
-// This version assumes we already removed leading dots from host as well as the
-// last trailing dot if it had one. If the host is itself a registry identifier,
-// the returned `registry` will be empty and `is_registry_identifier` will be
-// true.
-RegistryResult GetRegistryInTrimmedHost(std::string_view host,
-                                        UnknownRegistryFilter unknown_filter,
-                                        PrivateRegistryFilter private_filter) {
-  const std::optional<SuffixMatch> match = LookupSuffixInReversedSet(
-      g_graph, private_filter == INCLUDE_PRIVATE_REGISTRIES, host);
-
-  // No rule found in the registry.
-  if (!match.has_value()) {
-    // If we allow unknown registries, return the last subcomponent.
-    if (unknown_filter == INCLUDE_UNKNOWN_REGISTRIES) {
-      const size_t last_dot = host.find_last_of('.');
-      if (last_dot != std::string_view::npos) {
-        return {host.substr(last_dot + 1), false};
-      }
-    }
-    return {"", false};
-  }
-
-  const size_t length = match->suffix.size();
-  CHECK_LE(length, host.size());
-
-  // Exception rules override wildcard rules when the domain is an exact
-  // match, but wildcards take precedence when there's a subdomain.
-  if (match->tags.Has(DomainRuleTag::kWildcard)) {
-    // If the complete host matches, then the host is the wildcard suffix, so
-    // return an empty registry and mark as registry identifier.
-    if (length == host.size()) {
-      return {"", true};
-    }
-
-    CHECK_LE(length + 2, host.size());
-    CHECK_EQ('.', host[host.size() - length - 1]);
-
-    const size_t preceding_dot =
-        host.find_last_of('.', host.size() - length - 2);
-
-    // If no preceding dot, then the host is the registry itself, so return
-    // an empty registry and mark as registry identifier.
-    if (preceding_dot == std::string_view::npos) {
-      return {"", true};
-    }
-
-    // Return suffix plus the wildcard subdomain label.
-    return {host.substr(preceding_dot + 1), false};
-  }
-
-  if (match->tags.Has(DomainRuleTag::kException)) {
-    const size_t first_dot = match->suffix.find('.');
-    // If there is no first dot, we had an exception rule with no dots (e.g.
-    // "!foo").  This would only be valid if we had a corresponding wildcard
-    // rule, which would have to be "*".  But we explicitly disallow that case,
-    // so this kind of rule is invalid.
-    // TODO(crbug.com/40406311): This assumes that all wildcard entries,
-    // such as *.foo.invalid, also have their parent, foo.invalid, as an entry
-    // on the PSL, which is why it returns the length of foo.invalid. This
-    // isn't entirely correct.
-    CHECK_NE(first_dot, std::string_view::npos)
-        << "Invalid exception rule. Suffix: '" << match->suffix << "'";
-    return {match->suffix.substr(first_dot + 1), false};
-  }
-
-  // If a complete match, then the host is the registry itself, so return an
-  // empty registry and mark as registry identifier.
-  if (length == host.size()) {
-    return {"", true};
-  }
-
-  return {match->suffix, false};
+rust::Slice<const uint8_t> HostBytes(std::string_view host) {
+  return base::SpanToRustSlice(base::as_byte_span(host));
 }
 
 std::optional<RegistryResult> GetRegistryImpl(
@@ -257,31 +191,30 @@ std::optional<RegistryResult> GetRegistryImpl(
     return std::nullopt;
   }
 
-  std::string_view trimmed_host = host;
-  // Skip leading dots.
-  if (const size_t host_check_begin = trimmed_host.find_first_not_of('.');
-      host_check_begin != std::string_view::npos) {
-    trimmed_host.remove_prefix(host_check_begin);
-  } else {
-    return RegistryResult{"", false};  // Host is only dots.
+  const auto trim = registry_policy::trim_host(HostBytes(host));
+  if (trim.begin == trim.end) {
+    return RegistryResult{"", false};
   }
 
-  // A single trailing dot isn't relevant in this determination, but does need
-  // to be included in the final returned registry.
-  if (trimmed_host.back() == '.') {
-    trimmed_host.remove_suffix(1);
-  }
+  const std::string_view trimmed_host =
+      host.substr(trim.begin, trim.end - trim.begin);
+  const auto match = LookupSuffixInReversedSet(
+      g_graph, private_filter == INCLUDE_PRIVATE_REGISTRIES, trimmed_host);
+  const registry_policy::SuffixRule rule{
+      .length = match ? match->suffix.size() : 0u,
+      .wildcard = match && match->tags.Has(DomainRuleTag::kWildcard),
+      .exception = match && match->tags.Has(DomainRuleTag::kException),
+  };
 
-  RegistryResult output =
-      GetRegistryInTrimmedHost(trimmed_host, unknown_filter, private_filter);
-
-  if (output.registry.empty()) {
-    return output;
-  }
-
-  // Include the trailing dot, if there was one.
-  output.registry = host.substr(output.registry.data() - host.data());
-  return output;
+  const auto boundary = registry_policy::registry_boundary(
+      HostBytes(trimmed_host), host.size() - trim.end, rule,
+      unknown_filter == INCLUDE_UNKNOWN_REGISTRIES);
+  return RegistryResult{
+      .registry = boundary.has_suffix ? host.substr(trim.begin + boundary.begin,
+                                                    boundary.length)
+                                      : std::string_view(""),
+      .is_registry_identifier = boundary.is_registry_identifier,
+  };
 }
 
 // DO NOT change the interface of this function without also updating the
@@ -313,25 +246,10 @@ std::string_view GetDomainAndRegistryImpl(
   if (registry_length == 0) {
     return std::string_view();  // No registry.
   }
-  // The "2" in this next line is 1 for the dot, plus a 1-char minimum preceding
-  // subcomponent length.
-  CHECK_GE(host.length(), 2u);
-  CHECK_LE(registry_length, host.length() - 2)
-      << "Host does not have at least one subcomponent before registry!";
-
-  // Move past the dot preceding the registry, and search for the next previous
-  // dot.  Return the host from after that dot, or the whole host when there is
-  // no dot.
-  const size_t dot = host.rfind('.', host.length() - registry_length - 2);
-  if (dot == std::string::npos) {
-    cache->Set(host, private_filter, 0u);
-    return host;
-  }
-
-  std::string_view result = host.substr(dot + 1);
-  cache->Set(host, private_filter, dot + 1);
-
-  return result;
+  const size_t offset =
+      registry_policy::domain_start(HostBytes(host), registry_length);
+  cache->Set(host, private_filter, offset);
+  return host.substr(offset);
 }
 
 // Same as GetDomainAndRegistry, but returns the domain and registry as a
@@ -454,7 +372,6 @@ std::optional<T> DoPermissiveGetHostRegistry(
     // order of the characters. Punycode can change the order of characters,
     // but it doesn't work across dots so this is safe.
 
-
     for (int current_try = static_cast<int>(mapping.original_end) - 1;
          current_try >= static_cast<int>(mapping.original_begin);
          current_try--) {
@@ -483,21 +400,20 @@ std::optional<T> DoPermissiveGetHostRegistry(
 bool SameDomainOrHost(std::string_view host1,
                       std::string_view host2,
                       PrivateRegistryFilter filter) {
-  // Quickly reject cases where either host is empty.
-  if (host1.empty() || host2.empty()) {
-    return false;
+  switch (registry_policy::compare_hosts(HostBytes(host1), HostBytes(host2))) {
+    case registry_policy::HostComparison::Different:
+      return false;
+    case registry_policy::HostComparison::Equal:
+      return true;
+    case registry_policy::HostComparison::CompareDomains:
+      const std::string_view domain1 =
+          GetDomainAndRegistryAsStringPiece(host1, filter);
+      return !domain1.empty() &&
+             registry_policy::same_domain(
+                 HostBytes(domain1),
+                 HostBytes(GetDomainAndRegistryAsStringPiece(host2, filter)));
   }
-
-  // Check for exact host matches, which is faster than looking up the domain
-  // and registry.
-  if (host1 == host2) {
-    return true;
-  }
-
-  // Check for a domain and registry match.
-  std::string_view domain1 = GetDomainAndRegistryAsStringPiece(host1, filter);
-  return !domain1.empty() &&
-         (domain1 == GetDomainAndRegistryAsStringPiece(host2, filter));
+  NOTREACHED();
 }
 
 }  // namespace

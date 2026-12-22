@@ -63,6 +63,14 @@ rust_static_library("ip_address_policy_rust") {
   visibility = [ ":registry_controlled_domains" ]
 }
 
+rust_static_library("registry_policy_rust") {
+  crate_root = "registry_policy.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":registry_controlled_domains" ]
+}
+
 rust_static_library("url_policy_rust") {
   crate_root = "url_policy.rs"
   sources = [ crate_root ]
@@ -100,6 +108,7 @@ source_set("registry_controlled_domains") {
     ":fixed_set_rust",
     ":host_port_rust_services",
     ":ip_address_policy_rust",
+    ":registry_policy_rust",
     ":url_policy_rust",
     "//base",
     "//net:parse_number_native_parser",

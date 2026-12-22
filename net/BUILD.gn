@@ -464,6 +464,14 @@ rust_static_library("stream_pool_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("http_server_properties_impl_rust") {
+  crate_root = "http/http_server_properties_impl.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2070,6 +2078,7 @@ component("net") {
     ":http_range_parser",
     ":http_request_headers_rust",
     ":http_response_info_rust",
+    ":http_server_properties_impl_rust",
     ":http_server_properties_manager_policy_rust",
     ":http_status_code_rust",
     ":http_vary_data_rust",
