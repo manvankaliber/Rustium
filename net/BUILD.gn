@@ -279,6 +279,19 @@ rust_static_library("transport_client_socket_pool_scheduling_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("websocket_assembly_rust") {
+  crate_root = "websockets/websocket_assembly.rs"
+  sources = [
+    "websockets/websocket_assembly.rs",
+    "websockets/websocket_frame_rust_core.rs",
+  ]
+  cxx_bindings = [ crate_root ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "websocket_assembly_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("websocket_negotiation_rust") {
   crate_root = "websockets/websocket_negotiation.rs"
   sources = [
@@ -1850,6 +1863,7 @@ component("net") {
     ":transport_client_socket_pool_idle_rust",
     ":retained_request_order_rust",
     ":transport_client_socket_pool_scheduling_rust",
+    ":websocket_assembly_rust",
     ":websocket_extension_rust",
     ":websocket_frame_rust",
     ":websocket_negotiation_rust",
