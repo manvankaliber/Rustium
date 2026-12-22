@@ -5,6 +5,7 @@
 #include "net/reporting/reporting_delivery_agent.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <map>
 #include <set>
 #include <string>
@@ -30,6 +31,7 @@
 #include "net/reporting/reporting_cache_observer.h"
 #include "net/reporting/reporting_context.h"
 #include "net/reporting/reporting_delegate.h"
+#include "net/reporting/reporting_delivery_agent.rs.h"
 #include "net/reporting/reporting_endpoint_manager.h"
 #include "net/reporting/reporting_report.h"
 #include "net/reporting/reporting_target_type.h"
@@ -44,7 +46,16 @@ namespace {
 
 using ReportList =
     std::vector<raw_ptr<const ReportingReport, VectorExperimental>>;
-std::string SerializeReports(const ReportList& reports, base::TimeTicks now) {
+namespace delivery_policy = reporting_delivery_agent;
+
+struct SerializedReports {
+  std::string json;
+  int max_depth = 0;
+};
+
+SerializedReports SerializeReports(const ReportList& reports,
+                                   base::TimeTicks now) {
+  SerializedReports serialized;
   base::ListValue reports_value;
   const bool can_exclude_report_with_large_body =
       base::FeatureList::IsEnabled(features::kExcludeLargeBodyReports);
@@ -53,17 +64,13 @@ std::string SerializeReports(const ReportList& reports, base::TimeTicks now) {
   base::UmaHistogramCounts100("Net.Reporting.ReportsCount", reports.size());
 
   for (const ReportingReport* report : reports) {
-    // If the size of report->body is less than max_body_size_bytes, include it
-    // in the JSON. The body can be of media type, which may result in a large
-    // size. Therefore, excluding the body part can help reduce the JSON size
-    // without affecting eviction.
-
-    // Calculate memory usage and conditionally include the body.
-    const size_t body_size = report->body.EstimateMemoryUsage();
+    const auto decision = delivery_policy::consider_report(
+        report->body.EstimateMemoryUsage(), can_exclude_report_with_large_body,
+        max_body_size_bytes, report->depth, serialized.max_depth);
+    serialized.max_depth = decision.max_depth;
     base::UmaHistogramMemoryKB("Net.Reporting.ReportBodySize",
-                               body_size / 1024);
-    // If the body size is greater than the max allowed size, skip object.
-    if (can_exclude_report_with_large_body && body_size > max_body_size_bytes) {
+                               decision.body_size_kb);
+    if (!decision.include) {
       continue;
     }
 
@@ -82,13 +89,10 @@ std::string SerializeReports(const ReportList& reports, base::TimeTicks now) {
                               reports_value.size());
   base::UmaHistogramMemoryKB("Net.Reporting.ReportTotalSize",
                              reports_value.EstimateMemoryUsage() / 1024);
-  if (reports_value.empty()) {
-    return std::string();
+  if (!reports_value.empty()) {
+    CHECK(base::JSONWriter::Write(reports_value, &serialized.json));
   }
-  std::string json_out;
-  bool json_written = base::JSONWriter::Write(reports_value, &json_out);
-  CHECK(json_written);
-  return json_out;
+  return serialized;
 }
 
 bool CompareReportGroupKeys(const ReportingReport* lhs,
@@ -279,8 +283,9 @@ class ReportingDeliveryAgentImpl : public ReportingDeliveryAgent,
     DCHECK(!reporting_source.is_empty());
     ReportList reports =
         cache()->GetReportsToDeliverForSource(reporting_source);
-    if (reports.empty())
+    if (reports.empty()) {
       return;
+    }
     DoSendReports(std::move(reports), /*is_source_flush=*/true);
   }
 
@@ -314,8 +319,9 @@ class ReportingDeliveryAgentImpl : public ReportingDeliveryAgent,
 
   void SendReports() {
     ReportList reports = cache()->GetReportsToDeliver();
-    if (reports.empty())
+    if (reports.empty()) {
       return;
+    }
     DoSendReports(std::move(reports), /*is_source_flush=*/false);
   }
 
@@ -343,38 +349,42 @@ class ReportingDeliveryAgentImpl : public ReportingDeliveryAgent,
     // Sort by group key
     std::sort(reports.begin(), reports.end(), &CompareReportGroupKeys);
 
-    // Iterate over "buckets" of reports with the same group key.
-    for (auto bucket_it = reports.begin(); bucket_it != reports.end();) {
-      auto bucket_start = bucket_it;
-      // Set the iterator to the beginning of the next group bucket.
-      bucket_it = std::upper_bound(bucket_it, reports.end(), *bucket_it,
-                                   &CompareReportGroupKeys);
+    // Group boundaries use Chromium's native group-key ordering.
+    std::vector<uint8_t> starts_group(reports.size());
+    auto previous_key = reports.front()->GetGroupKey();
+    for (size_t index = 1; index < reports.size(); ++index) {
+      auto key = reports[index]->GetGroupKey();
+      starts_group[index] = previous_key < key;
+      previous_key = std::move(key);
+    }
 
-      // Skip this group if we don't have origin permissions for this origin.
-      const ReportingEndpointGroupKey& report_group_key =
-          (*bucket_start)->GetGroupKey();
-      // If the origin is nullopt, this should be an enterprise target.
+    const auto buckets = delivery_policy::report_buckets(
+        rust::Slice<const uint8_t>(starts_group.data(), starts_group.size()));
+    for (const auto& bucket : buckets) {
+      const auto bucket_start = reports.cbegin() + bucket.begin;
+      const auto bucket_end = reports.cbegin() + bucket.end;
+      const auto report_group_key = (*bucket_start)->GetGroupKey();
       if (!report_group_key.origin.has_value()) {
         DCHECK_EQ(ReportingTargetType::kEnterprise,
                   report_group_key.target_type);
-      } else if (!allowed_report_origins.contains(
-                     report_group_key.origin.value())) {
-        continue;
       }
 
-      // Postpone delivery for this group if there is already a pending upload
-      // for it. We don't allow multiple concurrent uploads for the same group;
-      // queued reports will be sent when the pending upload completes or on the
-      // next timer tick.
-      if (pending_groups_.contains(report_group_key)) {
-        // If an explicit source flush (`SendReportsForSource`) was requested
-        // while an upload for this group is already in flight, record the
-        // source so `OnUploadComplete` immediately drains the remaining queued
-        // reports instead of dropping them back to the periodic timer.
-        if (is_source_flush && report_group_key.reporting_source.has_value()) {
+      const bool origin_allowed =
+          !report_group_key.origin ||
+          allowed_report_origins.contains(*report_group_key.origin);
+      const bool pending =
+          origin_allowed && pending_groups_.contains(report_group_key);
+      switch (delivery_policy::group_action(
+          origin_allowed, pending, is_source_flush,
+          report_group_key.reporting_source.has_value())) {
+        case delivery_policy::GroupAction::Skip:
+          continue;
+        case delivery_policy::GroupAction::DeferSourceFlush:
+          // Retry this source when its in-flight upload completes.
           pending_source_flushes_.insert(*report_group_key.reporting_source);
-        }
-        continue;
+          continue;
+        case delivery_policy::GroupAction::FindEndpoint:
+          break;
       }
 
       // Find an endpoint to deliver these reports to.
@@ -382,8 +392,9 @@ class ReportingDeliveryAgentImpl : public ReportingDeliveryAgent,
           endpoint_manager_->FindEndpointForDelivery(report_group_key);
       // TODO(chlily): Remove reports for which there are no valid delivery
       // endpoints.
-      if (!endpoint)
+      if (!endpoint) {
         continue;
+      }
 
       pending_groups_.insert(report_group_key);
 
@@ -408,11 +419,11 @@ class ReportingDeliveryAgentImpl : public ReportingDeliveryAgent,
       switch (target.target_type) {
         case ReportingTargetType::kDeveloper:
           delivery_it->second->AddDeveloperReports(endpoint, bucket_start,
-                                                   bucket_it);
+                                                   bucket_end);
           break;
         case ReportingTargetType::kEnterprise:
           delivery_it->second->AddEnterpriseReports(endpoint, bucket_start,
-                                                    bucket_it);
+                                                    bucket_end);
           break;
       }
     }
@@ -427,21 +438,16 @@ class ReportingDeliveryAgentImpl : public ReportingDeliveryAgent,
       const Delivery::Target& target = target_and_delivery.first;
       std::unique_ptr<Delivery>& delivery = target_and_delivery.second;
 
-      int max_depth = 0;
       for (const ReportingReport* report : delivery->reports()) {
         undelivered_reports.erase(report);
-        max_depth = std::max(report->depth, max_depth);
       }
 
-      std::string upload_data =
+      auto serialized =
           SerializeReports(delivery->reports(), tick_clock().NowTicks());
-
-      // The uploader_data received from the SerializedReports method can result
-      // in an empty string if the body of all reports exceeds the allowed size.
-      // To handle this scenario, we are marking those deliverables as completed
-      // since they are meant to be skipped. Consequently, the subsequent steps
-      // in the execution process will also be skipped.
-      if (upload_data.empty()) {
+      const auto action = delivery_policy::upload_action(
+          serialized.json.empty(), target.reporting_source.has_value());
+      if (action == delivery_policy::UploadAction::CompleteLocally) {
+        // A delivery whose reports were all filtered still completes.
         base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
             FROM_HERE,
             base::BindOnce(&ReportingDeliveryAgentImpl::OnUploadComplete,
@@ -450,11 +456,10 @@ class ReportingDeliveryAgentImpl : public ReportingDeliveryAgent,
         continue;
       }
 
-      // TODO: Calculate actual max depth.
       uploader()->StartUpload(
           target.origin, target.endpoint_url, target.isolation_info,
-          upload_data, max_depth,
-          /*eligible_for_credentials=*/target.reporting_source.has_value(),
+          serialized.json, serialized.max_depth,
+          action == delivery_policy::UploadAction::UploadWithCredentials,
           base::BindOnce(&ReportingDeliveryAgentImpl::OnUploadComplete,
                          weak_factory_.GetWeakPtr(), std::move(delivery)));
     }
@@ -465,7 +470,12 @@ class ReportingDeliveryAgentImpl : public ReportingDeliveryAgent,
 
   void OnUploadComplete(std::unique_ptr<Delivery> delivery,
                         ReportingUploader::Outcome outcome) {
-    bool success = outcome == ReportingUploader::Outcome::SUCCESS;
+    using Outcome = ReportingUploader::Outcome;
+    static_assert(static_cast<uint8_t>(Outcome::SUCCESS) == 0);
+    static_assert(static_cast<uint8_t>(Outcome::REMOVE_ENDPOINT) == 1);
+    const auto disposition =
+        delivery_policy::upload_disposition(static_cast<uint8_t>(outcome));
+    const bool success = disposition.success;
     delivery->ProcessOutcome(cache(), success);
 
     endpoint_manager_->InformOfEndpointRequest(
@@ -477,8 +487,9 @@ class ReportingDeliveryAgentImpl : public ReportingDeliveryAgent,
     // connection, then the change in configuration will be detectable on a NAK2
     // connection.
     // TODO(rodneyding): Handle Remove endpoint for Reporting-Endpoints header.
-    if (outcome == ReportingUploader::Outcome::REMOVE_ENDPOINT)
+    if (disposition.remove_endpoint) {
       cache()->RemoveEndpointsForUrl(delivery->endpoint_url());
+    }
 
     // Extract `reporting_source` tokens before `ClearReportsPending()`, which
     // destroys delivered reports in the cache, and re-invoke

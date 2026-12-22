@@ -491,6 +491,30 @@ rust_static_library("disk_index_policy_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("reporting_delivery_agent_rust") {
+  crate_root = "reporting/reporting_delivery_agent.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("reporting_endpoint_manager_rust") {
+  crate_root = "reporting/reporting_endpoint_manager.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("reporting_header_parser_rust") {
+  crate_root = "reporting/reporting_header_parser.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2124,6 +2148,9 @@ component("net") {
     ":quality_parameters_rust",
     ":redirect_policy_rust",
     ":referrer_policy_parser",
+    ":reporting_delivery_agent_rust",
+    ":reporting_endpoint_manager_rust",
+    ":reporting_header_parser_rust",
     ":request_http_job_rust",
     ":request_lifecycle_rust",
     ":socks_handshake_rust",
