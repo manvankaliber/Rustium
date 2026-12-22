@@ -17,6 +17,7 @@
 
 #include "base/check_op.h"
 #include "base/compiler_specific.h"
+#include "base/containers/span_rust.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_split.h"
@@ -30,8 +31,10 @@
 #include "net/base/mime_util.h"
 #include "net/base/parse_number.h"
 #include "net/base/url_util.h"
+#include "net/http/http_framing.rs.h"
 #include "net/http/http_range_ffi.h"
 #include "net/http/http_response_headers.h"
+#include "net/http/response_parse.rs.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
 #include "url/gurl.h"
 
@@ -268,142 +271,44 @@ std::string HttpUtil::TimeFormatHTTP(base::Time time) {
 
 namespace {
 
-// A header string containing any of the following fields will cause
-// an error. The list comes from the fetch standard.
-const char* const kForbiddenHeaderFields[] = {
-    "accept-charset",
-    "accept-encoding",
-    "access-control-request-headers",
-    "access-control-request-method",
-    "connection",
-    "content-length",
-    "cookie",
-    "cookie2",
-    "date",
-    "dnt",
-    "expect",
-    "host",
-    "keep-alive",
-    "origin",
-    "referer",
-    "set-cookie",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-    // TODO(mmenke): This is no longer banned, but still here due to issues
-    // mentioned in https://crbug.com/571722.
-    "user-agent",
-    "via",
-};
+rust::Slice<const uint8_t> HeaderBytes(std::string_view input) {
+  return base::SpanToRustSlice(base::as_byte_span(input));
+}
 
-// A header string containing any of the following fields with a forbidden
-// method name in the value will cause an error. The list comes from the fetch
-// standard.
-const char* const kForbiddenHeaderFieldsWithForbiddenMethod[] = {
-    "x-http-method",
-    "x-http-method-override",
-    "x-method-override",
-};
+std::string HeaderString(const rust::Vec<uint8_t>& bytes) {
+  return std::string(bytes.begin(), bytes.end());
+}
 
-// The forbidden method names that is defined in the fetch standard, and used
-// to check the kForbiddenHeaderFileWithForbiddenMethod above.
-const char* const kForbiddenMethods[] = {
-    "connect",
-    "trace",
-    "track",
-};
+bool IsQuote(char c) {
+  return c == '"';
+}
 
 }  // namespace
 
-// static
 bool HttpUtil::IsMethodSafe(std::string_view method) {
-  return method == "GET" || method == "HEAD" || method == "OPTIONS" ||
-         method == "TRACE";
+  return http_framing::is_safe_method(HeaderBytes(method));
 }
 
-// static
 bool HttpUtil::IsMethodIdempotent(std::string_view method) {
-  return IsMethodSafe(method) || method == "PUT" || method == "DELETE";
+  return http_framing::is_idempotent(HeaderBytes(method));
 }
 
-// static
 bool HttpUtil::IsSafeHeader(std::string_view name, std::string_view value) {
-  if (base::StartsWith(name, "proxy-", base::CompareCase::INSENSITIVE_ASCII) ||
-      base::StartsWith(name, "sec-", base::CompareCase::INSENSITIVE_ASCII)) {
-    return false;
-  }
-
-  for (const char* field : kForbiddenHeaderFields) {
-    if (base::EqualsCaseInsensitiveASCII(name, field)) {
-      return false;
-    }
-  }
-
-  bool is_forbidden_header_fields_with_forbidden_method = false;
-  for (const char* field : kForbiddenHeaderFieldsWithForbiddenMethod) {
-    if (base::EqualsCaseInsensitiveASCII(name, field)) {
-      is_forbidden_header_fields_with_forbidden_method = true;
-      break;
-    }
-  }
-  if (is_forbidden_header_fields_with_forbidden_method) {
-    ValuesIterator method_iterator(value, ',');
-    while (method_iterator.GetNext()) {
-      std::string_view method = method_iterator.value();
-      for (const char* forbidden_method : kForbiddenMethods) {
-        if (base::EqualsCaseInsensitiveASCII(method, forbidden_method)) {
-          return false;
-        }
-      }
-    }
-  }
-  return true;
+  return http_framing::is_safe_header(HeaderBytes(name), HeaderBytes(value));
 }
 
-// static
 bool HttpUtil::IsValidHeaderName(std::string_view name) {
-  // Check whether the header name is RFC 2616-compliant.
-  return HttpUtil::IsToken(name);
+  return IsToken(name);
 }
 
-// static
 bool HttpUtil::IsValidHeaderValue(std::string_view value) {
-  // Just a sanity check: disallow NUL, CR and LF.
-  for (char c : value) {
-    if (c == '\0' || c == '\r' || c == '\n') {
-      return false;
-    }
-  }
-  return true;
+  return http_framing::valid_value(HeaderBytes(value));
 }
 
-// static
 bool HttpUtil::IsNonCoalescingHeader(std::string_view name) {
-  // NOTE: "set-cookie2" headers do not support expires attributes, so we don't
-  // have to list them here.
-  // As of 2023, using FlatSet here actually makes the lookup slower, and
-  // unordered_set is even slower than that.
-  static constexpr std::string_view kNonCoalescingHeaders[] = {
-      "date", "expires", "last-modified",
-      "location",  // See bug 1050541 for details
-      "retry-after", "set-cookie",
-      // The format of auth-challenges mixes both space separated tokens and
-      // comma separated properties, so coalescing on comma won't work.
-      "www-authenticate", "proxy-authenticate",
-      // STS specifies that UAs must not process any STS headers after the first
-      // one.
-      "strict-transport-security"};
-
-  for (std::string_view header : kNonCoalescingHeaders) {
-    if (base::EqualsCaseInsensitiveASCII(name, header)) {
-      return true;
-    }
-  }
-  return false;
+  return response_parse::is_non_coalescing(HeaderBytes(name));
 }
 
-// static
 void HttpUtil::TrimLWS(std::string::const_iterator* begin,
                        std::string::const_iterator* end) {
   TrimLWSImplementation(begin, end);
@@ -433,299 +338,54 @@ void HttpUtil::TrimLWS(std::string_view string,
 }
 
 bool HttpUtil::IsTokenChar(char c) {
-  // See RFC 7230 Sec 3.2.6.
-  static constexpr std::array<uint32_t, 8> kIsTokenCharMask = [] {
-    std::array<uint32_t, 8> mask = {};
-    for (int i = 0; i < 256; ++i) {
-      if (!(i >= 0x7F || i <= 0x20 || i == '(' || i == ')' || i == '<' ||
-            i == '>' || i == '@' || i == ',' || i == ';' || i == ':' ||
-            i == '\\' || i == '"' || i == '/' || i == '[' || i == ']' ||
-            i == '?' || i == '=' || i == '{' || i == '}')) {
-        mask[i >> 5] |= (uint32_t{1} << (i & 31));
-      }
-    }
-    return mask;
-  }();
-  uint8_t index = static_cast<uint8_t>(c);
-  return (kIsTokenCharMask[index >> 5] >> (index & 31)) & 1;
+  return response_parse::is_token_byte(static_cast<uint8_t>(c));
 }
 
-// See RFC 7230 Sec 3.2.6 for the definition of |token|.
 bool HttpUtil::IsToken(std::string_view string) {
-  if (string.empty()) {
-    return false;
-  }
-  for (char c : string) {
-    if (!IsTokenChar(c)) {
-      return false;
-    }
-  }
-  return true;
+  return http_framing::is_token(HeaderBytes(string), false);
 }
 
-// See RFC 5987 Sec 3.2.1 for the definition of |parmname|.
 bool HttpUtil::IsParmName(std::string_view str) {
-  if (str.empty()) {
-    return false;
-  }
-  for (char c : str) {
-    if (!IsTokenChar(c) || c == '*' || c == '\'' || c == '%') {
-      return false;
-    }
-  }
-  return true;
+  return http_framing::is_token(HeaderBytes(str), true);
 }
 
-namespace {
-
-bool IsQuote(char c) {
-  return c == '"';
-}
-
-bool UnquoteImpl(std::string_view str, bool strict_quotes, std::string* out) {
-  if (str.empty()) {
-    return false;
-  }
-
-  // Nothing to unquote.
-  if (!IsQuote(str[0])) {
-    return false;
-  }
-
-  // No terminal quote mark.
-  if (str.size() < 2 || str.front() != str.back()) {
-    return false;
-  }
-
-  // Strip quotemarks
-  str.remove_prefix(1);
-  str.remove_suffix(1);
-
-  // Unescape quoted-pair (defined in RFC 2616 section 2.2)
-  bool prev_escape = false;
-  std::string unescaped;
-  for (char c : str) {
-    if (c == '\\' && !prev_escape) {
-      prev_escape = true;
-      continue;
-    }
-    if (strict_quotes && !prev_escape && IsQuote(c)) {
-      return false;
-    }
-    prev_escape = false;
-    unescaped.push_back(c);
-  }
-
-  // Terminal quote is escaped.
-  if (strict_quotes && prev_escape) {
-    return false;
-  }
-
-  *out = std::move(unescaped);
-  return true;
-}
-
-}  // anonymous namespace
-
-// static
 std::string HttpUtil::Unquote(std::string_view str) {
-  std::string result;
-  if (!UnquoteImpl(str, false, &result)) {
-    return std::string(str);
-  }
-
-  return result;
+  const auto decoded = http_framing::unquote(HeaderBytes(str), false);
+  return decoded.valid ? HeaderString(decoded.bytes) : std::string(str);
 }
 
-// static
 bool HttpUtil::StrictUnquote(std::string_view str, std::string* out) {
-  return UnquoteImpl(str, true, out);
+  const auto decoded = http_framing::unquote(HeaderBytes(str), true);
+  if (!decoded.valid) {
+    return false;
+  }
+  *out = HeaderString(decoded.bytes);
+  return true;
 }
 
-// static
 std::string HttpUtil::Quote(std::string_view str) {
-  std::string escaped;
-  escaped.reserve(2 + str.size());
-
-  // Esape any backslashes or quotemarks within the string, and
-  // then surround with quotes.
-  escaped.push_back('"');
-  for (char c : str) {
-    if (c == '"' || c == '\\') {
-      escaped.push_back('\\');
-    }
-    escaped.push_back(c);
-  }
-  escaped.push_back('"');
-  return escaped;
+  return HeaderString(http_framing::quote(HeaderBytes(str)));
 }
 
-// Find the "http" substring in a status line. This allows for
-// some slop at the start. If the "http" string could not be found
-// then returns std::string::npos.
-// static
 size_t HttpUtil::LocateStartOfStatusLine(base::span<const uint8_t> buf) {
-  const size_t slop = 4;
-  const size_t http_len = 4;
-
-  if (buf.size() >= http_len) {
-    size_t i_max = std::min(buf.size() - http_len, slop);
-    for (size_t i = 0; i <= i_max; ++i) {
-      if (base::EqualsCaseInsensitiveASCII(
-              base::as_string_view(buf.subspan(i, http_len)), "http")) {
-        return i;
-      }
-    }
-  }
-  return std::string::npos;  // Not found
-}
-
-static size_t LocateEndOfHeadersHelper(base::span<const uint8_t> buf,
-                                       size_t i,
-                                       bool accept_empty_header_list) {
-  char last_c = '\0';
-  bool was_lf = false;
-  if (accept_empty_header_list) {
-    // Normally two line breaks signal the end of a header list. An empty header
-    // list ends with a single line break at the start of the buffer.
-    last_c = '\n';
-    was_lf = true;
-  }
-
-  for (; i < buf.size(); ++i) {
-    char c = buf[i];
-    if (c == '\n') {
-      if (was_lf) {
-        return i + 1;
-      }
-      was_lf = true;
-    } else if (c != '\r' || last_c != '\n') {
-      was_lf = false;
-    }
-    last_c = c;
-  }
-  return std::string::npos;
+  return http_framing::status_start(base::SpanToRustSlice(buf));
 }
 
 size_t HttpUtil::LocateEndOfAdditionalHeaders(base::span<const uint8_t> buf,
                                               size_t i) {
-  return LocateEndOfHeadersHelper(buf, i, true);
+  return http_framing::find_header_end(base::SpanToRustSlice(buf), i, true);
 }
 
 size_t HttpUtil::LocateEndOfHeaders(base::span<const uint8_t> buf, size_t i) {
-  return LocateEndOfHeadersHelper(buf, i, false);
-}
-
-// In order for a line to be continuable, it must specify a
-// non-blank header-name. Line continuations are specifically for
-// header values -- do not allow headers names to span lines.
-static bool IsLineSegmentContinuable(std::string_view line) {
-  if (line.empty()) {
-    return false;
-  }
-
-  size_t colon = line.find(':');
-  if (colon == std::string_view::npos) {
-    return false;
-  }
-
-  std::string_view name = line.substr(0, colon);
-
-  // Name can't be empty.
-  if (name.empty()) {
-    return false;
-  }
-
-  // Can't start with LWS (this would imply the segment is a continuation)
-  if (HttpUtil::IsLWS(name[0])) {
-    return false;
-  }
-
-  return true;
-}
-
-// Helper used by AssembleRawHeaders, to find the end of the status line.
-static size_t FindStatusLineEnd(std::string_view str) {
-  size_t i = str.find_first_of("\r\n");
-  if (i == std::string_view::npos) {
-    return str.size();
-  }
-  return i;
-}
-
-// Helper used by AssembleRawHeaders, to skip past leading LWS.
-static std::string_view RemoveLeadingNonLWS(std::string_view str) {
-  for (size_t i = 0; i < str.size(); i++) {
-    if (!HttpUtil::IsLWS(str[i])) {
-      return str.substr(i);
-    }
-  }
-  return std::string_view();  // Remove everything.
+  return http_framing::find_header_end(base::SpanToRustSlice(buf), i, false);
 }
 
 std::string HttpUtil::AssembleRawHeaders(std::string_view input) {
-  std::string raw_headers;
-  raw_headers.reserve(input.size());
-
-  // Skip any leading slop, since the consumers of this output
-  // (HttpResponseHeaders) don't deal with it.
-  size_t status_begin_offset =
-      LocateStartOfStatusLine(base::as_byte_span(input));
-  if (status_begin_offset != std::string::npos) {
-    input.remove_prefix(status_begin_offset);
-  }
-
-  // Copy the status line.
-  size_t status_line_end = FindStatusLineEnd(input);
-  raw_headers.append(input.data(), status_line_end);
-  input.remove_prefix(status_line_end);
-
-  // After the status line, every subsequent line is a header line segment.
-  // Should a segment start with LWS, it is a continuation of the previous
-  // line's field-value.
-
-  // TODO(ericroman): is this too permissive? (delimits on [\r\n]+)
-  base::StringViewTokenizer lines(input, "\r\n");
-
-  // This variable is true when the previous line was continuable.
-  bool prev_line_continuable = false;
-
-  while (lines.GetNext()) {
-    std::string_view line = lines.token();
-
-    if (prev_line_continuable && IsLWS(line[0])) {
-      // Join continuation; reduce the leading LWS to a single SP.
-      base::StrAppend(&raw_headers, {" ", RemoveLeadingNonLWS(line)});
-    } else {
-      // Terminate the previous line and copy the raw data to output.
-      base::StrAppend(&raw_headers, {"\n", line});
-
-      // Check if the current line can be continued.
-      prev_line_continuable = IsLineSegmentContinuable(line);
-    }
-  }
-
-  raw_headers.append("\n\n", 2);
-
-  // Use '\0' as the canonical line terminator. If the input already contained
-  // any embeded '\0' characters we will strip them first to avoid interpreting
-  // them as line breaks.
-  std::erase(raw_headers, '\0');
-
-  std::replace(raw_headers.begin(), raw_headers.end(), '\n', '\0');
-
-  return raw_headers;
+  return HeaderString(http_framing::assemble_headers(HeaderBytes(input)));
 }
 
 std::string HttpUtil::ConvertHeadersBackToHTTPResponse(const std::string& str) {
-  std::string disassembled_headers;
-  base::StringTokenizer tokenizer(str, std::string(1, '\0'));
-  while (tokenizer.GetNext()) {
-    base::StrAppend(&disassembled_headers, {tokenizer.token_piece(), "\r\n"});
-  }
-  disassembled_headers.append("\r\n");
-
-  return disassembled_headers;
+  return HeaderString(http_framing::wire_headers(HeaderBytes(str)));
 }
 
 std::string HttpUtil::ExpandLanguageList(std::string_view language_prefs) {

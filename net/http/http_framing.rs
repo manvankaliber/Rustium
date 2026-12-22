@@ -2,6 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+mod response_cache;
+mod response_parse;
+
 #[cxx::bridge(namespace = "net::http_framing")]
 mod ffi {
     struct HeaderBoundary {
@@ -53,7 +56,24 @@ mod ffi {
         encoded_size: usize,
     }
 
+    #[derive(Default)]
+    struct Decoded {
+        valid: bool,
+        bytes: Vec<u8>,
+    }
+
     extern "Rust" {
+        fn is_safe_method(method: &[u8]) -> bool;
+        fn is_idempotent(method: &[u8]) -> bool;
+        fn is_safe_header(name: &[u8], value: &[u8]) -> bool;
+        fn valid_value(value: &[u8]) -> bool;
+        fn is_token(input: &[u8], parameter: bool) -> bool;
+        fn quote(value: &[u8]) -> Vec<u8>;
+        fn unquote(value: &[u8], strict: bool) -> Decoded;
+        fn status_start(input: &[u8]) -> usize;
+        fn find_header_end(buf: &[u8], start: usize, allow_empty: bool) -> usize;
+        fn assemble_headers(input: &[u8]) -> Vec<u8>;
+        fn wire_headers(input: &[u8]) -> Vec<u8>;
         fn find_header_boundary(
             buf: &[u8],
             new_bytes: usize,
@@ -113,20 +133,193 @@ const NOT_FOUND: usize = usize::MAX;
 const STATUS_PREFIX: &[u8] = b"http";
 const MAX_STATUS_SLOP: usize = 4;
 
+fn is_safe_method(method: &[u8]) -> bool {
+    matches!(method, b"GET" | b"HEAD" | b"OPTIONS" | b"TRACE")
+}
+
+fn is_idempotent(method: &[u8]) -> bool {
+    is_safe_method(method) || matches!(method, b"PUT" | b"DELETE")
+}
+
+fn lws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t')
+}
+
+fn forbidden_method(mut value: &[u8]) -> bool {
+    while value.first().is_some_and(|&b| lws(b)) {
+        value = &value[1..];
+    }
+    while value.last().is_some_and(|&b| lws(b)) {
+        value = &value[..value.len() - 1];
+    }
+    value.eq_ignore_ascii_case(b"connect")
+        || value.eq_ignore_ascii_case(b"trace")
+        || value.eq_ignore_ascii_case(b"track")
+}
+
+fn is_safe_header(name: &[u8], value: &[u8]) -> bool {
+    // Fetch's forbidden request headers, including the historical user-agent
+    // restriction (crbug.com/571722).
+    const BLOCKED: &[&[u8]] = &[
+        b"accept-charset",
+        b"accept-encoding",
+        b"access-control-request-headers",
+        b"access-control-request-method",
+        b"connection",
+        b"content-length",
+        b"cookie",
+        b"cookie2",
+        b"date",
+        b"dnt",
+        b"expect",
+        b"host",
+        b"keep-alive",
+        b"origin",
+        b"referer",
+        b"set-cookie",
+        b"te",
+        b"trailer",
+        b"transfer-encoding",
+        b"upgrade",
+        b"user-agent",
+        b"via",
+    ];
+    if name.get(..6).is_some_and(|s| s.eq_ignore_ascii_case(b"proxy-"))
+        || name.get(..4).is_some_and(|s| s.eq_ignore_ascii_case(b"sec-"))
+        || BLOCKED.iter().any(|field| field.eq_ignore_ascii_case(name))
+    {
+        return false;
+    }
+    if !name.eq_ignore_ascii_case(b"x-http-method")
+        && !name.eq_ignore_ascii_case(b"x-http-method-override")
+        && !name.eq_ignore_ascii_case(b"x-method-override")
+    {
+        return true;
+    }
+
+    // Only unquoted commas separate values. Keep quotes in the token.
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut start = 0;
+    for (i, &byte) in value.iter().enumerate() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b',' if !quoted => {
+                if forbidden_method(&value[start..i]) {
+                    return false;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    !forbidden_method(&value[start..])
+}
+
+fn valid_value(value: &[u8]) -> bool {
+    !value.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n'))
+}
+
+fn is_token(input: &[u8], parameter: bool) -> bool {
+    !input.is_empty()
+        && input.iter().all(|&b| {
+            response_parse::is_token_byte(b) && !(parameter && matches!(b, b'*' | b'\'' | b'%'))
+        })
+}
+
+fn quote(value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len() + 2);
+    out.push(b'"');
+    for &byte in value {
+        if matches!(byte, b'\\' | b'"') {
+            out.push(b'\\');
+        }
+        out.push(byte);
+    }
+    out.push(b'"');
+    out
+}
+
+fn unquote(value: &[u8], strict: bool) -> ffi::Decoded {
+    let [b'"', inner @ .., b'"'] = value else { return Default::default() };
+    let mut bytes = Vec::with_capacity(inner.len());
+    let mut escaped = false;
+    for &byte in inner {
+        if !escaped && byte == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if strict && !escaped && byte == b'"' {
+            return Default::default();
+        }
+        bytes.push(byte);
+        escaped = false;
+    }
+    if strict && escaped {
+        return Default::default();
+    }
+    ffi::Decoded { valid: true, bytes }
+}
+
+fn status_start(input: &[u8]) -> usize {
+    input
+        .windows(STATUS_PREFIX.len())
+        .take(MAX_STATUS_SLOP + 1)
+        .position(|bytes| bytes.eq_ignore_ascii_case(STATUS_PREFIX))
+        .unwrap_or(NOT_FOUND)
+}
+
+fn assemble_headers(input: &[u8]) -> Vec<u8> {
+    let input = input.get(status_start(input)..).unwrap_or(input);
+    let mut lines = input.split(|&b| matches!(b, b'\r' | b'\n'));
+    let mut raw = Vec::with_capacity(input.len() + 2);
+    raw.extend_from_slice(lines.next().unwrap_or_default());
+    let mut continuable = false;
+    for line in lines.filter(|line| !line.is_empty()) {
+        if continuable && lws(line[0]) {
+            raw.push(b' ');
+            let start = line.iter().position(|&b| !lws(b)).unwrap_or(line.len());
+            raw.extend_from_slice(&line[start..]);
+        } else {
+            // A continuation can only follow a nonempty header name.
+            continuable = !lws(line[0]) && line[0] != b':' && line.contains(&b':');
+            raw.push(b'\n');
+            raw.extend_from_slice(line);
+        }
+    }
+    raw.extend_from_slice(b"\n\n");
+    // Discard input NULs before converting the real line separators.
+    raw.retain(|&b| b != 0);
+    for byte in &mut raw {
+        if *byte == b'\n' {
+            *byte = 0;
+        }
+    }
+    raw
+}
+
+fn wire_headers(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() + 2);
+    for line in input.split(|&b| b == 0).filter(|line| !line.is_empty()) {
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
 fn find_header_boundary(buf: &[u8], new_bytes: usize, mut status_start: usize) -> HeaderBoundary {
     if status_start == NOT_FOUND {
-        status_start = buf
-            .windows(STATUS_PREFIX.len())
-            .take(MAX_STATUS_SLOP + 1)
-            .position(|bytes| bytes.eq_ignore_ascii_case(STATUS_PREFIX))
-            .unwrap_or(NOT_FOUND);
+        status_start = self::status_start(buf);
     }
 
     let header_end = if status_start != NOT_FOUND {
         // A delimiter can overlap at most three bytes of the previous read.
         // Rescan that suffix to keep one-byte reads linear in the header size.
         let lower_bound = buf.len().saturating_sub(new_bytes).saturating_sub(3);
-        find_header_end(buf, status_start.max(lower_bound))
+        find_header_end(buf, status_start.max(lower_bound), false)
     } else if buf.len() >= MAX_STATUS_SLOP + STATUS_PREFIX.len() {
         0 // The entire buffer is a candidate HTTP/0.9 body.
     } else {
@@ -136,9 +329,9 @@ fn find_header_boundary(buf: &[u8], new_bytes: usize, mut status_start: usize) -
     HeaderBoundary { status_start, header_end }
 }
 
-fn find_header_end(buf: &[u8], start: usize) -> usize {
-    let mut previous = 0;
-    let mut saw_lf = false;
+fn find_header_end(buf: &[u8], start: usize, allow_empty: bool) -> usize {
+    let mut previous = if allow_empty { b'\n' } else { 0 };
+    let mut saw_lf = allow_empty;
     for (offset, &byte) in buf.iter().enumerate().skip(start) {
         match byte {
             b'\n' if saw_lf => return offset + 1,
