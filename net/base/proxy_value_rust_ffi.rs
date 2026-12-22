@@ -1,6 +1,8 @@
 // Copyright 2026 The Chromium Authors
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
+#[path = "../proxy_resolution/proxy_list.rs"]
+mod proxy_list;
 mod proxy_value_rust_core;
 use proxy_value_rust_core as core;
 

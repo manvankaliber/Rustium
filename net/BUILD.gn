@@ -6699,8 +6699,12 @@ rust_static_library("proxy_value_rust") {
   sources = [
     "base/proxy_value_rust_core.rs",
     "base/proxy_value_rust_ffi.rs",
+    "proxy_resolution/proxy_list.rs",
   ]
-  cxx_bindings = [ "base/proxy_value_rust_ffi.rs" ]
+  cxx_bindings = [
+    "base/proxy_value_rust_ffi.rs",
+    "proxy_resolution/proxy_list.rs",
+  ]
   allow_unsafe = true  # Generated CXX only; authored policy forbids unsafe.
   deps = [
     ":host_port_policy_core",
