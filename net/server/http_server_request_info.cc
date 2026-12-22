@@ -6,6 +6,7 @@
 
 #include "base/check_op.h"
 #include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "base/strings/string_util.h"
 #include "net/server/server_request.rs.h"
 
@@ -35,8 +36,8 @@ bool HttpServerRequestInfo::HasHeaderValue(
   DCHECK_EQ(base::ToLowerASCII(header_value), header_value);
   const std::string complete_value = GetHeaderValue(header_name);
   return server_request::has_header_value(
-      rust::Slice<const uint8_t>(base::as_byte_span(complete_value)),
-      rust::Slice<const uint8_t>(base::as_byte_span(header_value)));
+      base::SpanToRustSlice(base::as_byte_span(complete_value)),
+      base::SpanToRustSlice(base::as_byte_span(header_value)));
 }
 
 }  // namespace net

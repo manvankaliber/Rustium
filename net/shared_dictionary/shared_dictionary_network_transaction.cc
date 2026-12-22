@@ -11,6 +11,7 @@
 #include "base/base64.h"
 #include "base/byte_size.h"
 #include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
@@ -53,7 +54,7 @@ namespace {
 namespace policy = shared_dictionary_transaction_policy;
 
 rust::Slice<const uint8_t> HeaderBytes(std::string_view value) {
-  return rust::Slice<const uint8_t>(base::as_byte_span(value));
+  return base::SpanToRustSlice(base::as_byte_span(value));
 }
 
 // Convert the interface from HttpTransaction to SourceStream.

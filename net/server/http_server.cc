@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "base/compiler_specific.h"
+#include "base/containers/span_rust.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/logging.h"
@@ -71,7 +72,7 @@ void PopulateRequest(const server_request::ParsedRequest& parsed,
     if (!inserted) {
       // ParseHeaders also accepts an existing request with populated headers.
       const auto merged = server_request::join_header_values(
-          rust::Slice<const uint8_t>(base::as_byte_span(it->second)),
+          base::SpanToRustSlice(base::as_byte_span(it->second)),
           rust::Slice<const uint8_t>(header.value));
       it->second = HeaderBytes(merged);
     }

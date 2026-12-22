@@ -10,6 +10,7 @@
 #include "base/check.h"
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "net/http/http_request_headers.h"
 #include "net/server/server_request.rs.h"
 
@@ -18,7 +19,7 @@ namespace net {
 namespace {
 
 rust::Slice<const uint8_t> Bytes(std::string_view value) {
-  return rust::Slice<const uint8_t>(base::as_byte_span(value));
+  return base::SpanToRustSlice(base::as_byte_span(value));
 }
 
 std::string_view View(const rust::Vec<uint8_t>& bytes) {
