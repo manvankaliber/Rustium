@@ -639,6 +639,22 @@ rust_static_library("origin_pattern_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("file_net_log_state_rust") {
+  crate_root = "log/file_net_log_state.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("websocket_connection_rust") {
+  crate_root = "websockets/websocket_connection.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2231,6 +2247,7 @@ component("net") {
     ":disk_index_policy_rust",
     ":disk_simple_index_rust",
     ":factory_job_policy_rust",
+    ":file_net_log_state_rust",
     ":gzip_header_parser",
     ":header_coalescer_rust",
     ":host_mapping_rust",
@@ -2304,6 +2321,7 @@ component("net") {
     ":web_socket_server_frames_rust",
     ":websocket_assembly_rust",
     ":websocket_compression_rust",
+    ":websocket_connection_rust",
     ":websocket_extension_rust",
     ":websocket_frame_rust",
     ":websocket_negotiation_rust",
