@@ -515,6 +515,14 @@ rust_static_library("reporting_header_parser_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("no_vary_search_cache_rust") {
+  crate_root = "http/no_vary_search_cache.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2134,6 +2142,7 @@ component("net") {
     ":net_diagnostics_debug_formatting_rust",
     ":net_error_rust",
     ":net_log_values_rust",
+    ":no_vary_search_cache_rust",
     ":no_vary_search_rust",
     ":pac_decider_rust",
     ":parsed_cookie_rust",

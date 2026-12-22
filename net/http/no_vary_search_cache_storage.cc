@@ -6,17 +6,17 @@
 
 #include <stdint.h>
 
-#include <algorithm>
 #include <string>
-#include <type_traits>
 #include <utility>
 
 #include "base/check.h"
 #include "base/check_op.h"
+#include "base/containers/span_rust.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/metrics/histogram_macros.h"
+#include "base/notreached.h"
 #include "base/numerics/byte_conversions.h"
 #include "base/pickle.h"
 #include "base/sequence_checker.h"
@@ -32,6 +32,7 @@
 #include "net/base/pickle_traits.h"
 #include "net/http/http_no_vary_search_data.h"
 #include "net/http/no_vary_search_cache.h"
+#include "net/http/no_vary_search_cache.rs.h"
 #include "net/http/no_vary_search_cache_storage_file_operations.h"
 
 namespace net {
@@ -39,6 +40,7 @@ namespace net {
 namespace {
 
 using FileOperations = NoVarySearchCacheStorageFileOperations;
+namespace policy = no_vary_search_cache;
 
 // Efficiently creates an HttpNoVarySearchData object whose contents don't
 // matter because it is going to be overwritten anyway.
@@ -73,11 +75,8 @@ size_t PersistCache(FileOperations* operations,
                                                                 : 0;
 }
 
-// Do not modify this enum without changing kJournalMagicNumber.
-enum class JournalEntryType : uint32_t {
-  kInsert = 0,
-  kErase = 1,
-};
+static_assert(static_cast<uint32_t>(policy::JournalKind::kInsert) == 0);
+static_assert(static_cast<uint32_t>(policy::JournalKind::kErase) == 1);
 
 enum class JournalCreateResult {
   kSuccess,
@@ -106,33 +105,6 @@ CreateJournal(FileOperations* operations) {
 }
 
 }  // namespace
-
-// Make JournalEntryType serializable.
-template <>
-struct PickleTraits<JournalEntryType> {
-  static void Serialize(base::Pickle& pickle, const JournalEntryType& value) {
-    WriteToPickle(pickle, std::to_underlying(value));
-  }
-
-  static std::optional<JournalEntryType> Deserialize(
-      base::PickleIterator& iter) {
-    auto underlying =
-        ReadValueFromPickle<std::underlying_type_t<JournalEntryType>>(iter);
-    if (!underlying) {
-      return std::nullopt;
-    }
-    JournalEntryType value = static_cast<JournalEntryType>(underlying.value());
-    if (value != JournalEntryType::kInsert &&
-        value != JournalEntryType::kErase) {
-      return std::nullopt;
-    }
-    return value;
-  }
-
-  static size_t PickleSize(const JournalEntryType& value) {
-    return EstimatePickleSize(std::to_underlying(value));
-  }
-};
 
 // Performs journalling operations on the background sequence on behalf of
 // NoVarySearchCacheStorage. Is created, destroyed, and called exclusively on
@@ -175,13 +147,9 @@ class NoVarySearchCacheStorage::Journaller final {
     // our own length field to be able to read it back reliably. It's better to
     // do a single write to increase the chance that it will succeed or fail
     // atomically, so pre-assemble the output.
-    std::vector<uint8_t> assembled;
-    assembled.reserve(sizeof(uint32_t) + pickle.size());
-    const auto size_as_bytes =
-        base::U32ToLittleEndian(base::checked_cast<uint32_t>(pickle.size()));
-    assembled.insert(assembled.end(), size_as_bytes.begin(),
-                     size_as_bytes.end());
-    assembled.insert(assembled.end(), pickle.begin(), pickle.end());
+    const auto record =
+        policy::frame_record(base::SpanToRustSlice(pickle.AsBytes()));
+    const base::span<const uint8_t> assembled(record);
 
     if (!writer_->Write(assembled)) {
       base::UmaHistogramBoolean("HttpCache.NoVarySearch.JournalAppendError",
@@ -190,7 +158,8 @@ class NoVarySearchCacheStorage::Journaller final {
       return;
     }
     size_ += assembled.size();
-    if (size_ > std::max(snapshot_size_, kMinimumAutoSnapshotSize)) {
+    if (policy::should_snapshot(size_, snapshot_size_,
+                                kMinimumAutoSnapshotSize)) {
       MaybeRequestSnapshot();
     }
   }
@@ -340,11 +309,6 @@ class NoVarySearchCacheStorage::Loader final {
   };
   // LINT.ThenChange(//tools/metrics/histograms/metadata/net/enums.xml:NoVarySearchCacheStorageLoadResult)
 
-  struct ReplayJournalResult {
-    size_t replayed_journal_entries = 0u;
-    bool had_error = false;
-  };
-
   Loader(std::unique_ptr<FileOperations> operations,
          base::WeakPtr<NoVarySearchCacheStorage> storage_ptr,
          scoped_refptr<base::SequencedTaskRunner> parent_sequence,
@@ -375,14 +339,19 @@ class NoVarySearchCacheStorage::Loader final {
         std::move(maybe_load_result.value());
     static constexpr size_t kMagicNumberSize = sizeof(kSnapshotMagicNumber);
     snapshot_size_ = snapshot_contents.size();
-    if (snapshot_size_ < kMagicNumberSize) {
-      return StartFromScratch(Result::kSnapshotFileTooSmall);
+    switch (policy::file_header(base::SpanToRustSlice(snapshot_contents),
+                                kSnapshotMagicNumber, false)) {
+      case policy::FileHeader::kTooShort:
+        return StartFromScratch(Result::kSnapshotFileTooSmall);
+      case policy::FileHeader::kBadMagic:
+        return StartFromScratch(Result::kBadSnapshotMagicNumber);
+      case policy::FileHeader::kStale:
+        NOTREACHED();
+      case policy::FileHeader::kValid:
+        break;
     }
-    auto [snapshot_magic_number, snapshot_pickle] =
-        base::span(snapshot_contents).split_at<kMagicNumberSize>();
-    if (base::U32FromBigEndian(snapshot_magic_number) != kSnapshotMagicNumber) {
-      return StartFromScratch(Result::kBadSnapshotMagicNumber);
-    }
+    const auto snapshot_pickle =
+        base::span(snapshot_contents).subspan(kMagicNumberSize);
 
     base::PickleIterator pickle =
         base::PickleIterator::WithData(snapshot_pickle);
@@ -403,31 +372,35 @@ class NoVarySearchCacheStorage::Loader final {
     }
     auto [journal_contents, journal_last_modified] =
         std::move(journal_load_result.value());
-    if (journal_last_modified < snapshot_last_modified) {
-      // This can happen if the previous run was interrupted during rewriting
-      // the cache.
-      return StartJournal(Result::kJournalTooOld);
+    const auto journal_header = policy::file_header(
+        base::SpanToRustSlice(journal_contents), kJournalMagicNumber,
+        journal_last_modified < snapshot_last_modified);
+    switch (journal_header) {
+      case policy::FileHeader::kStale:
+        return StartJournal(Result::kJournalTooOld);
+      case policy::FileHeader::kTooShort:
+        return StartJournal(Result::kJournalTooSmall);
+      case policy::FileHeader::kBadMagic:
+        return StartJournal(Result::kBadJournalMagicNumber);
+      case policy::FileHeader::kValid:
+        break;
     }
-    if (journal_contents.size() < kMagicNumberSize) {
-      return StartJournal(Result::kJournalTooSmall);
-    }
-    auto [journal_magic_number, journal_pickles] =
-        base::span(journal_contents).split_at<kMagicNumberSize>();
-    if (base::U32FromBigEndian(journal_magic_number) != kJournalMagicNumber) {
-      return StartJournal(Result::kBadJournalMagicNumber);
-    }
+    const auto journal_pickles =
+        base::span(journal_contents).subspan(kMagicNumberSize);
     if (journal_pickles.empty()) {
       return StartJournal(Result::kSuccess);
     }
-    auto [replayed_journal_entries, had_error] = ReplayJournal(journal_pickles);
-    if (replayed_journal_entries == 0u) {
-      return StartJournal(had_error ? Result::kCorruptJournal
-                                    : Result::kSuccess);
+    switch (ReplayJournal(journal_pickles)) {
+      case policy::Recovery::kStartJournal:
+        return StartJournal(Result::kSuccess);
+      case policy::Recovery::kCorruptJournal:
+        return StartJournal(Result::kCorruptJournal);
+      case policy::Recovery::kWriteSnapshot:
+        return WriteCache(Result::kSuccess);
+      case policy::Recovery::kCorruptJournalEntry:
+        return WriteCache(Result::kCorruptJournalEntry);
     }
-    // Now that we've replayed the journal into `cache`, write a new snapshot
-    // of it to disk along with a fresh empty journal.
-    return WriteCache(had_error ? Result::kCorruptJournalEntry
-                                : Result::kSuccess);
+    NOTREACHED();
   }
 
   // Creates an empty cache and journal file. Used when we couldn't load a
@@ -437,78 +410,53 @@ class NoVarySearchCacheStorage::Loader final {
     return WriteCache(result);
   }
 
-  // Deserializes base::Pickle objects representing cache mutations from
-  // `pickles` and applies them to `cache`. Each base::Pickle is preceded by a
-  // 32-bit length field. Continues until it encounters the end of `pickles` or
-  // an error.
-  ReplayJournalResult ReplayJournal(base::span<const uint8_t> pickles) {
-    size_t replayed_journal_entries = 0u;
+  // Replay only the valid prefix. Rust locates and classifies batches of
+  // records, and Chromium's Pickle traits decode their typed fields.
+  policy::Recovery ReplayJournal(base::span<const uint8_t> pickles) {
+    size_t replayed = 0;
     bool had_error = false;
-
     while (!pickles.empty() && !had_error) {
-      if (pickles.size() < sizeof(uint32_t)) {
-        had_error = true;
-        break;
-      }
-      const auto size_as_bytes = pickles.take_first<sizeof(uint32_t)>();
-      const uint32_t size = base::U32FromLittleEndian(size_as_bytes);
-      if (pickles.size() < size) {
-        had_error = true;
-        break;
-      }
-      const auto pickle_span = pickles.take_first(size);
-      base::PickleIterator iter = base::PickleIterator::WithData(pickle_span);
-      if (iter.ReachedEnd()) {
-        // The Pickle header was invalid.
-        had_error = true;
-        break;
-      }
-      auto maybe_type = ReadValueFromPickle<JournalEntryType>(iter);
-      if (!maybe_type) {
-        had_error = true;
-        break;
-      }
-      switch (maybe_type.value()) {
-        case JournalEntryType::kInsert: {
-          std::string partition_key;
-          std::string base_url;
-          auto nvs_data = CreateHttpNoVarySearchData();
-          std::optional<std::string> query;
-          base::Time update_time;
-          if (!ReadPickleInto(iter, partition_key, base_url, nvs_data, query,
-                              update_time) ||
-              !iter.ReachedEnd()) {
-            had_error = true;
-            break;
-          }
-          cache_->ReplayInsert(std::move(partition_key), std::move(base_url),
-                               std::move(nvs_data), std::move(query),
-                               update_time);
-          ++replayed_journal_entries;
+      const auto batch = policy::journal_batch(base::SpanToRustSlice(pickles));
+      for (const auto& frame : batch.frames) {
+        if (!ReplayEntry(pickles.subspan(frame.offset, frame.size),
+                         frame.kind)) {
+          had_error = true;
           break;
         }
-
-        case JournalEntryType::kErase: {
-          std::string partition_key;
-          std::string base_url;
-          auto nvs_data = CreateHttpNoVarySearchData();
-          std::optional<std::string> query;
-          if (!ReadPickleInto(iter, partition_key, base_url, nvs_data, query) ||
-              !iter.ReachedEnd()) {
-            had_error = true;
-            break;
-          }
-          cache_->ReplayErase(partition_key, base_url, nvs_data, query);
-          ++replayed_journal_entries;
-          break;
-        }
+        ++replayed;
       }
+      had_error |= batch.malformed;
+      pickles = pickles.subspan(batch.consumed);
     }
     base::UmaHistogramCounts100000(
-        "HttpCache.NoVarySearch.ReplayedJournalEntries",
-        replayed_journal_entries);
+        "HttpCache.NoVarySearch.ReplayedJournalEntries", replayed);
+    return policy::recovery_after_replay(replayed, had_error);
+  }
 
-    return {replayed_journal_entries, had_error};
+  bool ReplayEntry(base::span<const uint8_t> bytes, policy::JournalKind kind) {
+    auto iter = base::PickleIterator::WithData(bytes);
+    std::string partition_key;
+    std::string base_url;
+    auto nvs_data = CreateHttpNoVarySearchData();
+    std::optional<std::string> query;
+    if (!iter.SkipBytes(sizeof(uint32_t)) ||
+        !ReadPickleInto(iter, partition_key, base_url, nvs_data, query)) {
+      return false;
+    }
+    if (kind == policy::JournalKind::kInsert) {
+      base::Time update_time;
+      if (!ReadPickleInto(iter, update_time) || !iter.ReachedEnd()) {
+        return false;
+      }
+      cache_->ReplayInsert(std::move(partition_key), std::move(base_url),
+                           std::move(nvs_data), std::move(query), update_time);
+    } else {
+      if (!iter.ReachedEnd()) {
+        return false;
+      }
+      cache_->ReplayErase(partition_key, base_url, nvs_data, query);
+    }
+    return true;
   }
 
   // Creates or replaces the snapshot.baf file with a new snapshot created by
@@ -653,8 +601,8 @@ void NoVarySearchCacheStorage::OnInsert(const std::string& partition_key,
                                         const std::optional<std::string>& query,
                                         base::Time update_time) {
   base::Pickle pickle;
-  WriteToPickle(pickle, JournalEntryType::kInsert, partition_key, base_url,
-                nvs_data, query, update_time);
+  WriteToPickle(pickle, static_cast<uint32_t>(policy::JournalKind::kInsert),
+                partition_key, base_url, nvs_data, query, update_time);
   AppendToJournal(std::move(pickle));
 }
 
@@ -664,8 +612,8 @@ void NoVarySearchCacheStorage::OnErase(
     const HttpNoVarySearchData& nvs_data,
     const std::optional<std::string>& query) {
   base::Pickle pickle;
-  WriteToPickle(pickle, JournalEntryType::kErase, partition_key, base_url,
-                nvs_data, query);
+  WriteToPickle(pickle, static_cast<uint32_t>(policy::JournalKind::kErase),
+                partition_key, base_url, nvs_data, query);
   AppendToJournal(std::move(pickle));
 }
 
