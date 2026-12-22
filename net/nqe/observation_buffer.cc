@@ -4,14 +4,13 @@
 
 #include "net/nqe/observation_buffer.h"
 
-#include <float.h>
-
 #include <algorithm>
-#include <utility>
+#include <vector>
 
 #include "base/time/default_tick_clock.h"
 #include "base/time/time.h"
 #include "net/nqe/network_quality_estimator_params.h"
+#include "net/nqe/quality_observations.rs.h"
 #include "net/nqe/weighted_observation.h"
 
 namespace net::nqe::internal {
@@ -45,19 +44,6 @@ ObservationBuffer::ObservationBuffer(const ObservationBuffer& other)
 
 ObservationBuffer::~ObservationBuffer() = default;
 
-void ObservationBuffer::AddObservationOutOfOrder(
-    const Observation& observation) {
-  // Find the first observation with a timestamp strictly greater than
-  // `observation.timestamp()`. This maintains the invariant that observations
-  // are stored in non-decreasing order of their timestamps.
-  auto it =
-      std::upper_bound(observations_.begin(), observations_.end(), observation,
-                       [](const Observation& a, const Observation& b) {
-                         return a.timestamp() < b.timestamp();
-                       });
-  observations_.insert(it, observation);
-}
-
 std::optional<Observation> ObservationBuffer::AddObservation(
     const Observation& observation) {
   DCHECK_LE(observations_.size(), params_->observation_buffer_size());
@@ -66,23 +52,36 @@ std::optional<Observation> ObservationBuffer::AddObservation(
          (observation.signal_strength() >= 0 &&
           observation.signal_strength() <= 4));
 
-  std::optional<Observation> evicted_observation;
+  const auto timestamp_us = [](const Observation& sample) {
+    return sample.timestamp().since_origin().InMicroseconds();
+  };
+  const size_t size = observations_.size();
+  const int64_t timestamp = timestamp_us(observation);
+  const auto plan = quality_observations::plan_insertion(
+      size, Capacity(), timestamp,
+      size == 0 ? 0 : timestamp_us(observations_.front()),
+      size == 0 ? 0 : timestamp_us(observations_.back()));
+  if (plan.action == quality_observations::InsertionAction::Reject) {
+    return observation;
+  }
 
-  if (observations_.size() == params_->observation_buffer_size()) {
-    // If the buffer is full and the new observation is older than the oldest
-    // existing observation, then the new observation is effectively evicted.
-    if (observation.timestamp() < observations_.front().timestamp()) {
-      return observation;
-    }
+  std::optional<Observation> evicted_observation;
+  if (plan.evict_front) {
     evicted_observation = observations_.front();
     observations_.pop_front();
   }
 
-  if (observations_.empty() ||
-      observation.timestamp() >= observations_.back().timestamp()) {
+  if (plan.action == quality_observations::InsertionAction::Append) {
     observations_.push_back(observation);
   } else {
-    AddObservationOutOfOrder(observation);
+    std::vector<int64_t> timestamps;
+    timestamps.reserve(observations_.size());
+    for (const auto& existing : observations_) {
+      timestamps.push_back(timestamp_us(existing));
+    }
+    const size_t index = quality_observations::insertion_index(
+        {timestamps.data(), timestamps.size()}, timestamp);
+    observations_.insert(observations_.begin() + index, observation);
   }
 
   DCHECK_LE(observations_.size(), params_->observation_buffer_size());
@@ -97,38 +96,50 @@ std::optional<int32_t> ObservationBuffer::GetPercentile(
   DCHECK(current_signal_strength == INT32_MIN ||
          (current_signal_strength >= 0 && current_signal_strength <= 4));
 
-  // Stores weighted observations in increasing order by value.
-  std::vector<WeightedObservation> weighted_observations;
+  DCHECK_GE(Capacity(), Size());
+  const base::TimeTicks now = tick_clock_->NowTicks();
+  std::vector<quality_observations::ObservationSample> samples;
+  samples.reserve(observations_.size());
+  for (const auto& observation : observations_) {
+    const base::TimeTicks timestamp = observation.timestamp();
+    samples.push_back({timestamp.since_origin().InMicroseconds(),
+                       (now - timestamp).InSeconds(), observation.value(),
+                       observation.signal_strength()});
+  }
 
-  // Total weight of all observations in `weighted_observations`.
-  double total_weight = 0.0;
-
-  ComputeWeightedObservations(begin_timestamp, current_signal_strength,
-                              &weighted_observations, &total_weight);
-
+  auto result = quality_observations::weighted_percentile(
+      {samples.data(), samples.size()},
+      begin_timestamp.since_origin().InMicroseconds(), current_signal_strength,
+      percentile, weight_multiplier_per_second_,
+      weight_multiplier_per_signal_level_);
+  DCHECK_LE(0.0, result.total_weight);
+  DCHECK(result.count == 0 || 0.0 < result.total_weight);
+  DCHECK_GE(samples.size(), result.count);
   if (observations_count) {
-    // `observations_count` may be null.
-    *observations_count = weighted_observations.size();
+    *observations_count = result.count;
   }
-
-  if (weighted_observations.empty())
+  if (result.count == 0) {
     return std::nullopt;
-
-  double desired_weight = percentile / 100.0 * total_weight;
-
-  double cumulative_weight_seen_so_far = 0.0;
-  for (const auto& weighted_observation : weighted_observations) {
-    cumulative_weight_seen_so_far += weighted_observation.weight;
-    if (cumulative_weight_seen_so_far >= desired_weight)
-      return weighted_observation.value;
   }
 
-  // Computation may reach here due to floating point errors. This may happen
-  // if `percentile` was 100 (or close to 100), and `desired_weight` was
-  // slightly larger than `total_weight` (due to floating point errors).
-  // In this case, we return the highest `value` among all observations.
-  // This is same as value of the last observation in the sorted vector.
-  return weighted_observations.at(weighted_observations.size() - 1).value;
+  auto& samples_to_sort = result.samples_to_sort_natively;
+  if (samples_to_sort.empty()) {
+    return result.value;
+  }
+
+  // At a rounding boundary the implementation's ordering of equal values can
+  // affect the returned percentile. Reproduce that ordering for this case.
+  std::vector<WeightedObservation> weighted;
+  weighted.reserve(samples_to_sort.size());
+  for (const auto& sample : samples_to_sort) {
+    weighted.emplace_back(sample.value, sample.weight);
+  }
+  std::sort(weighted.begin(), weighted.end());
+  for (size_t i = 0; i < weighted.size(); ++i) {
+    samples_to_sort[i] = {weighted[i].value, weighted[i].weight};
+  }
+  return quality_observations::percentile_of_sorted(
+      {samples_to_sort.data(), samples_to_sort.size()}, result.desired_weight);
 }
 
 void ObservationBuffer::RemoveObservationsWithSource(
@@ -138,54 +149,6 @@ void ObservationBuffer::RemoveObservationsWithSource(
                   return deleted_observation_sources[static_cast<size_t>(
                       observation.source())];
                 });
-}
-
-void ObservationBuffer::ComputeWeightedObservations(
-    const base::TimeTicks& begin_timestamp,
-    int32_t current_signal_strength,
-    std::vector<WeightedObservation>* weighted_observations,
-    double* total_weight) const {
-  DCHECK_GE(Capacity(), Size());
-
-  weighted_observations->clear();
-  double total_weight_observations = 0.0;
-  base::TimeTicks now = tick_clock_->NowTicks();
-
-  for (const auto& observation : observations_) {
-    if (observation.timestamp() < begin_timestamp)
-      continue;
-
-    base::TimeDelta time_since_sample_taken = now - observation.timestamp();
-    double time_weight =
-        pow(weight_multiplier_per_second_, time_since_sample_taken.InSeconds());
-
-    double signal_strength_weight = 1.0;
-    if (current_signal_strength >= 0 && observation.signal_strength() >= 0) {
-      int32_t signal_strength_weight_diff =
-          std::abs(current_signal_strength - observation.signal_strength());
-      signal_strength_weight =
-          pow(weight_multiplier_per_signal_level_, signal_strength_weight_diff);
-    }
-
-    double weight = time_weight * signal_strength_weight;
-    weight = std::clamp(weight, DBL_MIN, 1.0);
-
-    weighted_observations->push_back(
-        WeightedObservation(observation.value(), weight));
-    total_weight_observations += weight;
-  }
-
-  // Sort the samples by value in ascending order.
-  std::sort(weighted_observations->begin(), weighted_observations->end());
-  *total_weight = total_weight_observations;
-
-  DCHECK_LE(0.0, *total_weight);
-  DCHECK(weighted_observations->empty() || 0.0 < *total_weight);
-
-  // `weighted_observations` may have a smaller size than `observations_`
-  // since the former contains only the observations later than
-  // `begin_timestamp`.
-  DCHECK_GE(observations_.size(), weighted_observations->size());
 }
 
 size_t ObservationBuffer::Capacity() const {

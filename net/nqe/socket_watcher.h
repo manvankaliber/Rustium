@@ -16,6 +16,7 @@
 #include "net/nqe/network_quality_estimator_util.h"
 #include "net/socket/socket_performance_watcher.h"
 #include "net/socket/socket_performance_watcher_factory.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace base {
 class SingleThreadTaskRunner;
@@ -38,6 +39,10 @@ typedef base::RepeatingCallback<void(
 typedef base::RepeatingCallback<bool(base::TimeTicks)> ShouldNotifyRTTCallback;
 
 }  // namespace
+
+namespace throughput_policy {
+struct SocketTiming;
+}  // namespace throughput_policy
 
 namespace nqe::internal {
 
@@ -88,27 +93,15 @@ class NET_EXPORT_PRIVATE SocketWatcher : public SocketPerformanceWatcher {
   // `updated_rtt_observation_callback_`.
   ShouldNotifyRTTCallback should_notify_rtt_callback_;
 
-  // Minimum interval betweeen consecutive incoming notifications.
-  const base::TimeDelta rtt_notifications_minimum_interval_;
-
-  // True if socket watchers constructed by this factory can use the RTT from
-  // the sockets that are connected to the private addresses.
-  const bool allow_rtt_private_address_;
-
   // True if the RTT observations from this socket can be notified using
   // `updated_rtt_observation_callback_`.
   const bool run_rtt_callback_;
 
-  // Time when this was last notified of updated RTT.
-  base::TimeTicks last_rtt_notification_;
+  rust::Box<throughput_policy::SocketTiming> timing_;
 
   raw_ptr<const base::TickClock> tick_clock_;
 
   SEQUENCE_CHECKER(sequence_checker_);
-
-  // True if the first RTT notification from the QUIC connection has been
-  // received.
-  bool first_quic_rtt_notification_received_ = false;
 
   // A unique identifier for the remote host that this socket connects to.
   const std::optional<IPHash> host_;

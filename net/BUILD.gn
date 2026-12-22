@@ -360,10 +360,35 @@ rust_static_library("url_policy_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("quality_observations_rust") {
+  crate_root = "nqe/quality_observations.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("quality_parameters_rust") {
+  crate_root = "nqe/quality_parameters.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("throughput_policy_rust") {
+  crate_root = "nqe/throughput_policy.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
     "http/http_framing.rs",
+    "http/http_preferences.rs",
     "http/response_cache.rs",
     "http/response_parse.rs",
   ]
@@ -1980,10 +2005,13 @@ component("net") {
     ":proxy_rules_rust",
     ":proxy_tunnel_rust",
     ":proxy_value_rust",
+    ":quality_observations_rust",
+    ":quality_parameters_rust",
     ":referrer_policy_parser",
     ":socks_handshake_rust",
     ":stream_job_policy_rust",
     ":tcp_client_socket_rust",
+    ":throughput_policy_rust",
     ":tls_session_cache_rust",
     ":transport_client_socket_pool_idle_rust",
     ":retained_request_order_rust",
