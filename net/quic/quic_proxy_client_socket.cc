@@ -10,6 +10,7 @@
 
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
+#include "base/notreached.h"
 #include "base/types/expected.h"
 #include "base/types/expected_macros.h"
 #include "base/values.h"
@@ -29,6 +30,8 @@
 
 namespace net {
 
+using proxy_tunnel::MultiplexedStep;
+
 QuicProxyClientSocket::QuicProxyClientSocket(
     std::unique_ptr<QuicChromiumClientStream::Handle> stream,
     std::unique_ptr<QuicChromiumClientSession::Handle> session,
@@ -39,7 +42,8 @@ QuicProxyClientSocket::QuicProxyClientSocket(
     const NetLogWithSource& net_log,
     scoped_refptr<HttpAuthController> auth_controller,
     ProxyDelegate* proxy_delegate)
-    : stream_(std::move(stream)),
+    : connect_step_(MultiplexedStep::Disconnected),
+      stream_(std::move(stream)),
       session_(std::move(session)),
       endpoint_(endpoint),
       auth_(std::move(auth_controller)),
@@ -77,7 +81,7 @@ int QuicProxyClientSocket::RestartWithAuth(CompletionOnceCallback callback) {
   // A QUIC Stream can only handle a single request, so the underlying
   // stream may not be reused and a new QuicProxyClientSocket must be
   // created (possibly on top of the same QUIC Session).
-  next_state_ = STATE_DISCONNECTED;
+  connect_step_ = MultiplexedStep::Disconnected;
   return ERR_UNABLE_TO_REUSE_CONNECTION_FOR_PROXY_AUTH;
 }
 
@@ -97,15 +101,17 @@ void QuicProxyClientSocket::SetStreamPriority(RequestPriority priority) {}
 // response body.  Any other return values should be considered fatal.
 int QuicProxyClientSocket::Connect(CompletionOnceCallback callback) {
   DCHECK(connect_callback_.is_null());
-  if (!stream_->IsOpen())
+  if (!stream_->IsOpen()) {
     return ERR_CONNECTION_CLOSED;
+  }
 
-  DCHECK_EQ(STATE_DISCONNECTED, next_state_);
-  next_state_ = STATE_GENERATE_AUTH_TOKEN;
+  DCHECK_EQ(MultiplexedStep::Disconnected, connect_step_);
+  connect_step_ = MultiplexedStep::GenerateToken;
 
   int rv = DoLoop(OK);
-  if (rv == ERR_IO_PENDING)
+  if (rv == ERR_IO_PENDING) {
     connect_callback_ = std::move(callback);
+  }
   return rv;
 }
 
@@ -116,13 +122,13 @@ void QuicProxyClientSocket::Disconnect() {
   write_callback_.Reset();
   write_buf_len_ = 0;
 
-  next_state_ = STATE_DISCONNECTED;
+  connect_step_ = MultiplexedStep::Disconnected;
 
   stream_->Reset(quic::QUIC_STREAM_CANCELLED);
 }
 
 bool QuicProxyClientSocket::IsConnected() const {
-  return next_state_ == STATE_CONNECT_COMPLETE && stream_->IsOpen();
+  return connect_step_ == MultiplexedStep::Open && stream_->IsOpen();
 }
 
 bool QuicProxyClientSocket::IsConnectedAndIdle() const {
@@ -171,8 +177,9 @@ int QuicProxyClientSocket::Read(IOBuffer* buf,
   DCHECK(read_callback_.is_null());
   DCHECK(!read_buf_);
 
-  if (next_state_ == STATE_DISCONNECTED)
+  if (connect_step_ == MultiplexedStep::Disconnected) {
     return ERR_SOCKET_NOT_CONNECTED;
+  }
 
   if (!stream_->IsOpen()) {
     return 0;
@@ -197,8 +204,9 @@ int QuicProxyClientSocket::Read(IOBuffer* buf,
 }
 
 void QuicProxyClientSocket::OnReadComplete(int rv) {
-  if (!stream_->IsOpen())
+  if (!stream_->IsOpen()) {
     rv = 0;
+  }
 
   if (!read_callback_.is_null()) {
     DCHECK(read_buf_);
@@ -219,8 +227,9 @@ int QuicProxyClientSocket::Write(
   DCHECK(connect_callback_.is_null());
   DCHECK(write_callback_.is_null());
 
-  if (next_state_ != STATE_CONNECT_COMPLETE)
+  if (connect_step_ != MultiplexedStep::Open) {
     return ERR_SOCKET_NOT_CONNECTED;
+  }
 
   net_log_.AddByteTransferEvent(NetLogEventType::SOCKET_BYTES_SENT, buf_len,
                                 buf->data());
@@ -229,8 +238,9 @@ int QuicProxyClientSocket::Write(
       std::string_view(buf->data(), buf_len), false,
       base::BindOnce(&QuicProxyClientSocket::OnWriteComplete,
                      weak_factory_.GetWeakPtr()));
-  if (rv == OK)
+  if (rv == OK) {
     return buf_len;
+  }
 
   if (rv == ERR_IO_PENDING) {
     write_callback_ = std::move(callback);
@@ -242,8 +252,9 @@ int QuicProxyClientSocket::Write(
 
 void QuicProxyClientSocket::OnWriteComplete(int rv) {
   if (!write_callback_.is_null()) {
-    if (rv == OK)
+    if (rv == OK) {
       rv = write_buf_len_;
+    }
     write_buf_len_ = 0;
     std::move(write_callback_).Run(rv);
   }
@@ -268,8 +279,8 @@ int QuicProxyClientSocket::GetLocalAddress(IPEndPoint* address) const {
 }
 
 void QuicProxyClientSocket::OnIOComplete(int result) {
-  DCHECK_NE(STATE_DISCONNECTED, next_state_);
-  int rv = DoLoop(result);
+  DCHECK_NE(MultiplexedStep::Disconnected, connect_step_);
+  int rv = DoLoop(CompleteConnectStep(result));
   if (rv != ERR_IO_PENDING) {
     // Connect() finished (successfully or unsuccessfully).
     DCHECK(!connect_callback_.is_null());
@@ -277,67 +288,87 @@ void QuicProxyClientSocket::OnIOComplete(int result) {
   }
 }
 
-int QuicProxyClientSocket::DoLoop(int last_io_result) {
-  DCHECK_NE(next_state_, STATE_DISCONNECTED);
-  int rv = last_io_result;
-  do {
-    State state = next_state_;
-    next_state_ = STATE_DISCONNECTED;
-    switch (state) {
-      case STATE_GENERATE_AUTH_TOKEN:
-        DCHECK_EQ(OK, rv);
-        rv = DoGenerateAuthToken();
+int QuicProxyClientSocket::DoLoop(int result) {
+  while (result != ERR_IO_PENDING &&
+         connect_step_ != MultiplexedStep::Disconnected) {
+    switch (connect_step_) {
+      case MultiplexedStep::GenerateToken:
+        result = DoGenerateAuthToken();
         break;
-      case STATE_GENERATE_AUTH_TOKEN_COMPLETE:
-        rv = DoGenerateAuthTokenComplete(rv);
+      case MultiplexedStep::CalculateHeaders:
+        result = DoCalculateHeaders();
         break;
-      case STATE_CALCULATE_HEADERS:
-        DCHECK_EQ(OK, rv);
-        rv = DoCalculateHeaders();
+      case MultiplexedStep::SendRequest:
+        result = DoSendRequest();
         break;
-      case STATE_CALCULATE_HEADERS_COMPLETE:
-        rv = DoCalculateHeadersComplete(rv);
+      case MultiplexedStep::ReadHeaders:
+        result = DoReadReply();
         break;
-      case STATE_SEND_REQUEST:
-        DCHECK_EQ(OK, rv);
-        net_log_.BeginEvent(
-            NetLogEventType::HTTP_TRANSACTION_TUNNEL_SEND_REQUEST);
-        rv = DoSendRequest();
+      case MultiplexedStep::ProcessHeaders:
+        result = DoProcessResponseHeaders();
         break;
-      case STATE_SEND_REQUEST_COMPLETE:
-        net_log_.EndEventWithNetErrorCode(
-            NetLogEventType::HTTP_TRANSACTION_TUNNEL_SEND_REQUEST, rv);
-        rv = DoSendRequestComplete(rv);
-        break;
-      case STATE_READ_REPLY:
-        rv = DoReadReply();
-        break;
-      case STATE_READ_REPLY_COMPLETE:
-        rv = DoReadReplyComplete(rv);
-        net_log_.EndEventWithNetErrorCode(
-            NetLogEventType::HTTP_TRANSACTION_TUNNEL_READ_HEADERS, rv);
-        break;
-      case STATE_PROCESS_RESPONSE_HEADERS:
-        DCHECK_EQ(OK, rv);
-        rv = DoProcessResponseHeaders();
-        break;
-      case STATE_PROCESS_RESPONSE_HEADERS_COMPLETE:
-        rv = DoProcessResponseHeadersComplete(rv);
-        break;
-      case STATE_PROCESS_RESPONSE_CODE:
-        DCHECK_EQ(OK, rv);
-        rv = DoProcessResponseCode();
-        break;
+      case MultiplexedStep::Challenge:
+        // Keep the 407 response body readable during proxy authentication.
+        connect_step_ = MultiplexedStep::Open;
+        SanitizeProxyAuth(response_);
+        return HandleProxyAuthChallenge(auth_.get(), &response_, net_log_);
+      case MultiplexedStep::Open:
+        return result;
       default:
-        NOTREACHED() << "bad state";
+        NOTREACHED() << "bad CONNECT step";
     }
-  } while (rv != ERR_IO_PENDING && next_state_ != STATE_DISCONNECTED &&
-           next_state_ != STATE_CONNECT_COMPLETE);
-  return rv;
+    if (result != ERR_IO_PENDING &&
+        connect_step_ != MultiplexedStep::Disconnected) {
+      result = CompleteConnectStep(result);
+    }
+  }
+  return result;
+}
+
+int QuicProxyClientSocket::CompleteConnectStep(int result) {
+  const auto step = std::exchange(connect_step_, MultiplexedStep::Disconnected);
+  proxy_tunnel::MultiplexedInput input{};
+  if (step == MultiplexedStep::SendRequest) {
+    net_log_.EndEventWithNetErrorCode(
+        NetLogEventType::HTTP_TRANSACTION_TUNNEL_SEND_REQUEST, result);
+  } else if (step == MultiplexedStep::ReadHeaders) {
+    // Require the "HTTP/1.x" status line for SSL CONNECT.
+    input.http_1_or_later =
+        result >= 0 && response_.headers->GetHttpVersion() >= HttpVersion(1, 0);
+  } else {
+    DCHECK_NE(ERR_IO_PENDING, result);
+    if (step == MultiplexedStep::ProcessHeaders && result == OK) {
+      input.status = response_.headers->response_code();
+    }
+  }
+
+  connect_step_ = proxy_tunnel::multiplexed_next(step, result, input);
+  if (step == MultiplexedStep::SendRequest &&
+      (connect_step_ == MultiplexedStep::ReadHeaders ||
+       result == ERR_IO_PENDING)) {
+    net_log_.BeginEvent(NetLogEventType::HTTP_TRANSACTION_TUNNEL_READ_HEADERS);
+    return result == ERR_IO_PENDING ? result : OK;
+  }
+
+  if (connect_step_ == MultiplexedStep::Reject) {
+    connect_step_ = MultiplexedStep::Disconnected;
+    result = ERR_TUNNEL_CONNECTION_FAILED;
+  }
+  if (step == MultiplexedStep::ReadHeaders) {
+    if (connect_step_ == MultiplexedStep::ProcessHeaders) {
+      NetLogResponseHeaders(
+          net_log_,
+          NetLogEventType::HTTP_TRANSACTION_READ_TUNNEL_RESPONSE_HEADERS,
+          response_.headers.get());
+      result = OK;
+    }
+    net_log_.EndEventWithNetErrorCode(
+        NetLogEventType::HTTP_TRANSACTION_TUNNEL_READ_HEADERS, result);
+  }
+  return result;
 }
 
 int QuicProxyClientSocket::DoGenerateAuthToken() {
-  next_state_ = STATE_GENERATE_AUTH_TOKEN_COMPLETE;
   return auth_->MaybeGenerateAuthToken(
       &request_, response_.ssl_info,
       base::BindOnce(&QuicProxyClientSocket::OnIOComplete,
@@ -345,17 +376,7 @@ int QuicProxyClientSocket::DoGenerateAuthToken() {
       net_log_);
 }
 
-int QuicProxyClientSocket::DoGenerateAuthTokenComplete(int result) {
-  DCHECK_NE(ERR_IO_PENDING, result);
-  if (result == OK) {
-    next_state_ = STATE_CALCULATE_HEADERS;
-  }
-  return result;
-}
-
 int QuicProxyClientSocket::DoCalculateHeaders() {
-  next_state_ = STATE_CALCULATE_HEADERS_COMPLETE;
-
   authorization_headers_.Clear();
   proxy_delegate_headers_.Clear();
 
@@ -382,18 +403,11 @@ int QuicProxyClientSocket::DoCalculateHeaders() {
   return OK;
 }
 
-int QuicProxyClientSocket::DoCalculateHeadersComplete(int result) {
-  DCHECK_NE(ERR_IO_PENDING, result);
-  if (result != OK) {
-    return result;
-  }
-  next_state_ = STATE_SEND_REQUEST;
-  request_.extra_headers.MergeFrom(proxy_delegate_headers_);
-  return result;
-}
-
 int QuicProxyClientSocket::DoSendRequest() {
-  next_state_ = STATE_SEND_REQUEST_COMPLETE;
+  request_.extra_headers.MergeFrom(proxy_delegate_headers_);
+  connect_step_ = MultiplexedStep::Disconnected;
+  net_log_.BeginEvent(NetLogEventType::HTTP_TRANSACTION_TUNNEL_SEND_REQUEST);
+  connect_step_ = MultiplexedStep::SendRequest;
 
   std::string request_line;
   BuildTunnelRequest(endpoint_, authorization_headers_, user_agent_,
@@ -410,56 +424,22 @@ int QuicProxyClientSocket::DoSendRequest() {
   return stream_->WriteHeaders(std::move(headers), false, nullptr);
 }
 
-int QuicProxyClientSocket::DoSendRequestComplete(int result) {
-  if (result >= 0) {
-    // Wait for HEADERS frame from the server
-    next_state_ = STATE_READ_REPLY;  // STATE_READ_REPLY_COMPLETE;
-    result = OK;
-  }
-
-  if (result >= 0 || result == ERR_IO_PENDING) {
-    // Emit extra event so can use the same events as HttpProxyClientSocket.
-    net_log_.BeginEvent(NetLogEventType::HTTP_TRANSACTION_TUNNEL_READ_HEADERS);
-  }
-
-  return result;
-}
-
 int QuicProxyClientSocket::DoReadReply() {
-  next_state_ = STATE_READ_REPLY_COMPLETE;
-
   int rv = stream_->ReadInitialHeaders(
       &response_header_block_,
       base::BindOnce(&QuicProxyClientSocket::OnReadResponseHeadersComplete,
                      weak_factory_.GetWeakPtr()));
-  if (rv == ERR_IO_PENDING)
+  if (rv == ERR_IO_PENDING) {
     return ERR_IO_PENDING;
-  if (rv < 0)
+  }
+  if (rv < 0) {
     return rv;
+  }
 
   return ProcessResponseHeaders(response_header_block_);
 }
 
-int QuicProxyClientSocket::DoReadReplyComplete(int result) {
-  if (result < 0)
-    return result;
-
-  // Require the "HTTP/1.x" status line for SSL CONNECT.
-  if (response_.headers->GetHttpVersion() < HttpVersion(1, 0))
-    return ERR_TUNNEL_CONNECTION_FAILED;
-
-  next_state_ = STATE_PROCESS_RESPONSE_HEADERS;
-
-  NetLogResponseHeaders(
-      net_log_, NetLogEventType::HTTP_TRANSACTION_READ_TUNNEL_RESPONSE_HEADERS,
-      response_.headers.get());
-
-  return OK;
-}
-
 int QuicProxyClientSocket::DoProcessResponseHeaders() {
-  next_state_ = STATE_PROCESS_RESPONSE_HEADERS_COMPLETE;
-
   if (proxy_delegate_) {
     return proxy_delegate_->OnTunnelHeadersReceived(
         proxy_chain_, proxy_chain_index_, *response_.headers,
@@ -470,42 +450,15 @@ int QuicProxyClientSocket::DoProcessResponseHeaders() {
   return OK;
 }
 
-int QuicProxyClientSocket::DoProcessResponseHeadersComplete(int result) {
-  DCHECK_NE(ERR_IO_PENDING, result);
-  if (result != OK) {
-    return result;
-  }
-
-  next_state_ = STATE_PROCESS_RESPONSE_CODE;
-  return OK;
-}
-
-int QuicProxyClientSocket::DoProcessResponseCode() {
-  using proxy_tunnel::ResponseAction;
-  switch (proxy_tunnel::response_action(response_.headers->response_code())) {
-    case ResponseAction::Establish:
-      next_state_ = STATE_CONNECT_COMPLETE;
-      return OK;
-
-    case ResponseAction::Authenticate:
-      next_state_ = STATE_CONNECT_COMPLETE;
-      SanitizeProxyAuth(response_);
-      return HandleProxyAuthChallenge(auth_.get(), &response_, net_log_);
-
-    default:
-      // Ignore response to avoid letting the proxy impersonate the target
-      // server.  (See http://crbug.com/137891.)
-      return ERR_TUNNEL_CONNECTION_FAILED;
-  }
-}
-
 void QuicProxyClientSocket::OnReadResponseHeadersComplete(int result) {
   // Convert the now-populated quiche::HttpHeaderBlock to HttpResponseInfo
-  if (result > 0)
+  if (result > 0) {
     result = ProcessResponseHeaders(response_header_block_);
+  }
 
-  if (result != ERR_IO_PENDING)
+  if (result != ERR_IO_PENDING) {
     OnIOComplete(result);
+  }
 }
 
 int QuicProxyClientSocket::ProcessResponseHeaders(

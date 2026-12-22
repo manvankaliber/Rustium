@@ -42,7 +42,35 @@ mod ffi {
         body_complete: bool,
     }
 
+    // A native operation is also the resume point for its completion. Both
+    // transports enter ReadHeaders and wait using their native stream API.
+    #[repr(u8)]
+    #[derive(Debug, PartialEq, Eq)]
+    enum MultiplexedStep {
+        Disconnected,
+        GenerateToken,
+        CalculateHeaders,
+        SendRequest,
+        ReadHeaders,
+        ProcessHeaders,
+        Reject,
+        Challenge,
+        Open,
+        Closed,
+    }
+
+    #[derive(Default)]
+    struct MultiplexedInput {
+        http_1_or_later: bool,
+        status: i32,
+    }
+
     extern "Rust" {
+        fn multiplexed_next(
+            step: MultiplexedStep,
+            result: i32,
+            input: MultiplexedInput,
+        ) -> MultiplexedStep;
         fn http1_restart(
             keep_alive: bool,
             framed: bool,
@@ -55,7 +83,7 @@ mod ffi {
     }
 }
 
-use ffi::{Http1Input, Http1Step, ResponseAction};
+use ffi::{Http1Input, Http1Step, MultiplexedInput, MultiplexedStep, ResponseAction};
 
 // A challenge body with no known end cannot be separated from a new response.
 // The idle check is intentionally deferred until after the last body read.
@@ -96,6 +124,34 @@ fn http1_next(step: Http1Step, result: i32, input: Http1Input) -> Http1Step {
     }
 }
 
+// Native code calls this after a completed operation. Token generation and
+// delegate hooks require OK. Stream header I/O can report a byte count.
+fn multiplexed_next(
+    step: MultiplexedStep,
+    result: i32,
+    input: MultiplexedInput,
+) -> MultiplexedStep {
+    use MultiplexedStep as Step;
+    match step {
+        Step::GenerateToken if result == 0 => Step::CalculateHeaders,
+        Step::CalculateHeaders if result == 0 => Step::SendRequest,
+        Step::SendRequest if result >= 0 => Step::ReadHeaders,
+        Step::ReadHeaders if result >= 0 => {
+            if input.http_1_or_later {
+                Step::ProcessHeaders
+            } else {
+                Step::Reject
+            }
+        }
+        Step::ProcessHeaders if result == 0 => match response_action(input.status) {
+            ResponseAction::Establish => Step::Open,
+            ResponseAction::Authenticate => Step::Challenge,
+            _ => Step::Reject,
+        },
+        _ => Step::Disconnected,
+    }
+}
+
 // Only 200 establishes a tunnel. Never forward another proxy response as
 // target content, even a different 2xx or a redirect (crbug.com/137891).
 fn response_action(status: i32) -> ResponseAction {
@@ -125,6 +181,31 @@ fn keep_challenge_header(name: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiplexed_connect_completion_boundaries() {
+        use MultiplexedStep as Step;
+        let cases = [
+            (Step::GenerateToken, 0, false, 0, Step::CalculateHeaders),
+            (Step::GenerateToken, -1, false, 0, Step::Disconnected),
+            (Step::CalculateHeaders, 0, false, 0, Step::SendRequest),
+            (Step::CalculateHeaders, 1, false, 0, Step::Disconnected),
+            (Step::SendRequest, 12, false, 0, Step::ReadHeaders),
+            (Step::SendRequest, -1, false, 0, Step::Disconnected),
+            (Step::ReadHeaders, -2, true, 0, Step::Disconnected),
+            (Step::ReadHeaders, 0, false, 0, Step::Reject),
+            (Step::ReadHeaders, 4, true, 0, Step::ProcessHeaders),
+            (Step::ProcessHeaders, 0, true, 200, Step::Open),
+            (Step::ProcessHeaders, 0, true, 407, Step::Challenge),
+            (Step::ProcessHeaders, 0, true, 204, Step::Reject),
+            (Step::ProcessHeaders, 1, true, 200, Step::Disconnected),
+            (Step::ProcessHeaders, -2, true, 407, Step::Disconnected),
+        ];
+        for (step, result, http_1_or_later, status, expected) in cases {
+            let input = MultiplexedInput { http_1_or_later, status };
+            assert_eq!(multiplexed_next(step, result, input), expected);
+        }
+    }
 
     #[test]
     fn challenge_drain_and_connect_boundaries() {

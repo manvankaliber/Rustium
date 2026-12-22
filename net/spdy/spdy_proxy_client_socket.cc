@@ -38,6 +38,8 @@
 
 namespace net {
 
+using proxy_tunnel::MultiplexedStep;
+
 SpdyProxyClientSocket::SpdyProxyClientSocket(
     const base::WeakPtr<SpdyStream>& spdy_stream,
     const ProxyChain& proxy_chain,
@@ -47,7 +49,8 @@ SpdyProxyClientSocket::SpdyProxyClientSocket(
     const NetLogWithSource& source_net_log,
     scoped_refptr<HttpAuthController> auth_controller,
     ProxyDelegate* proxy_delegate)
-    : spdy_stream_(spdy_stream),
+    : connect_step_(MultiplexedStep::Disconnected),
+      spdy_stream_(spdy_stream),
       endpoint_(endpoint),
       auth_(std::move(auth_controller)),
       proxy_chain_(proxy_chain),
@@ -87,7 +90,7 @@ int SpdyProxyClientSocket::RestartWithAuth(CompletionOnceCallback callback) {
   // A SPDY Stream can only handle a single request, so the underlying
   // stream may not be reused and a new SpdyProxyClientSocket must be
   // created (possibly on top of the same SPDY Session).
-  next_state_ = STATE_DISCONNECTED;
+  connect_step_ = MultiplexedStep::Disconnected;
   return ERR_UNABLE_TO_REUSE_CONNECTION_FOR_PROXY_AUTH;
 }
 
@@ -111,15 +114,17 @@ void SpdyProxyClientSocket::SetStreamPriority(RequestPriority priority) {}
 // the HTTPS Proxy tunnel failure from an HTTP Proxy tunnel failure.
 int SpdyProxyClientSocket::Connect(CompletionOnceCallback callback) {
   DCHECK(read_callback_.is_null());
-  if (next_state_ == STATE_OPEN)
+  if (connect_step_ == MultiplexedStep::Open) {
     return OK;
+  }
 
-  DCHECK_EQ(STATE_DISCONNECTED, next_state_);
-  next_state_ = STATE_GENERATE_AUTH_TOKEN;
+  DCHECK_EQ(MultiplexedStep::Disconnected, connect_step_);
+  connect_step_ = MultiplexedStep::GenerateToken;
 
   int rv = DoLoop(OK);
-  if (rv == ERR_IO_PENDING)
+  if (rv == ERR_IO_PENDING) {
     read_callback_ = std::move(callback);
+  }
   return rv;
 }
 
@@ -132,7 +137,7 @@ void SpdyProxyClientSocket::Disconnect() {
   write_buffer_len_ = 0;
   write_callback_.Reset();
 
-  next_state_ = STATE_DISCONNECTED;
+  connect_step_ = MultiplexedStep::Disconnected;
 
   if (spdy_stream_.get()) {
     // This will cause OnClose to be invoked, which takes care of
@@ -143,12 +148,12 @@ void SpdyProxyClientSocket::Disconnect() {
 }
 
 bool SpdyProxyClientSocket::IsConnected() const {
-  return next_state_ == STATE_OPEN;
+  return connect_step_ == MultiplexedStep::Open;
 }
 
 bool SpdyProxyClientSocket::IsConnectedAndIdle() const {
   return IsConnected() && read_buffer_queue_.IsEmpty() &&
-      spdy_stream_->IsOpen();
+         spdy_stream_->IsOpen();
 }
 
 const NetLogWithSource& SpdyProxyClientSocket::NetLog() const {
@@ -212,14 +217,17 @@ int SpdyProxyClientSocket::ReadIfReady(IOBuffer* buf,
   DCHECK(!read_callback_);
   DCHECK(!user_buffer_);
 
-  if (next_state_ == STATE_DISCONNECTED)
+  if (connect_step_ == MultiplexedStep::Disconnected) {
     return ERR_SOCKET_NOT_CONNECTED;
+  }
 
-  if (next_state_ == STATE_CLOSED && read_buffer_queue_.IsEmpty()) {
+  if (connect_step_ == MultiplexedStep::Closed &&
+      read_buffer_queue_.IsEmpty()) {
     return 0;
   }
 
-  DCHECK(next_state_ == STATE_OPEN || next_state_ == STATE_CLOSED);
+  DCHECK(connect_step_ == MultiplexedStep::Open ||
+         connect_step_ == MultiplexedStep::Closed);
   DCHECK(buf);
   // PopulateUserReadBuffer() can fire consume callbacks that trigger session
   // teardown and destroy `this`.
@@ -252,10 +260,12 @@ int SpdyProxyClientSocket::Write(
     CompletionOnceCallback callback,
     const NetworkTrafficAnnotationTag& traffic_annotation) {
   DCHECK(write_callback_.is_null());
-  if (next_state_ != STATE_OPEN)
+  if (connect_step_ != MultiplexedStep::Open) {
     return ERR_SOCKET_NOT_CONNECTED;
-  if (end_stream_state_ == EndStreamState::kEndStreamSent)
+  }
+  if (end_stream_state_ == EndStreamState::kEndStreamSent) {
     return ERR_CONNECTION_CLOSED;
+  }
 
   DCHECK(spdy_stream_.get());
   spdy_stream_->SendData(buf, buf_len, MORE_DATA_TO_SEND);
@@ -279,14 +289,16 @@ int SpdyProxyClientSocket::SetSendBufferSize(int32_t size) {
 }
 
 int SpdyProxyClientSocket::GetPeerAddress(IPEndPoint* address) const {
-  if (!IsConnected())
+  if (!IsConnected()) {
     return ERR_SOCKET_NOT_CONNECTED;
+  }
   return spdy_stream_->GetPeerAddress(address);
 }
 
 int SpdyProxyClientSocket::GetLocalAddress(IPEndPoint* address) const {
-  if (!IsConnected())
+  if (!IsConnected()) {
     return ERR_SOCKET_NOT_CONNECTED;
+  }
   return spdy_stream_->GetLocalAddress(address);
 }
 
@@ -310,8 +322,8 @@ void SpdyProxyClientSocket::RunWriteCallback(int result) {
 }
 
 void SpdyProxyClientSocket::OnIOComplete(int result) {
-  DCHECK_NE(STATE_DISCONNECTED, next_state_);
-  int rv = DoLoop(result);
+  DCHECK_NE(MultiplexedStep::Disconnected, connect_step_);
+  int rv = DoLoop(CompleteConnectStep(result));
   if (rv != ERR_IO_PENDING) {
     std::move(read_callback_).Run(rv);
   }
@@ -333,70 +345,85 @@ void SpdyProxyClientSocket::OnBeforeTunnelRequestComplete(
   }
 }
 
-int SpdyProxyClientSocket::DoLoop(int last_io_result) {
-  DCHECK_NE(next_state_, STATE_DISCONNECTED);
-  int rv = last_io_result;
-  do {
-    State state = next_state_;
-    next_state_ = STATE_DISCONNECTED;
-    switch (state) {
-      case STATE_GENERATE_AUTH_TOKEN:
-        DCHECK_EQ(OK, rv);
-        rv = DoGenerateAuthToken();
+int SpdyProxyClientSocket::DoLoop(int result) {
+  while (result != ERR_IO_PENDING &&
+         connect_step_ != MultiplexedStep::Disconnected) {
+    switch (connect_step_) {
+      case MultiplexedStep::GenerateToken:
+        result = DoGenerateAuthToken();
         break;
-      case STATE_GENERATE_AUTH_TOKEN_COMPLETE:
-        rv = DoGenerateAuthTokenComplete(rv);
+      case MultiplexedStep::CalculateHeaders:
+        result = DoCalculateHeaders();
         break;
-      case STATE_CALCULATE_HEADERS:
-        DCHECK_EQ(OK, rv);
-        rv = DoCalculateHeaders();
+      case MultiplexedStep::SendRequest:
+        result = DoSendRequest();
         break;
-      case STATE_CALCULATE_HEADERS_COMPLETE:
-        rv = DoCalculateHeadersComplete(rv);
+      case MultiplexedStep::ProcessHeaders:
+        result = DoProcessResponseHeaders();
         break;
-      case STATE_SEND_REQUEST:
-        DCHECK_EQ(OK, rv);
-        net_log_.BeginEvent(
-            NetLogEventType::HTTP_TRANSACTION_TUNNEL_SEND_REQUEST);
-        rv = DoSendRequest();
-        break;
-      case STATE_SEND_REQUEST_COMPLETE:
-        net_log_.EndEventWithNetErrorCode(
-            NetLogEventType::HTTP_TRANSACTION_TUNNEL_SEND_REQUEST, rv);
-        rv = DoSendRequestComplete(rv);
-        if (rv >= 0 || rv == ERR_IO_PENDING) {
-          // Emit extra event so can use the same events as
-          // HttpProxyClientSocket.
-          net_log_.BeginEvent(
-              NetLogEventType::HTTP_TRANSACTION_TUNNEL_READ_HEADERS);
-        }
-        break;
-      case STATE_READ_REPLY_COMPLETE:
-        rv = DoReadReplyComplete(rv);
-        net_log_.EndEventWithNetErrorCode(
-            NetLogEventType::HTTP_TRANSACTION_TUNNEL_READ_HEADERS, rv);
-        break;
-      case STATE_PROCESS_RESPONSE_HEADERS:
-        DCHECK_EQ(OK, rv);
-        rv = DoProcessResponseHeaders();
-        break;
-      case STATE_PROCESS_RESPONSE_HEADERS_COMPLETE:
-        rv = DoProcessResponseHeadersComplete(rv);
-        break;
-      case STATE_PROCESS_RESPONSE_CODE:
-        DCHECK_EQ(OK, rv);
-        rv = DoProcessResponseCode();
-        break;
+      case MultiplexedStep::Challenge:
+        // Keep the 407 response body readable during proxy authentication.
+        connect_step_ = MultiplexedStep::Open;
+        SanitizeProxyAuth(response_);
+        return HandleProxyAuthChallenge(auth_.get(), &response_, net_log_);
+      case MultiplexedStep::Open:
+        return result;
       default:
-        NOTREACHED() << "bad state";
+        NOTREACHED() << "bad CONNECT step";
     }
-  } while (rv != ERR_IO_PENDING && next_state_ != STATE_DISCONNECTED &&
-           next_state_ != STATE_OPEN);
-  return rv;
+    if (result != ERR_IO_PENDING &&
+        connect_step_ != MultiplexedStep::Disconnected) {
+      result = CompleteConnectStep(result);
+    }
+  }
+  return result;
+}
+
+int SpdyProxyClientSocket::CompleteConnectStep(int result) {
+  const auto step = std::exchange(connect_step_, MultiplexedStep::Disconnected);
+  proxy_tunnel::MultiplexedInput input{};
+  if (step == MultiplexedStep::SendRequest) {
+    net_log_.EndEventWithNetErrorCode(
+        NetLogEventType::HTTP_TRANSACTION_TUNNEL_SEND_REQUEST, result);
+  } else if (step == MultiplexedStep::ReadHeaders) {
+    // Require the "HTTP/1.x" status line for SSL CONNECT.
+    input.http_1_or_later =
+        result >= 0 && response_.headers->GetHttpVersion() >= HttpVersion(1, 0);
+  } else {
+    DCHECK_NE(ERR_IO_PENDING, result);
+    if (step == MultiplexedStep::ProcessHeaders && result == OK) {
+      input.status = response_.headers->response_code();
+    }
+  }
+
+  connect_step_ = proxy_tunnel::multiplexed_next(step, result, input);
+  if (step == MultiplexedStep::SendRequest &&
+      (connect_step_ == MultiplexedStep::ReadHeaders ||
+       result == ERR_IO_PENDING)) {
+    net_log_.BeginEvent(NetLogEventType::HTTP_TRANSACTION_TUNNEL_READ_HEADERS);
+    // OnHeadersReceived() resumes the CONNECT handshake.
+    return ERR_IO_PENDING;
+  }
+
+  if (connect_step_ == MultiplexedStep::Reject) {
+    connect_step_ = MultiplexedStep::Disconnected;
+    result = ERR_TUNNEL_CONNECTION_FAILED;
+  }
+  if (step == MultiplexedStep::ReadHeaders) {
+    if (connect_step_ == MultiplexedStep::ProcessHeaders) {
+      NetLogResponseHeaders(
+          net_log_,
+          NetLogEventType::HTTP_TRANSACTION_READ_TUNNEL_RESPONSE_HEADERS,
+          response_.headers.get());
+      result = OK;
+    }
+    net_log_.EndEventWithNetErrorCode(
+        NetLogEventType::HTTP_TRANSACTION_TUNNEL_READ_HEADERS, result);
+  }
+  return result;
 }
 
 int SpdyProxyClientSocket::DoGenerateAuthToken() {
-  next_state_ = STATE_GENERATE_AUTH_TOKEN_COMPLETE;
   return auth_->MaybeGenerateAuthToken(
       &request_, response_.ssl_info,
       base::BindOnce(&SpdyProxyClientSocket::OnIOComplete,
@@ -404,17 +431,7 @@ int SpdyProxyClientSocket::DoGenerateAuthToken() {
       net_log_);
 }
 
-int SpdyProxyClientSocket::DoGenerateAuthTokenComplete(int result) {
-  DCHECK_NE(ERR_IO_PENDING, result);
-  if (result == OK) {
-    next_state_ = STATE_CALCULATE_HEADERS;
-  }
-  return result;
-}
-
 int SpdyProxyClientSocket::DoCalculateHeaders() {
-  next_state_ = STATE_CALCULATE_HEADERS_COMPLETE;
-
   authorization_headers_.Clear();
   proxy_delegate_headers_.Clear();
 
@@ -441,18 +458,11 @@ int SpdyProxyClientSocket::DoCalculateHeaders() {
   return OK;
 }
 
-int SpdyProxyClientSocket::DoCalculateHeadersComplete(int result) {
-  DCHECK_NE(ERR_IO_PENDING, result);
-  if (result != OK) {
-    return result;
-  }
-  next_state_ = STATE_SEND_REQUEST;
-  request_.extra_headers.MergeFrom(proxy_delegate_headers_);
-  return result;
-}
-
 int SpdyProxyClientSocket::DoSendRequest() {
-  next_state_ = STATE_SEND_REQUEST_COMPLETE;
+  request_.extra_headers.MergeFrom(proxy_delegate_headers_);
+  connect_step_ = MultiplexedStep::Disconnected;
+  net_log_.BeginEvent(NetLogEventType::HTTP_TRANSACTION_TUNNEL_SEND_REQUEST);
+  connect_step_ = MultiplexedStep::SendRequest;
 
   std::string request_line;
   BuildTunnelRequest(endpoint_, authorization_headers_, user_agent_,
@@ -470,38 +480,7 @@ int SpdyProxyClientSocket::DoSendRequest() {
                                           MORE_DATA_TO_SEND);
 }
 
-int SpdyProxyClientSocket::DoSendRequestComplete(int result) {
-  if (result < 0)
-    return result;
-
-  // Wait for HEADERS frame from the server
-  next_state_ = STATE_READ_REPLY_COMPLETE;
-  return ERR_IO_PENDING;
-}
-
-int SpdyProxyClientSocket::DoReadReplyComplete(int result) {
-  // We enter this method directly from DoSendRequestComplete, since
-  // we are notified by a callback when the HEADERS frame arrives.
-
-  if (result < 0)
-    return result;
-
-  // Require the "HTTP/1.x" status line for SSL CONNECT.
-  if (response_.headers->GetHttpVersion() < HttpVersion(1, 0))
-    return ERR_TUNNEL_CONNECTION_FAILED;
-
-  next_state_ = STATE_PROCESS_RESPONSE_HEADERS;
-
-  NetLogResponseHeaders(
-      net_log_, NetLogEventType::HTTP_TRANSACTION_READ_TUNNEL_RESPONSE_HEADERS,
-      response_.headers.get());
-
-  return OK;
-}
-
 int SpdyProxyClientSocket::DoProcessResponseHeaders() {
-  next_state_ = STATE_PROCESS_RESPONSE_HEADERS_COMPLETE;
-
   if (proxy_delegate_) {
     return proxy_delegate_->OnTunnelHeadersReceived(
         proxy_chain_, proxy_chain_index_, *response_.headers,
@@ -512,40 +491,11 @@ int SpdyProxyClientSocket::DoProcessResponseHeaders() {
   return OK;
 }
 
-int SpdyProxyClientSocket::DoProcessResponseHeadersComplete(int result) {
-  DCHECK_NE(ERR_IO_PENDING, result);
-  if (result != OK) {
-    return result;
-  }
-
-  next_state_ = STATE_PROCESS_RESPONSE_CODE;
-  return OK;
-}
-
-int SpdyProxyClientSocket::DoProcessResponseCode() {
-  using proxy_tunnel::ResponseAction;
-  switch (proxy_tunnel::response_action(response_.headers->response_code())) {
-    case ResponseAction::Establish:
-      next_state_ = STATE_OPEN;
-      return OK;
-
-    case ResponseAction::Authenticate:
-      next_state_ = STATE_OPEN;
-      SanitizeProxyAuth(response_);
-      return HandleProxyAuthChallenge(auth_.get(), &response_, net_log_);
-
-    default:
-      // Ignore response to avoid letting the proxy impersonate the target
-      // server.  (See http://crbug.com/137891.)
-      return ERR_TUNNEL_CONNECTION_FAILED;
-  }
-}
-
 // SpdyStream::Delegate methods:
 // Called when SYN frame has been sent.
 // Returns true if no more data to be sent after SYN frame.
 void SpdyProxyClientSocket::OnHeadersSent() {
-  DCHECK_EQ(next_state_, STATE_SEND_REQUEST_COMPLETE);
+  DCHECK_EQ(connect_step_, MultiplexedStep::SendRequest);
 
   OnIOComplete(OK);
 }
@@ -558,8 +508,9 @@ void SpdyProxyClientSocket::OnHeadersReceived(
   // If we've already received the reply, existing headers are too late.
   // TODO(mbelshe): figure out a way to make HEADERS frames useful after the
   //                initial response.
-  if (next_state_ != STATE_READ_REPLY_COMPLETE)
+  if (connect_step_ != MultiplexedStep::ReadHeaders) {
     return;
+  }
 
   // Save the response
   const int rv = SpdyHeadersToHttpResponse(response_headers, &response_);
@@ -632,16 +583,18 @@ void SpdyProxyClientSocket::OnTrailers(
   DUMP_WILL_BE_NOTREACHED();
 }
 
-void SpdyProxyClientSocket::OnClose(int status)  {
+void SpdyProxyClientSocket::OnClose(int status) {
   was_ever_used_ = spdy_stream_->WasEverUsed();
   spdy_stream_.reset();
 
-  bool connecting = next_state_ != STATE_DISCONNECTED &&
-      next_state_ < STATE_OPEN;
-  if (next_state_ == STATE_OPEN)
-    next_state_ = STATE_CLOSED;
-  else
-    next_state_ = STATE_DISCONNECTED;
+  const bool connecting = connect_step_ != MultiplexedStep::Disconnected &&
+                          connect_step_ != MultiplexedStep::Open &&
+                          connect_step_ != MultiplexedStep::Closed;
+  if (connect_step_ == MultiplexedStep::Open) {
+    connect_step_ = MultiplexedStep::Closed;
+  } else {
+    connect_step_ = MultiplexedStep::Disconnected;
+  }
 
   base::WeakPtr<SpdyProxyClientSocket> weak_ptr = weak_factory_.GetWeakPtr();
   CompletionOnceCallback write_callback = std::move(write_callback_);
@@ -657,8 +610,9 @@ void SpdyProxyClientSocket::OnClose(int status)  {
     OnDataReceived(std::unique_ptr<SpdyBuffer>());
   }
   // This may have been deleted by read_callback_, so check first.
-  if (weak_ptr.get() && !write_callback.is_null())
+  if (weak_ptr.get() && !write_callback.is_null()) {
     std::move(write_callback).Run(ERR_CONNECTION_CLOSED);
+  }
 }
 
 bool SpdyProxyClientSocket::CanGreaseFrameType() const {
@@ -671,15 +625,18 @@ NetLogSource SpdyProxyClientSocket::source_dependency() const {
 
 void SpdyProxyClientSocket::MaybeSendEndStream() {
   DCHECK_NE(end_stream_state_, EndStreamState::kNone);
-  if (end_stream_state_ == EndStreamState::kEndStreamSent)
+  if (end_stream_state_ == EndStreamState::kEndStreamSent) {
     return;
+  }
 
-  if (!spdy_stream_)
+  if (!spdy_stream_) {
     return;
+  }
 
   // When there is a pending write, wait until the write completes.
-  if (write_callback_)
+  if (write_callback_) {
     return;
+  }
 
   auto buffer = base::MakeRefCounted<IOBufferWithSize>(/*buffer_size=*/0);
   spdy_stream_->SendData(buffer.get(), /*length=*/0, NO_MORE_DATA_TO_SEND);

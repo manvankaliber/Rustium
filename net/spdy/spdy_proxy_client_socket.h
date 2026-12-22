@@ -36,6 +36,10 @@
 
 namespace net {
 
+namespace proxy_tunnel {
+enum class MultiplexedStep : uint8_t;
+}
+
 class IOBuffer;
 class ProxyDelegate;
 class SpdyStream;
@@ -111,22 +115,6 @@ class NET_EXPORT_PRIVATE SpdyProxyClientSocket : public ProxyClientSocket,
   NetLogSource source_dependency() const override;
 
  private:
-  enum State {
-    STATE_DISCONNECTED,
-    STATE_GENERATE_AUTH_TOKEN,
-    STATE_GENERATE_AUTH_TOKEN_COMPLETE,
-    STATE_CALCULATE_HEADERS,
-    STATE_CALCULATE_HEADERS_COMPLETE,
-    STATE_SEND_REQUEST,
-    STATE_SEND_REQUEST_COMPLETE,
-    STATE_READ_REPLY_COMPLETE,
-    STATE_PROCESS_RESPONSE_HEADERS,
-    STATE_PROCESS_RESPONSE_HEADERS_COMPLETE,
-    STATE_PROCESS_RESPONSE_CODE,
-    STATE_OPEN,
-    STATE_CLOSED
-  };
-
   // Calls `write_callback_(result)`. Used to run a callback posted to the
   // message loop.
   void RunWriteCallback(int result);
@@ -137,17 +125,12 @@ class NET_EXPORT_PRIVATE SpdyProxyClientSocket : public ProxyClientSocket,
   void OnBeforeTunnelRequestComplete(
       base::expected<HttpRequestHeaders, Error> result);
 
-  int DoLoop(int last_io_result);
+  int DoLoop(int result);
+  int CompleteConnectStep(int result);
   int DoGenerateAuthToken();
-  int DoGenerateAuthTokenComplete(int result);
   int DoCalculateHeaders();
-  int DoCalculateHeadersComplete(int result);
   int DoSendRequest();
-  int DoSendRequestComplete(int result);
-  int DoReadReplyComplete(int result);
   int DoProcessResponseHeaders();
-  int DoProcessResponseHeadersComplete(int result);
-  int DoProcessResponseCode();
 
   // Populates `data` with as much read data as possible
   // and returns the number of bytes read.
@@ -156,7 +139,7 @@ class NET_EXPORT_PRIVATE SpdyProxyClientSocket : public ProxyClientSocket,
   // Called when the peer sent END_STREAM.
   void MaybeSendEndStream();
 
-  State next_state_ = STATE_DISCONNECTED;
+  proxy_tunnel::MultiplexedStep connect_step_;
 
   // Pointer to the SPDY Stream that this sits on top of.
   base::WeakPtr<SpdyStream> spdy_stream_;
