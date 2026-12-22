@@ -20,6 +20,7 @@
 #include "net/http/http_auth_controller.h"
 #include "net/http/http_log_util.h"
 #include "net/http/http_response_headers.h"
+#include "net/http/proxy_tunnel.rs.h"
 #include "net/log/net_log_source.h"
 #include "net/log/net_log_source_type.h"
 #include "net/quic/quic_http_utils.h"
@@ -480,12 +481,13 @@ int QuicProxyClientSocket::DoProcessResponseHeadersComplete(int result) {
 }
 
 int QuicProxyClientSocket::DoProcessResponseCode() {
-  switch (response_.headers->response_code()) {
-    case 200:  // OK
+  using proxy_tunnel::ResponseAction;
+  switch (proxy_tunnel::response_action(response_.headers->response_code())) {
+    case ResponseAction::Establish:
       next_state_ = STATE_CONNECT_COMPLETE;
       return OK;
 
-    case 407:  // Proxy Authentication Required
+    case ResponseAction::Authenticate:
       next_state_ = STATE_CONNECT_COMPLETE;
       SanitizeProxyAuth(response_);
       return HandleProxyAuthChallenge(auth_.get(), &response_, net_log_);

@@ -27,6 +27,7 @@
 #include "net/http/http_request_info.h"
 #include "net/http/http_response_headers.h"
 #include "net/http/http_stream_parser.h"
+#include "net/http/proxy_tunnel.rs.h"
 #include "net/log/net_log.h"
 #include "net/log/net_log_event_type.h"
 #include "net/socket/stream_socket.h"
@@ -496,8 +497,9 @@ int HttpProxyClientSocket::DoProcessResponseHeadersComplete(int result) {
 }
 
 int HttpProxyClientSocket::DoProcessResponseCode() {
-  switch (response_.headers->response_code()) {
-    case 200:  // OK
+  using proxy_tunnel::ResponseAction;
+  switch (proxy_tunnel::response_action(response_.headers->response_code())) {
+    case ResponseAction::Establish:
       if (http_stream_parser_->IsMoreDataBuffered())
         // The proxy sent extraneous data after the headers.
         return ERR_TUNNEL_CONNECTION_FAILED;
@@ -505,28 +507,14 @@ int HttpProxyClientSocket::DoProcessResponseCode() {
       next_state_ = STATE_DONE;
       return OK;
 
-      // We aren't able to CONNECT to the remote host through the proxy.  We
-      // need to be very suspicious about the response because an active network
-      // attacker can force us into this state by masquerading as the proxy.
-      // The only safe thing to do here is to fail the connection because our
-      // client is expecting an SSL protected response.
-      // See http://crbug.com/7338.
-
-    case 407:  // Proxy Authentication Required
-      // We need this status code to allow proxy authentication.  Our
-      // authentication code is smart enough to avoid being tricked by an
-      // active network attacker.
-      // The next state is intentionally not set as it should be STATE_NONE;
+    case ResponseAction::Authenticate:
+      // Leave STATE_NONE set until authentication is restarted.
       SanitizeProxyAuth(response_);
       return HandleProxyAuthChallenge(auth_.get(), &response_, net_log_);
 
     default:
-      // Ignore response to avoid letting the proxy impersonate the target
-      // server.  (See http://crbug.com/137891.)
-      // We lose something by doing this.  We have seen proxy 403, 404, and
-      // 501 response bodies that contain a useful error message.  For
-      // example, Squid uses a 404 response to report the DNS error: "The
-      // domain name does not exist."
+      // Never pass a proxy response body off as content from the tunnel
+      // endpoint, including redirects (crbug.com/7338, crbug.com/137891).
       return ERR_TUNNEL_CONNECTION_FAILED;
   }
 }

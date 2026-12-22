@@ -612,6 +612,16 @@ fuzzer_test("http_range_fuzzer") {
   seed_corpus = "http/http_range_fuzzer_corpus"
 }
 
+rust_static_library("proxy_tunnel_rust") {
+  crate_root = "http/proxy_tunnel.rs"
+  sources = [ "http/proxy_tunnel.rs" ]
+  cxx_bindings = [ "http/proxy_tunnel.rs" ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "proxy_tunnel_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_chunked_decoder_rust") {
   crate_root = "http/http_chunked_decoder.rs"
   sources = [ "http/http_chunked_decoder.rs" ]
@@ -1808,6 +1818,7 @@ component("net") {
     ":parsed_cookie_rust",
     ":port_policy_rust",
     ":proxy_matching_rust_policy",
+    ":proxy_tunnel_rust",
     ":proxy_value_rust",
     ":referrer_policy_parser",
     ":tcp_client_socket_rust",

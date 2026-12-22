@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "base/strings/string_util.h"
+#include "base/containers/span_rust.h"
 #include "base/strings/stringprintf.h"
 #include "net/base/host_port_pair.h"
 #include "net/base/net_errors.h"
@@ -15,6 +15,7 @@
 #include "net/http/http_request_info.h"
 #include "net/http/http_response_headers.h"
 #include "net/http/http_response_info.h"
+#include "net/http/proxy_tunnel.rs.h"
 #include "url/gurl.h"
 
 namespace net {
@@ -62,34 +63,18 @@ int ProxyClientSocket::HandleProxyAuthChallenge(
 void ProxyClientSocket::SanitizeProxyAuth(HttpResponseInfo& response) {
   DCHECK(response.headers);
 
-  // Copy status line and all hop-by-hop headers to preserve keep-alive
-  // behavior.
-  const char* kHeadersToKeep[] = {
-      "connection",         "proxy-connection", "keep-alive", "trailer",
-      "transfer-encoding",  "upgrade",
-
-      "content-length",
-
-      "proxy-authenticate",
-  };
-
-  // Create a list of all present header not in |kHeadersToKeep|, and then
-  // remove them.
+  // Enumerate first. Removing names during iteration would invalidate the
+  // cursor and could leave duplicate fields in the response.
   size_t iter = 0;
   std::string header_name;
   std::string header_value;
   std::vector<std::string> headers_to_remove;
   while (response.headers->EnumerateHeaderLines(&iter, &header_name,
                                                 &header_value)) {
-    bool remove = true;
-    for (const char* header : kHeadersToKeep) {
-      if (base::EqualsCaseInsensitiveASCII(header, header_name)) {
-        remove = false;
-        break;
-      }
-    }
-    if (remove)
+    if (!proxy_tunnel::keep_challenge_header(
+            base::SpanToRustSlice(base::as_byte_span(header_name)))) {
       headers_to_remove.push_back(header_name);
+    }
   }
 
   response.headers->RemoveHeaders(headers_to_remove);
