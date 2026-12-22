@@ -5,7 +5,10 @@
 #ifndef NET_HTTP_HTTP_STREAM_FACTORY_JOB_CONTROLLER_H_
 #define NET_HTTP_HTTP_STREAM_FACTORY_JOB_CONTROLLER_H_
 
+#include <stdint.h>
+
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -27,6 +30,10 @@
 namespace net {
 
 class ProxyResolutionRequest;
+
+namespace stream_job_policy {
+enum class JobRole : uint8_t;
+}  // namespace stream_job_policy
 
 namespace test {
 
@@ -213,8 +220,10 @@ class HttpStreamFactory::JobController
   // Called when a Job succeeds.
   void OnJobSucceeded(Job* job);
 
-  // Clears inappropriate jobs before starting them.
-  void ClearInappropriateJobs();
+  // Prunes redundant jobs and determines whether the main job starts blocked.
+  void PrepareJobRace();
+
+  void ResetJob(const Job* job);
 
   // Marks completion of the |request_|.
   void MarkRequestComplete(Job* job);
@@ -236,9 +245,11 @@ class HttpStreamFactory::JobController
 
   void NotifyRequestFailed(int rv);
 
-  // Called to resume the main job with delay. Main job is resumed only when
-  // |alternative_job_| has failed or |main_job_wait_time_| elapsed.
-  void MaybeResumeMainJob(Job* job, const base::TimeDelta& delay);
+  // Unblocks the main job if the callback advances the race. Connection
+  // initialization can preserve the delay to give QUIC a head start.
+  void MaybeResumeMainJob(
+      Job* job,
+      std::optional<int> initialization_result = std::nullopt);
 
   // Posts a task to resume the main job after |delay|.
   void ResumeMainJobLater(const base::TimeDelta& delay);
@@ -276,10 +287,7 @@ class HttpStreamFactory::JobController
   // Returns whether |job| is an orphaned job.
   bool IsJobOrphaned(Job* job) const;
 
-  // Returns true if `job` is the QUIC job whose progress gates `main_job_`.
-  // `dns_alpn_h3_job_` gates it only while `alternative_job_` does not exist,
-  // matching MaybeResumeMainJob().
-  bool IsQuicJobGatingMainJob(const Job* job) const;
+  stream_job_policy::JobRole GetJobRole(const Job* job) const;
 
   // Calculates why Chrome uses a specific transport protocol for HTTP semantics
   // and returns it as an enum.

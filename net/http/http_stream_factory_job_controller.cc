@@ -4,6 +4,8 @@
 
 #include "net/http/http_stream_factory_job_controller.h"
 
+#include <stddef.h>
+
 #include <algorithm>
 #include <string>
 #include <utility>
@@ -34,6 +36,7 @@
 #include "net/http/http_stream_key.h"
 #include "net/http/http_stream_pool.h"
 #include "net/http/http_stream_pool_request_info.h"
+#include "net/http/stream_job_policy.rs.h"
 #include "net/http/transport_security_state.h"
 #include "net/log/net_log.h"
 #include "net/log/net_log_event_type.h"
@@ -52,6 +55,8 @@
 namespace net {
 
 namespace {
+
+using stream_job_policy::JobRole;
 
 // Returns parameters associated with the proxy resolution.
 base::DictValue NetLogHttpStreamJobProxyChainResolved(
@@ -441,43 +446,24 @@ void HttpStreamFactory::JobController::OnStreamFailed(Job* job, int status) {
     dns_alpn_h3_job_net_error_ = status;
   }
 
-  MaybeResumeMainJob(job, base::TimeDelta());
+  MaybeResumeMainJob(job);
 
-  if (IsJobOrphaned(job)) {
-    // We have bound a job to the associated HttpStreamRequest, |job| has been
-    // orphaned.
-    OnOrphanedJobComplete(job);
-    return;
-  }
-
-  if (!request_) {
-    return;
-  }
-  DCHECK_NE(OK, status);
-  DCHECK(job);
-
-  if (!bound_job_) {
-    if (GetJobCount() >= 2) {
-      // Hey, we've got other jobs! Maybe one of them will succeed, let's just
-      // ignore this failure.
-      if (job->job_type() == MAIN) {
-        DCHECK_EQ(main_job_.get(), job);
-        main_job_.reset();
-      } else if (job->job_type() == ALTERNATIVE) {
-        DCHECK_EQ(alternative_job_.get(), job);
-        alternative_job_.reset();
-      } else if (job->job_type() == WS_OVER_H3) {
-        CHECK_EQ(ws_over_h3_job_.get(), job);
-        ws_over_h3_job_.reset();
-      } else {
-        DCHECK_EQ(job->job_type(), DNS_ALPN_H3);
-        DCHECK_EQ(dns_alpn_h3_job_.get(), job);
-        dns_alpn_h3_job_.reset();
-      }
+  using Action = stream_job_policy::StreamFailureAction;
+  switch (stream_job_policy::plan_stream_failure(
+      IsJobOrphaned(job), bound_job_ != nullptr, GetJobCount())) {
+    case Action::CompleteOrphan:
+      OnOrphanedJobComplete(job);
       return;
-    } else {
+    case Action::WaitForOtherJobs:
+      ResetJob(job);
+      return;
+    case Action::BindFailedJob:
+      DCHECK(request_);
       BindJob(job);
-    }
+      break;
+    case Action::ReportFailure:
+      DCHECK(request_);
+      break;
   }
 
   NotifyOnStreamCreationAttempted(status);
@@ -512,7 +498,7 @@ void HttpStreamFactory::JobController::OnCertificateError(
     Job* job,
     int status,
     const SSLInfo& ssl_info) {
-  MaybeResumeMainJob(job, base::TimeDelta());
+  MaybeResumeMainJob(job);
 
   if (IsJobOrphaned(job)) {
     // We have bound a job to the associated HttpStreamRequest, |job| has been
@@ -535,7 +521,7 @@ void HttpStreamFactory::JobController::OnCertificateError(
 void HttpStreamFactory::JobController::OnNeedsClientAuth(
     Job* job,
     SSLCertRequestInfo* cert_info) {
-  MaybeResumeMainJob(job, base::TimeDelta());
+  MaybeResumeMainJob(job);
 
   if (IsJobOrphaned(job)) {
     // We have bound a job to the associated HttpStreamRequest, |job| has been
@@ -558,7 +544,7 @@ void HttpStreamFactory::JobController::OnNeedsProxyAuth(
     const HttpResponseInfo& proxy_response,
     const ProxyInfo& used_proxy_info,
     HttpAuthController* auth_controller) {
-  MaybeResumeMainJob(job, base::TimeDelta());
+  MaybeResumeMainJob(job);
 
   if (IsJobOrphaned(job)) {
     // We have bound a job to the associated HttpStreamRequest, |job| has been
@@ -601,6 +587,11 @@ void HttpStreamFactory::JobController::OnPreconnectsComplete(Job* job,
 }
 
 void HttpStreamFactory::JobController::OnOrphanedJobComplete(const Job* job) {
+  ResetJob(job);
+  MaybeNotifyFactoryOfCompletion();
+}
+
+void HttpStreamFactory::JobController::ResetJob(const Job* job) {
   if (job->job_type() == MAIN) {
     DCHECK_EQ(main_job_.get(), job);
     main_job_.reset();
@@ -615,8 +606,6 @@ void HttpStreamFactory::JobController::OnOrphanedJobComplete(const Job* job) {
     DCHECK_EQ(dns_alpn_h3_job_.get(), job);
     dns_alpn_h3_job_.reset();
   }
-
-  MaybeNotifyFactoryOfCompletion();
 }
 
 void HttpStreamFactory::JobController::AddConnectionAttemptsToRequest(
@@ -671,79 +660,68 @@ bool HttpStreamFactory::JobController::
 
 void HttpStreamFactory::JobController::MaybeResumeMainJob(
     Job* job,
-    const base::TimeDelta& delay) {
-  DCHECK(delay == base::TimeDelta() || delay == main_job_wait_time_);
-  DCHECK(job == main_job_.get() || job == alternative_job_.get() ||
-         job == dns_alpn_h3_job_.get() || job == ws_over_h3_job_.get());
+    std::optional<int> initialization_result) {
+  if (initialization_result == OK) {
+    return;
+  }
+  using Trigger = stream_job_policy::ResumeTrigger;
+  Trigger trigger = Trigger::Unconditional;
+  if (initialization_result == ERR_IO_PENDING) {
+    trigger = Trigger::ConnectionPending;
+  } else if (initialization_result == ERR_DNS_NO_MATCHING_SUPPORTED_ALPN) {
+    trigger = Trigger::DnsAlpnUnavailable;
+  } else if (initialization_result) {
+    trigger = Trigger::ConnectionError;
+  }
 
-  if (job == main_job_.get()) {
-    return;
+  const JobRole role = GetJobRole(job);
+  DCHECK_NE(role, JobRole::Untracked);
+  const auto plan = stream_job_policy::plan_main_job_resume(
+      role, trigger, main_job_ != nullptr, alternative_job_ != nullptr);
+  base::TimeDelta delay =
+      plan.clear_delay ? base::TimeDelta() : main_job_wait_time_;
+  if (plan.initialization_failed) {
+    quic_job_initialization_failed_ = true;
+    if (features::kAsyncDnsQuicJobFastFail.Get()) {
+      delay = base::TimeDelta();
+    }
   }
-  if (job == dns_alpn_h3_job_.get() && alternative_job_) {
-    return;
-  }
-  if (!main_job_) {
+  if (!plan.unblock) {
     return;
   }
 
   main_job_is_blocked_ = false;
   main_job_wait_time_ = delay;
 
-  if (!main_job_->is_waiting()) {
-    // There are two cases where the main job is not in WAIT state:
-    //   1) The main job hasn't got to waiting state, do not yet post a task to
-    //      resume since that will happen in ShouldWait().
-    //   2) The main job has passed waiting state, so the main job does not need
-    //      to be resumed.
-    return;
+  // A job that has yet to reach WAIT will schedule its timer in ShouldWait().
+  // A job that has passed WAIT does not need to be resumed.
+  if (main_job_->is_waiting()) {
+    ResumeMainJobLater(main_job_wait_time_);
   }
-
-  ResumeMainJobLater(main_job_wait_time_);
 }
 
 void HttpStreamFactory::JobController::OnConnectionInitialized(Job* job,
                                                                int rv) {
-  if (rv != OK) {
-    // `rv` is either `ERR_IO_PENDING` (the QUIC crypto handshake is in flight,
-    // so unblock the main job and start its delayed-TCP wait timer) or an
-    // actual connection initiation error (resume immediately if FastFail is
-    // enabled, or if DNS has no QUIC endpoint for `job`).
-    base::TimeDelta delay = main_job_wait_time_;
-    if (IsQuicJobGatingMainJob(job) && rv != ERR_IO_PENDING) {
-      // The QUIC job's first failure is reported here, not by
-      // OnQuicAttemptFailed(). Ignore its later attempt failures, so that both
-      // FastFail arms handle and record the same population.
-      quic_job_initialization_failed_ = true;
-      if (features::kAsyncDnsQuicJobFastFail.Get() ||
-          rv == ERR_DNS_NO_MATCHING_SUPPORTED_ALPN) {
-        delay = base::TimeDelta();
-      }
-    }
-    return MaybeResumeMainJob(job, delay);
-  }
+  MaybeResumeMainJob(job, rv);
 }
 
 void HttpStreamFactory::JobController::OnQuicAttemptFailed(Job* job, int rv) {
-  if (!IsQuicJobGatingMainJob(job) || quic_job_initialization_failed_) {
-    return;
-  }
-  // Return early if the main job is not actively waiting for its delay timer.
-  if (!main_job_ || main_job_is_blocked_ || main_job_is_resumed_ ||
-      main_job_wait_time_.is_zero()) {
+  if (!stream_job_policy::is_delayed_main_waiting_on_quic(
+          GetJobRole(job), alternative_job_ != nullptr,
+          {.has_main_job = main_job_ != nullptr,
+           .blocked = main_job_is_blocked_,
+           .resumed = main_job_is_resumed_,
+           .delay_us = main_job_wait_time_.InMicroseconds(),
+           .initialization_failed = quic_job_initialization_failed_})) {
     return;
   }
 
   net_log_.AddEventWithNetErrorCode(
       NetLogEventType::HTTP_STREAM_JOB_CONTROLLER_QUIC_ATTEMPT_FAILED, rv);
 
-  // Recorded regardless of FastFail so that the arms can be compared, and only
-  // for the first such failure because the main job keeps waiting without
-  // FastFail. Not recorded once another job is bound, since the request no
-  // longer waits for the main job.
+  // Compare both FastFail arms while the request still depends on this race.
   if (!main_job_wait_remaining_recorded_ && !IsJobOrphaned(job)) {
     main_job_wait_remaining_recorded_ = true;
-    // The main job reaches STATE_WAIT synchronously in Job::Start(), before
-    // any attempt failure can be reported, and stays there until resumed.
     CHECK(main_job_->is_waiting());
     base::UmaHistogramTimes(
         "Net.HttpJob.MainJobWaitRemainingOnQuicAttemptFailure",
@@ -751,30 +729,22 @@ void HttpStreamFactory::JobController::OnQuicAttemptFailed(Job* job, int rv) {
                  main_job_resume_time_ - base::TimeTicks::Now()));
   }
 
-  if (!features::kAsyncDnsQuicJobFastFail.Get()) {
-    return;
+  if (features::kAsyncDnsQuicJobFastFail.Get()) {
+    MaybeResumeMainJob(job);
   }
-  MaybeResumeMainJob(job, base::TimeDelta());
 }
 
 bool HttpStreamFactory::JobController::ShouldWait(Job* job) {
-  // The `alternative_job_`, `dns_alpn_h3_job_`, and `ws_over_h3_job_` never
-  // wait.
-  if (job == alternative_job_.get() || job == dns_alpn_h3_job_.get() ||
-      job == ws_over_h3_job_.get()) {
-    return false;
-  }
-  DCHECK_EQ(main_job_.get(), job);
-  if (main_job_is_blocked_) {
-    return true;
-  }
+  const JobRole role = GetJobRole(job);
+  DCHECK_NE(role, JobRole::Untracked);
 
-  if (main_job_wait_time_.is_zero()) {
-    return false;
+  using Action = stream_job_policy::MainWaitAction;
+  const auto action = stream_job_policy::main_job_wait_action(
+      role, main_job_is_blocked_, main_job_wait_time_.InMicroseconds());
+  if (action == Action::WaitForTimer) {
+    ResumeMainJobLater(main_job_wait_time_);
   }
-
-  ResumeMainJobLater(main_job_wait_time_);
-  return true;
+  return action != Action::Proceed;
 }
 
 const NetLogWithSource* HttpStreamFactory::JobController::GetNetLog() const {
@@ -786,13 +756,12 @@ void HttpStreamFactory::JobController::MaybeSetWaitTimeForMainJob(
   if (main_job_is_blocked_) {
     const bool has_available_spdy_session =
         main_job_->HasAvailableSpdySession();
-    if (!delay_main_job_with_available_spdy_session_ &&
-        has_available_spdy_session) {
-      main_job_wait_time_ = base::TimeDelta();
-    } else {
-      main_job_wait_time_ =
-          std::min(delay, base::Seconds(kMaxDelayTimeForMainJobSecs));
-    }
+    const int64_t delay_us = stream_job_policy::cap_main_job_delay(
+        delay.InMicroseconds(),
+        base::Seconds(kMaxDelayTimeForMainJobSecs).InMicroseconds(),
+        has_available_spdy_session,
+        delay_main_job_with_available_spdy_session_);
+    main_job_wait_time_ = base::Microseconds(delay_us);
     if (has_available_spdy_session) {
       UMA_HISTOGRAM_TIMES("Net.HttpJob.MainJobWaitTimeWithAvailableSpdySession",
                           main_job_wait_time_);
@@ -1117,17 +1086,7 @@ int HttpStreamFactory::JobController::DoCreateJobs() {
         management_config_);
   }
 
-  ClearInappropriateJobs();
-
-  if (main_job_ && (alternative_job_ || ws_over_h3_job_ ||
-                    (dns_alpn_h3_job_ &&
-                     (!main_job_->TargettedSocketGroupHasActiveSocket() &&
-                      !main_job_->HasAvailableSpdySession())))) {
-    // We don't block |main_job_| when |alternative_job_| doesn't exists and
-    // |dns_alpn_h3_job_| exists and an active socket is available for
-    // |main_job_|. This is intended to make the fallback logic faster.
-    main_job_is_blocked_ = true;
-  }
+  PrepareJobRace();
 
   if (alternative_job_) {
     alternative_job_->Start(request_->stream_type());
@@ -1147,29 +1106,46 @@ int HttpStreamFactory::JobController::DoCreateJobs() {
   return OK;
 }
 
-void HttpStreamFactory::JobController::ClearInappropriateJobs() {
+void HttpStreamFactory::JobController::PrepareJobRace() {
   if (ws_over_h3_job_) {
-    // `alternative_job_` and `dns_alpn_h3_job_` should not exist for
-    // WebSocket requests.
+    // Alternative-service jobs are only created for non-WebSocket requests.
     CHECK(!alternative_job_);
     CHECK(!dns_alpn_h3_job_);
   }
 
-  if (dns_alpn_h3_job_ && dns_alpn_h3_job_->HasAvailableQuicSession()) {
-    // Clear |main_job_| and |alternative_job_| here not to start them when
-    // there is an active session available for |dns_alpn_h3_job_|.
+  const bool dns_reuses_session =
+      dns_alpn_h3_job_ && dns_alpn_h3_job_->HasAvailableQuicSession();
+  bool alternative_reuses_session = false;
+  bool alternative_matches_dns = false;
+  if (!dns_reuses_session && alternative_job_ && dns_alpn_h3_job_) {
+    alternative_reuses_session = alternative_job_->HasAvailableQuicSession();
+    if (!alternative_reuses_session) {
+      alternative_matches_dns =
+          advertised_alt_svc_.info.alternative_service() ==
+          GetAlternativeServiceForDnsJob(request_info_.url);
+    }
+  }
+  const auto plan = stream_job_policy::prepare_job_race(
+      {.has_main = main_job_ != nullptr,
+       .has_alternative = alternative_job_ != nullptr,
+       .has_dns = dns_alpn_h3_job_ != nullptr,
+       .has_websocket_h3 = ws_over_h3_job_ != nullptr,
+       .dns_reuses_session = dns_reuses_session,
+       .alternative_reuses_session = alternative_reuses_session,
+       .alternative_matches_dns = alternative_matches_dns});
+  if (plan.cancel_main_and_alternative) {
     main_job_.reset();
     alternative_job_.reset();
   }
-
-  if (alternative_job_ && dns_alpn_h3_job_ &&
-      (alternative_job_->HasAvailableQuicSession() ||
-       (advertised_alt_svc_.info.alternative_service() ==
-        GetAlternativeServiceForDnsJob(request_info_.url)))) {
-    // Clear |dns_alpn_h3_job_|, when there is an active session available for
-    // |alternative_job_| or |alternative_job_| was created for the same
-    // destination.
+  if (plan.cancel_dns) {
     dns_alpn_h3_job_.reset();
+  }
+  using Start = stream_job_policy::MainStart;
+  if (plan.main_start == Start::Block ||
+      (plan.main_start == Start::CheckForReuse &&
+       !main_job_->TargettedSocketGroupHasActiveSocket() &&
+       !main_job_->HasAvailableSpdySession())) {
+    main_job_is_blocked_ = true;
   }
 }
 
@@ -1201,64 +1177,29 @@ void HttpStreamFactory::JobController::OrphanUnboundJob() {
   DCHECK(request_);
   DCHECK(bound_job_);
 
-  if (bound_job_->job_type() == MAIN) {
-    // Allow |alternative_job_| and |dns_alpn_h3_job_| to run to completion,
-    // rather than resetting them to check if there is any broken alternative
-    // service to report. OnOrphanedJobComplete() will clean up |this| when the
-    // jobs complete.
-    if (alternative_job_) {
-      DCHECK(!is_websocket_);
-      alternative_job_->Orphan();
+  const JobRole winner = GetJobRole(bound_job_);
+  const auto plan = stream_job_policy::plan_unbound_jobs(
+      winner, alternative_job_ != nullptr, dns_alpn_h3_job_ != nullptr,
+      alternative_job_failed_on_default_network_,
+      dns_alpn_h3_job_failed_on_default_network_);
+  if (plan.cancel_main) {
+    if (winner == JobRole::Alternative) {
+      DCHECK(!main_job_ || alternative_job_net_error_ == OK);
+    } else if (winner == JobRole::DnsH3) {
+      DCHECK(!main_job_ || dns_alpn_h3_job_net_error_ == OK);
     }
-    if (dns_alpn_h3_job_) {
-      DCHECK(!is_websocket_);
-      dns_alpn_h3_job_->Orphan();
-    }
-    ws_over_h3_job_.reset();
-    return;
-  }
-
-  if (bound_job_->job_type() == ALTERNATIVE) {
-    if (!alternative_job_failed_on_default_network_ && !dns_alpn_h3_job_) {
-      // |request_| is bound to the alternative job and the alternative job
-      // succeeds on the default network, and there is no DNS alt job. This
-      // means that the main job is no longer needed, so cancel it now. Pending
-      // ConnectJobs will return established sockets to socket pools if
-      // applicable.
-      // https://crbug.com/757548.
-      // The main job still needs to run if the alternative job succeeds on the
-      // alternate network in order to figure out whether QUIC should be marked
-      // as broken until the default network changes. And also the main job
-      // still needs to run if the DNS alt job exists to figure out whether
-      // the DNS alpn service is broken.
-      DCHECK(!main_job_ || (alternative_job_net_error_ == OK));
-      main_job_.reset();
-    }
-    // Allow |dns_alpn_h3_job_| to run to completion, rather than resetting
-    // it to check if there is any broken alternative service to report.
-    // OnOrphanedJobComplete() will clean up |this| when the job completes.
-    if (dns_alpn_h3_job_) {
-      DCHECK(!is_websocket_);
-      dns_alpn_h3_job_->Orphan();
-    }
-  }
-  if (bound_job_->job_type() == DNS_ALPN_H3) {
-    if (!dns_alpn_h3_job_failed_on_default_network_ && !alternative_job_) {
-      DCHECK(!main_job_ || (dns_alpn_h3_job_net_error_ == OK));
-      main_job_.reset();
-    }
-    // Allow |alternative_job_| to run to completion, rather than resetting
-    // it to check if there is any broken alternative service to report.
-    // OnOrphanedJobComplete() will clean up |this| when the job completes.
-    if (alternative_job_) {
-      DCHECK(!is_websocket_);
-      alternative_job_->Orphan();
-    }
-  }
-
-  // When `ws_over_h3_job_` is bound, the H3 path won. Reset `main_job_`.
-  if (bound_job_->job_type() == WS_OVER_H3) {
     main_job_.reset();
+  }
+  if (plan.orphan_alternative) {
+    DCHECK(!is_websocket_);
+    alternative_job_->Orphan();
+  }
+  if (plan.orphan_dns) {
+    DCHECK(!is_websocket_);
+    dns_alpn_h3_job_->Orphan();
+  }
+  if (plan.cancel_websocket_h3) {
+    ws_over_h3_job_.reset();
   }
 }
 
@@ -1304,38 +1245,38 @@ void HttpStreamFactory::JobController::MaybeReportBrokenAlternativeService(
     int alt_job_net_error,
     bool alt_job_failed_on_default_network,
     const std::string& histogram_name_for_failure) {
-  // If alternative job succeeds on the default network, no brokenness to
-  // report.
-  if (alt_job_net_error == OK && !alt_job_failed_on_default_network) {
-    return;
+  using Failure = stream_job_policy::AlternativeFailure;
+  Failure failure = Failure::Other;
+  switch (alt_job_net_error) {
+    case OK:
+      failure = Failure::Succeeded;
+      break;
+    case ERR_DNS_NO_MATCHING_SUPPORTED_ALPN:
+      failure = Failure::DnsAlpnUnavailable;
+      break;
+    case ERR_NETWORK_CHANGED:
+    case ERR_INTERNET_DISCONNECTED:
+      failure = Failure::NetworkUnavailable;
+      break;
+    case ERR_NAME_NOT_RESOLVED:
+      failure = request_info_.url.host() == alt_service.host
+                    ? Failure::OriginNameNotResolved
+                    : Failure::Other;
+      break;
   }
 
-  // No brokenness to report if the main job fails.
-  if (main_job_net_error_ != OK) {
-    return;
-  }
-
-  // No need to record DNS_NO_MATCHING_SUPPORTED_ALPN error.
-  if (alt_job_net_error == ERR_DNS_NO_MATCHING_SUPPORTED_ALPN) {
-    return;
-  }
-
-  if (alt_job_failed_on_default_network && alt_job_net_error == OK) {
-    // Alternative job failed on the default network but succeeds on the
-    // non-default network, mark alternative service broken until the default
-    // network changes.
-    session_->http_server_properties()
-        ->MarkAlternativeServiceBrokenUntilDefaultNetworkChanges(
-            alt_service, request_info_.network_anonymization_key);
-    return;
-  }
-
-  if (alt_job_net_error == ERR_NETWORK_CHANGED ||
-      alt_job_net_error == ERR_INTERNET_DISCONNECTED ||
-      (alt_job_net_error == ERR_NAME_NOT_RESOLVED &&
-       request_info_.url.GetHost() == alt_service.host)) {
-    // No need to mark alternative service as broken.
-    return;
+  using Action = stream_job_policy::BrokennessAction;
+  switch (stream_job_policy::plan_alternative_brokenness(
+      failure, main_job_net_error_ == OK, alt_job_failed_on_default_network)) {
+    case Action::Ignore:
+      return;
+    case Action::UntilDefaultNetworkChanges:
+      session_->http_server_properties()
+          ->MarkAlternativeServiceBrokenUntilDefaultNetworkChanges(
+              alt_service, request_info_.network_anonymization_key);
+      return;
+    case Action::MarkBroken:
+      break;
   }
 
   // Report brokenness if alternative job failed.
@@ -1442,20 +1383,22 @@ HttpStreamFactory::JobController::GetAdvertisedAltSvcInternal(
     return AdvertisedAlternativeService();
   }
 
-  bool quic_advertised = false;
-  bool quic_all_broken = true;
+  const size_t no_candidate = alternative_service_info_vector.size();
+  using QuicState = stream_job_policy::AdvertisedQuicState;
+  using Probe = stream_job_policy::AltSvcProbe;
+  stream_job_policy::AltSvcSelection selection{.selected_index = no_candidate,
+                                               .quic_state = QuicState::Unknown,
+                                               .logged_broken = false};
+  const stream_job_policy::AltSvcRules rules{
+      .origin_port = request_info.url.EffectiveIntPort(),
+      .allow_user_ports =
+          session_->params().enable_user_alternate_protocol_ports,
+      .allow_http2 = session_->params().enable_http2_alternative_service};
 
-  // First alternative service that is not marked as broken.
-  AlternativeServiceInfo first_alternative_service_info;
-
-  bool is_any_broken = false;
-  for (const AlternativeServiceInfo& alternative_service_info :
-       alternative_service_info_vector) {
+  for (size_t i = 0; i < no_candidate; ++i) {
+    const AlternativeServiceInfo& alternative_service_info =
+        alternative_service_info_vector[i];
     DCHECK(IsAlternateProtocolValid(alternative_service_info.protocol()));
-    if (!quic_advertised &&
-        alternative_service_info.protocol() == NextProto::kProtoQUIC) {
-      quic_advertised = true;
-    }
     const bool is_broken = http_server_properties.IsAlternativeServiceBroken(
         alternative_service_info.alternative_service(),
         request_info.network_anonymization_key);
@@ -1463,57 +1406,24 @@ HttpStreamFactory::JobController::GetAdvertisedAltSvcInternal(
         NetLogEventType::HTTP_STREAM_JOB_CONTROLLER_ALT_SVC_FOUND, [&] {
           return NetLogAltSvcParams(&alternative_service_info, is_broken);
         });
-    if (is_broken) {
-      if (!is_any_broken) {
-        // Only log the broken alternative service once per request.
-        is_any_broken = true;
+
+    switch (stream_job_policy::consider_alt_svc(
+        selection, rules, i, no_candidate,
+        alternative_service_info.protocol() == NextProto::kProtoQUIC, is_broken,
+        alternative_service_info.alternative_service().port)) {
+      case Probe::Skip:
+        continue;
+      case Probe::LogBroken:
         HistogramAlternateProtocolUsage(ALTERNATE_PROTOCOL_USAGE_BROKEN,
                                         HasGoogleHost(request_info.url));
-      }
-      continue;
-    }
-
-    // Some shared unix systems may have user home directories (like
-    // http://foo.com/~mike) which allow users to emit headers.  This is a bad
-    // idea already, but with Alternate-Protocol, it provides the ability for a
-    // single user on a multi-user system to hijack the alternate protocol.
-    // These systems also enforce ports <1024 as restricted ports.  So don't
-    // allow protocol upgrades to user-controllable ports.
-    const int kUnrestrictedPort = 1024;
-    if (!session_->params().enable_user_alternate_protocol_ports &&
-        (alternative_service_info.alternative_service().port >=
-             kUnrestrictedPort &&
-         request_info.url.EffectiveIntPort() < kUnrestrictedPort)) {
-      continue;
-    }
-
-    if (alternative_service_info.protocol() == NextProto::kProtoHTTP2) {
-      if (!session_->params().enable_http2_alternative_service) {
         continue;
-      }
-
-      // Cache this entry if we don't have a non-broken Alt-Svc yet.
-      if (first_alternative_service_info.protocol() ==
-          NextProto::kProtoUnknown) {
-        first_alternative_service_info = alternative_service_info;
-      }
-      continue;
+      case Probe::CheckQuic:
+        break;
     }
-
     DCHECK_EQ(NextProto::kProtoQUIC, alternative_service_info.protocol());
-    quic_all_broken = false;
-    if (!session_->IsQuicEnabled()) {
-      continue;
-    }
-
-    if (!request_info.url.SchemeIs(url::kHttpsScheme)) {
-      continue;
-    }
-
-    // If there is no QUIC version in the advertised versions that is
-    // supported, ignore this entry.
-    if (SelectQuicVersion(alternative_service_info.advertised_versions()) ==
-        quic::ParsedQuicVersion::Unsupported()) {
+    if (!session_->IsQuicEnabled() ||
+        SelectQuicVersion(alternative_service_info.advertised_versions()) ==
+            quic::ParsedQuicVersion::Unsupported()) {
       continue;
     }
 
@@ -1533,36 +1443,36 @@ HttpStreamFactory::JobController::GetAdvertisedAltSvcInternal(
       continue;
     }
 
-    if (session_->quic_session_pool()->CanUseExistingSession(
-            session_key, url::SchemeHostPort(destination))) {
-      return {alternative_service_info, AdvertisedAltSvcState::kQuicNotBroken};
+    const bool reuses_session =
+        session_->quic_session_pool()->CanUseExistingSession(
+            session_key, url::SchemeHostPort(destination));
+    const bool can_connect =
+        !reuses_session && IsQuicAllowedForHost(destination.GetHost());
+    if (stream_job_policy::consider_quic_destination(
+            selection, i, no_candidate, reuses_session, can_connect)) {
+      break;
     }
-
-    if (!IsQuicAllowedForHost(destination.GetHost())) {
-      continue;
-    }
-
-    // Cache this entry if we don't have a non-broken Alt-Svc yet.
-    if (first_alternative_service_info.protocol() == NextProto::kProtoUnknown) {
-      first_alternative_service_info = alternative_service_info;
-    }
-  }
-
-  // Ask delegate to mark QUIC as broken for the origin.
-  if (quic_advertised && quic_all_broken && delegate != nullptr) {
-    delegate->OnQuicBroken();
   }
 
   AdvertisedAltSvcState state = AdvertisedAltSvcState::kUnknown;
-  if (quic_advertised) {
-    if (quic_all_broken) {
+  switch (selection.quic_state) {
+    case QuicState::Unknown:
+      break;
+    case QuicState::Broken:
       state = AdvertisedAltSvcState::kQuicBroken;
-    } else {
+      if (delegate) {
+        delegate->OnQuicBroken();
+      }
+      break;
+    case QuicState::NotBroken:
       state = AdvertisedAltSvcState::kQuicNotBroken;
-    }
+      break;
   }
 
-  return {first_alternative_service_info, state};
+  return {selection.selected_index == no_candidate
+              ? AlternativeServiceInfo()
+              : alternative_service_info_vector[selection.selected_index],
+          state};
 }
 
 quic::ParsedQuicVersion HttpStreamFactory::JobController::SelectQuicVersion(
@@ -1582,10 +1492,22 @@ bool HttpStreamFactory::JobController::IsJobOrphaned(Job* job) const {
   return !request_ || (job_bound_ && bound_job_ != job);
 }
 
-bool HttpStreamFactory::JobController::IsQuicJobGatingMainJob(
-    const Job* job) const {
-  return job && (job == alternative_job_.get() ||
-                 (job == dns_alpn_h3_job_.get() && !alternative_job_));
+JobRole HttpStreamFactory::JobController::GetJobRole(const Job* job) const {
+  if (job) {
+    if (job == main_job_.get()) {
+      return JobRole::Main;
+    }
+    if (job == alternative_job_.get()) {
+      return JobRole::Alternative;
+    }
+    if (job == dns_alpn_h3_job_.get()) {
+      return JobRole::DnsH3;
+    }
+    if (job == ws_over_h3_job_.get()) {
+      return JobRole::WebSocketH3;
+    }
+  }
+  return JobRole::Untracked;
 }
 
 AlternateProtocolUsage
