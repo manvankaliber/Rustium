@@ -17,6 +17,7 @@
 #include "base/check_op.h"
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
+#include "base/containers/span_rust.h"
 #include "base/feature_list.h"
 #include "base/file_version_info.h"
 #include "base/functional/bind.h"
@@ -97,6 +98,7 @@
 #include "net/storage_access_api/status.h"
 #include "net/url_request/clear_site_data.h"
 #include "net/url_request/redirect_util.h"
+#include "net/url_request/request_http_job.rs.h"
 #include "net/url_request/url_request.h"
 #include "net/url_request/url_request_context.h"
 #include "net/url_request/url_request_error_job.h"
@@ -108,7 +110,6 @@
 #include "url/origin.h"
 #include "url/url_constants.h"
 
-
 #if BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
 #include "net/device_bound_sessions/registration_fetcher_param.h"
 #include "net/device_bound_sessions/session_challenge_param.h"
@@ -119,12 +120,67 @@ namespace net {
 
 namespace {
 
-const size_t kMaxNestedSourceStreamDepth = 10;
+namespace job_policy = request_http_job;
 
-bool ShouldForceIgnoreSiteForCookies(const URLRequest& request) {
+rust::Slice<const uint8_t> JobPolicyBytes(std::string_view value) {
+  return base::SpanToRustSlice(base::as_byte_span(value));
+}
+
+// Delegate calls keep their original ordering. The cookie access delegate is
+// consulted even if the request delegate also bypasses SameSite checks.
+job_policy::CookieContext CookieContextForJob(const URLRequest& request,
+                                              const CookieStore& cookie_store) {
   NetworkDelegate* network_delegate = request.network_delegate();
-  return network_delegate &&
-         network_delegate->ShouldForceIgnoreSiteForCookies(request);
+  const bool network_ignores_same_site =
+      network_delegate &&
+      network_delegate->ShouldForceIgnoreSiteForCookies(request);
+  const auto* access_delegate = cookie_store.cookie_access_delegate();
+  const bool store_ignores_same_site =
+      access_delegate &&
+      access_delegate->ShouldIgnoreSameSiteRestrictions(
+          request.url(), request.site_for_cookies(),
+          request.isolation_info().top_frame_origin().value_or(url::Origin()));
+  const bool main_frame = request.isolation_info().request_type() ==
+                          IsolationInfo::RequestType::kMainFrame;
+  return job_policy::cookie_context(
+      network_ignores_same_site, store_ignores_same_site, main_frame,
+      !main_frame && request.force_main_frame_for_same_site_cookies());
+}
+
+// Keep Chromium's error values as the source of truth across the bridge.
+constexpr job_policy::StartErrors kStartErrors{
+    OK, ERR_SSL_CLIENT_AUTH_CERT_NEEDED, ERR_LOCAL_NETWORK_PERMISSION_MISSING,
+    ERR_DNS_NAME_HTTPS_ONLY, ERR_CERT_KNOWN_INTERCEPTION_BLOCKED};
+constexpr job_policy::ReadErrors kReadErrors{ERR_IO_PENDING,
+                                             ERR_CONTENT_LENGTH_MISMATCH,
+                                             ERR_INCOMPLETE_CHUNKED_ENCODING};
+
+static_assert(PRIVACY_MODE_DISABLED ==
+              static_cast<int>(job_policy::CookiePrivacy::Allowed));
+static_assert(PRIVACY_MODE_ENABLED ==
+              static_cast<int>(job_policy::CookiePrivacy::Blocked));
+static_assert(
+    PRIVACY_MODE_ENABLED_WITHOUT_CLIENT_CERTS ==
+    static_cast<int>(job_policy::CookiePrivacy::BlockedWithoutClientCerts));
+static_assert(PRIVACY_MODE_ENABLED_PARTITIONED_STATE_ALLOWED ==
+              static_cast<int>(job_policy::CookiePrivacy::PartitionedOnly));
+
+static_assert(
+    static_cast<int>(NetworkDelegate::PrivacySetting::kStateAllowed) ==
+    static_cast<int>(job_policy::DelegatePrivacy::Allowed));
+static_assert(
+    static_cast<int>(NetworkDelegate::PrivacySetting::kStateDisallowed) ==
+    static_cast<int>(job_policy::DelegatePrivacy::Blocked));
+static_assert(
+    static_cast<int>(
+        NetworkDelegate::PrivacySetting::kPartitionedStateAllowedOnly) ==
+    static_cast<int>(job_policy::DelegatePrivacy::PartitionedOnly));
+
+// is_valid() gates the certificate status check for both HSTS and DBSC.
+bool CanProcessSecureResponseHeaders(const SSLInfo& ssl_info) {
+  const bool valid = ssl_info.is_valid();
+  return job_policy::can_process_secure_response_headers(
+      valid, valid && IsCertStatusError(ssl_info.cert_status));
 }
 
 base::DictValue CookieInclusionStatusNetLogParams(
@@ -257,7 +313,6 @@ ContentEncodingType ToContentEncodingType(SourceStreamType type) {
   }
 }
 
-
 // These values are persisted to logs. Entries should not be renumbered and
 // numeric values should never be reused.
 // LINT.IfChange(HttpRequestSSLUpgradeDecision)
@@ -319,7 +374,7 @@ bool ClearSiteDataHeaderContainsCookiesOrWildcard(
   size_t iter = 0;
   while (auto maybe_token =
              headers->EnumerateHeader(&iter, kClearSiteDataHeader)) {
-    if (maybe_token == kDatatypeCookies || maybe_token == kDatatypeWildcard) {
+    if (job_policy::clears_cookies(JobPolicyBytes(*maybe_token))) {
       return true;
     }
   }
@@ -335,8 +390,8 @@ const scoped_refptr<base::SingleThreadTaskRunner>& TaskRunner(
 }
 
 bool ShouldBlockAllCookies(PrivacyMode privacy_mode) {
-  return privacy_mode == PRIVACY_MODE_ENABLED ||
-         privacy_mode == PRIVACY_MODE_ENABLED_WITHOUT_CLIENT_CERTS;
+  return job_policy::blocks_all_cookies(
+      static_cast<job_policy::CookiePrivacy>(privacy_mode));
 }
 
 }  // namespace
@@ -368,30 +423,24 @@ std::unique_ptr<URLRequestJob> URLRequestHttpJob::Create(URLRequest* request) {
         request->net_log());
   }
 
-  // Check for reasons not to return a URLRequestHttpJob. These don't apply to
-  // https and wss requests.
-  if (!url.SchemeIsCryptographic()) {
-    // If the request explicitly has been marked to bypass HSTS, ensure that
-    // the request is in no-credential mode so that the http site can't read
-    // or set cookies which are shared across http/https, then skip the
-    // upgrade.
-    if (((request->load_flags() & LOAD_SHOULD_BYPASS_HSTS) ==
-         LOAD_SHOULD_BYPASS_HSTS)) {
-      CHECK(request->allow_credentials() == false);
-    } else {
-      // Check for HSTS upgrade.
-      if (upgrade_decision != SSLUpgradeDecision::kNoUpgrade) {
-        RecordSTSHistograms(upgrade_decision,
-                            /*is_secure=*/false, request->load_flags());
-        return std::make_unique<URLRequestRedirectJob>(
-            request, UpgradeSchemeToCryptographic(url),
-            // Use status code 307 to preserve the method, so POST requests
-            // work.
-            RedirectUtil::ResponseCode::REDIRECT_307_TEMPORARY_REDIRECT,
-            "HSTS");
-      }
-    }
-
+  switch (job_policy::hsts_request_action(
+      url.SchemeIsCryptographic(), request->load_flags(),
+      LOAD_SHOULD_BYPASS_HSTS,
+      upgrade_decision != SSLUpgradeDecision::kNoUpgrade)) {
+    case job_policy::HstsRequestAction::Proceed:
+      break;
+    case job_policy::HstsRequestAction::BypassWithoutCredentials:
+      // HTTP and HTTPS share cookies, so an HSTS bypass requires credentials
+      // to be disabled.
+      CHECK(!request->allow_credentials());
+      break;
+    case job_policy::HstsRequestAction::Redirect:
+      RecordSTSHistograms(upgrade_decision, /*is_secure=*/false,
+                          request->load_flags());
+      return std::make_unique<URLRequestRedirectJob>(
+          request, UpgradeSchemeToCryptographic(url),
+          // A 307 preserves the request method, including for POST.
+          RedirectUtil::ResponseCode::REDIRECT_307_TEMPORARY_REDIRECT, "HSTS");
   }
 
   RecordSTSHistograms(upgrade_decision, url.SchemeIsCryptographic(),
@@ -528,9 +577,8 @@ PrivacyMode URLRequestHttpJob::DeterminePrivacyMode() const {
 
     // TODO(crbug.com/40089326): Client certs should always be
     // affirmatively omitted for these requests.
-    return request()->send_client_certs()
-               ? PRIVACY_MODE_ENABLED
-               : PRIVACY_MODE_ENABLED_WITHOUT_CLIENT_CERTS;
+    return static_cast<PrivacyMode>(job_policy::privacy_without_credentials(
+        request()->send_client_certs()));
   }
 
   // Otherwise, check with the delegate if present, or base it off of
@@ -545,15 +593,8 @@ PrivacyMode URLRequestHttpJob::DeterminePrivacyMode() const {
     privacy_setting =
         request()->network_delegate()->ForcePrivacyMode(*request());
   }
-  switch (privacy_setting) {
-    case NetworkDelegate::PrivacySetting::kStateAllowed:
-      return PRIVACY_MODE_DISABLED;
-    case NetworkDelegate::PrivacySetting::kPartitionedStateAllowedOnly:
-      return PRIVACY_MODE_ENABLED_PARTITIONED_STATE_ALLOWED;
-    case NetworkDelegate::PrivacySetting::kStateDisallowed:
-      return PRIVACY_MODE_ENABLED;
-  }
-  NOTREACHED();
+  return static_cast<PrivacyMode>(job_policy::delegate_cookie_privacy(
+      static_cast<job_policy::DelegatePrivacy>(privacy_setting)));
 }
 
 void URLRequestHttpJob::NotifyHeadersComplete() {
@@ -696,21 +737,26 @@ void URLRequestHttpJob::StartTransactionInternal() {
     transaction_ = factory->CreateTransaction(priority_);
     CHECK(transaction_);
 
-    if (request_info_.url.SchemeIsWSOrWSS()) {
-      base::SupportsUserData::Data* data =
-          request_->GetUserData(kWebSocketHandshakeUserDataKey);
-      if (data) {
-        transaction_->SetWebSocketHandshakeStreamCreateHelper(
-            static_cast<WebSocketHandshakeStreamBase::CreateHelper*>(data));
-      } else {
-        rv = ERR_DISALLOWED_URL_SCHEME;
-      }
+    const bool is_websocket = request_info_.url.SchemeIsWSOrWSS();
+    auto* websocket_data =
+        is_websocket ? request_->GetUserData(kWebSocketHandshakeUserDataKey)
+                     : nullptr;
+    if (websocket_data) {
+      transaction_->SetWebSocketHandshakeStreamCreateHelper(
+          static_cast<WebSocketHandshakeStreamBase::CreateHelper*>(
+              websocket_data));
     }
-
-    if (rv == OK && request_info_.method == "CONNECT") {
-      // CONNECT has different kinds of targets than other methods (RFC 9110,
-      // section 9.3.6), which are incompatible with URLRequest.
-      rv = ERR_METHOD_NOT_SUPPORTED;
+    switch (job_policy::transaction_admission(
+        is_websocket, websocket_data != nullptr,
+        JobPolicyBytes(request_info_.method))) {
+      case job_policy::TransactionAdmission::Start:
+        break;
+      case job_policy::TransactionAdmission::MissingWebSocketHelper:
+        rv = ERR_DISALLOWED_URL_SCHEME;
+        break;
+      case job_policy::TransactionAdmission::UnsupportedMethod:
+        rv = ERR_METHOD_NOT_SUPPORTED;
+        break;
     }
 
     if (rv == OK) {
@@ -771,24 +817,12 @@ void URLRequestHttpJob::AddCookieHeaderAndStart() {
   CookieStore* cookie_store = request_->context()->cookie_store();
   DCHECK(cookie_store);
   DCHECK(ShouldAddCookieHeader());
-  bool force_ignore_site_for_cookies =
-      ShouldForceIgnoreSiteForCookies(*request_);
-  if (cookie_store->cookie_access_delegate() &&
-      cookie_store->cookie_access_delegate()->ShouldIgnoreSameSiteRestrictions(
-          request_->url(), request_->site_for_cookies(),
-          request_->isolation_info().top_frame_origin().value_or(
-              url::Origin()))) {
-    force_ignore_site_for_cookies = true;
-  }
-  bool is_main_frame_navigation =
-      IsolationInfo::RequestType::kMainFrame ==
-          request_->isolation_info().request_type() ||
-      request_->force_main_frame_for_same_site_cookies();
+  const auto context = CookieContextForJob(*request_, *cookie_store);
   CookieOptions::SameSiteCookieContext same_site_context =
       cookie_util::ComputeSameSiteContextForRequest(
           request_->method(), request_->url_chain(),
           request_->site_for_cookies(), request_->initiator(),
-          is_main_frame_navigation, force_ignore_site_for_cookies,
+          context.main_frame_navigation, context.ignore_same_site,
           request_->ignore_unsafe_method_for_same_site_lax());
 
   CookieOptions options = CreateCookieOptions(same_site_context);
@@ -995,7 +1029,9 @@ void URLRequestHttpJob::SaveCookiesAndNotifyHeadersComplete(int result) {
 
   CookieStore* cookie_store = request_->context()->cookie_store();
 
-  if ((request_info_.load_flags & LOAD_DO_NOT_SAVE_COOKIES) || !cookie_store) {
+  if (!job_policy::may_save_cookies(cookie_store != nullptr,
+                                    request_info_.load_flags,
+                                    LOAD_DO_NOT_SAVE_COOKIES)) {
     NotifyHeadersComplete();
     return;
   }
@@ -1009,24 +1045,12 @@ void URLRequestHttpJob::SaveCookiesAndNotifyHeadersComplete(int result) {
 
   std::optional<base::Time> server_time = GetResponseHeaders()->GetDateValue();
 
-  bool force_ignore_site_for_cookies =
-      ShouldForceIgnoreSiteForCookies(*request_);
-  if (cookie_store->cookie_access_delegate() &&
-      cookie_store->cookie_access_delegate()->ShouldIgnoreSameSiteRestrictions(
-          request_->url(), request_->site_for_cookies(),
-          request_->isolation_info().top_frame_origin().value_or(
-              url::Origin()))) {
-    force_ignore_site_for_cookies = true;
-  }
-  bool is_main_frame_navigation =
-      IsolationInfo::RequestType::kMainFrame ==
-          request_->isolation_info().request_type() ||
-      request_->force_main_frame_for_same_site_cookies();
+  const auto context = CookieContextForJob(*request_, *cookie_store);
   CookieOptions::SameSiteCookieContext same_site_context =
       cookie_util::ComputeSameSiteContextForResponse(
           request_->url_chain(), request_->site_for_cookies(),
-          request_->initiator(), is_main_frame_navigation,
-          force_ignore_site_for_cookies);
+          request_->initiator(), context.main_frame_navigation,
+          context.ignore_same_site);
 
   CookieOptions options = CreateCookieOptions(same_site_context);
 
@@ -1070,21 +1094,20 @@ void URLRequestHttpJob::SaveCookiesAndNotifyHeadersComplete(int result) {
       cookie_to_return = *cookie;
     }
 
-    // Check cookie accessibility with cookie_settings.
-    if (cookie && !CanSetCookie(*cookie, &options, &returned_status)) {
-      // Cookie allowed by cookie_settings checks could be blocked explicitly,
-      // e.g. via Android Webview APIs, we need to manually add exclusion reason
-      // in this case.
-      if (returned_status.IsInclude()) {
-        returned_status.AddExclusionReason(
-            CookieInclusionStatus::ExclusionReason::EXCLUDE_USER_PREFERENCES);
-      }
+    const bool delegate_allows_cookie =
+        !cookie || CanSetCookie(*cookie, &options, &returned_status);
+    const auto decision = job_policy::set_cookie_decision(
+        returned_status.IsInclude(), delegate_allows_cookie,
+        clear_site_data_prevents_cookies_from_being_stored);
+    if (decision.exclude_user_preferences) {
+      returned_status.AddExclusionReason(
+          CookieInclusionStatus::ExclusionReason::EXCLUDE_USER_PREFERENCES);
     }
-    if (clear_site_data_prevents_cookies_from_being_stored) {
+    if (decision.exclude_failure_to_store) {
       returned_status.AddExclusionReason(
           CookieInclusionStatus::ExclusionReason::EXCLUDE_FAILURE_TO_STORE);
     }
-    if (!returned_status.IsInclude()) {
+    if (!decision.store) {
       OnSetCookieResult(options, cookie_to_return, std::move(cookie_string),
                         CookieAccessResult(returned_status));
       continue;
@@ -1097,11 +1120,9 @@ void URLRequestHttpJob::SaveCookiesAndNotifyHeadersComplete(int result) {
                        std::move(cookie_string)),
         std::move(cookie_access_result));
   }
-  // Removing the 1 that |num_cookie_lines_left| started with, signifing that
-  // loop has been exited.
-  num_cookie_lines_left_--;
-
-  if (num_cookie_lines_left_ == 0) {
+  // Release the slot that kept synchronous results from completing the batch
+  // while this loop was still enumerating cookies.
+  if (job_policy::finish_cookie_operation(num_cookie_lines_left_)) {
     NotifyHeadersComplete();
   }
 }
@@ -1128,12 +1149,7 @@ void URLRequestHttpJob::OnSetCookieResult(const CookieOptions& options,
   set_cookie_access_result_list_.emplace_back(
       std::move(cookie), std::move(cookie_string), access_result);
 
-  num_cookie_lines_left_--;
-
-  // If all the cookie lines have been handled, |set_cookie_access_result_list_|
-  // now reflects the result of all Set-Cookie lines, and the request can be
-  // continued.
-  if (num_cookie_lines_left_ == 0) {
+  if (job_policy::finish_cookie_operation(num_cookie_lines_left_)) {
     NotifyHeadersComplete();
   }
 }
@@ -1143,7 +1159,7 @@ void URLRequestHttpJob::ProcessDeviceBoundSessionsHeader() {
   DCHECK(response_info_);
   const SSLInfo& ssl_info = response_info_->ssl_info;
   // Do not process DBSC headers on connections with certificate errors.
-  if (!ssl_info.is_valid() || IsCertStatusError(ssl_info.cert_status)) {
+  if (!CanProcessSecureResponseHeaders(ssl_info)) {
     return;
   }
 
@@ -1166,8 +1182,7 @@ void URLRequestHttpJob::ProcessStrictTransportSecurityHeader() {
 
   // Only accept HSTS headers on HTTPS connections that have no
   // certificate errors.
-  if (!ssl_info.is_valid() || IsCertStatusError(ssl_info.cert_status) ||
-      !security_state) {
+  if (!CanProcessSecureResponseHeaders(ssl_info) || !security_state) {
     return;
   }
 
@@ -1220,7 +1235,9 @@ void URLRequestHttpJob::OnStartCompleted(int result) {
     SetProxyChain(transaction_->GetResponseInfo()->proxy_chain);
   }
 
-  if (result == OK) {
+  const auto disposition = job_policy::start_disposition(
+      result, IsCertificateError(result), kStartErrors);
+  if (disposition.action == job_policy::StartAction::ProcessHeaders) {
     scoped_refptr<HttpResponseHeaders> headers = GetResponseHeaders();
 
     NetworkDelegate* network_delegate = request()->network_delegate();
@@ -1265,20 +1282,23 @@ void URLRequestHttpJob::OnStartCompleted(int result) {
     }
 
     SaveCookiesAndNotifyHeadersComplete(OK);
-  } else if (IsCertificateError(result)) {
+  } else if (disposition.action == job_policy::StartAction::CertificateError) {
     // We encountered an SSL certificate error.
     // Maybe overridable, maybe not. Ask the delegate to decide.
     TransportSecurityState* state = context->transport_security_state();
     NotifySSLCertificateError(
         result, transaction_->GetResponseInfo()->ssl_info,
         state->ShouldSSLErrorsBeFatal(request_info_.url.GetHost()) &&
-            result != ERR_CERT_KNOWN_INTERCEPTION_BLOCKED);
-  } else if (result == ERR_SSL_CLIENT_AUTH_CERT_NEEDED) {
+            disposition.enforce_fatal_certificate_error);
+  } else if (disposition.action ==
+             job_policy::StartAction::RequestClientCertificate) {
     NotifyCertificateRequested(
         transaction_->GetResponseInfo()->cert_request_info.get());
-  } else if (result == ERR_LOCAL_NETWORK_PERMISSION_MISSING) {
+  } else if (disposition.action ==
+             job_policy::StartAction::RequestLocalNetworkPermission) {
     NotifyPlatformLocalNetworkAccessPermissionRequired();
-  } else if (result == ERR_DNS_NAME_HTTPS_ONLY) {
+  } else if (disposition.action ==
+             job_policy::StartAction::SynthesizeSecureRedirect) {
     // If DNS indicated the name is HTTPS-only, synthesize a redirect to either
     // HTTPS or WSS.
     DCHECK(!request_->url().SchemeIsCryptographic());
@@ -1326,12 +1346,13 @@ void URLRequestHttpJob::OnReadCompleted(int result) {
 
   DCHECK_NE(ERR_IO_PENDING, result);
 
-  if (ShouldFixMismatchedContentLength(result)) {
+  const auto disposition =
+      job_policy::read_disposition(result, /*from_callback=*/true, kReadErrors);
+  if (disposition.check_content_length && ShouldFixMismatchedContentLength()) {
     result = OK;
   }
 
-  // EOF or error, done with this job.
-  if (result <= 0) {
+  if (disposition.action == job_policy::ReadAction::Finish) {
     DoneWithRequest(FINISHED);
   }
 
@@ -1517,23 +1538,19 @@ std::unique_ptr<SourceStream> URLRequestHttpJob::SetUpSourceStream() {
   std::vector<SourceStreamType> types =
       FilterSourceStream::GetContentEncodingTypes(*headers);
 
-  if (types.size() > kMaxNestedSourceStreamDepth) {
-    return nullptr;
-  }
-
-  if (request()->client_side_content_decoding_enabled() &&
-      !headers->HasHeader("use-as-dictionary")) {
-    // When client side content encoding is enabled, the client will decode the
-    // body. So returns the original stream.
-    //
-    // Currently, the write logic for SharedDictionary assumes that the
-    // dictionary itself is not compressed when it reaches
-    // network::CorsURLLoader::OnReceiveResponse. Therefore, if there is a
-    // possibility that the response will be used as a dictionary, meaning the
-    // use-as-dictionary header is set, we will decode it within
-    // URLRequestHttpJob.
-    client_side_content_decoding_types_ = std::move(types);
-    return upstream;
+  switch (job_policy::decoding_action(
+      types.size(), request()->client_side_content_decoding_enabled())) {
+    case job_policy::DecodingAction::Reject:
+      return nullptr;
+    case job_policy::DecodingAction::CheckDictionaryUse:
+      // SharedDictionary needs a decoded stream for dictionary writes.
+      if (!headers->HasHeader("use-as-dictionary")) {
+        client_side_content_decoding_types_ = std::move(types);
+        return upstream;
+      }
+      break;
+    case job_policy::DecodingAction::DecodeInJob:
+      break;
   }
   // Note: If multiple encoding types were specified, this only records the last
   // encoding type.
@@ -1548,23 +1565,18 @@ std::unique_ptr<SourceStream> URLRequestHttpJob::SetUpSourceStream() {
 bool URLRequestHttpJob::CopyFragmentOnRedirect(const GURL& location) const {
   // Allow modification of reference fragments by default, unless
   // |preserve_fragment_on_redirect_url_| is set and equal to the redirect URL.
-  return !preserve_fragment_on_redirect_url_.has_value() ||
-         preserve_fragment_on_redirect_url_ != location;
+  return job_policy::copy_fragment(preserve_fragment_on_redirect_url_ ==
+                                   location);
 }
 
 bool URLRequestHttpJob::IsSafeRedirect(const GURL& location) {
-  // When the caller has indicated all redirects should be treated as safe,
-  // skip the scheme check. The caller is responsible for filtering unsafe
-  // redirects (e.g., returning an opaque-redirect response instead of
-  // following the redirect).
-  if (request_->treat_all_redirects_as_safe()) {
-    return true;
-  }
-
-  // HTTP is always safe.
-  // TODO(pauljensen): Remove once crbug.com/146591 is fixed.
-  if (location.is_valid() &&
-      (location.GetScheme() == "http" || location.GetScheme() == "https")) {
+  // Callers that opt in are responsible for filtering unsafe redirects.
+  const bool caller_filters_redirects = request_->treat_all_redirects_as_safe();
+  const bool valid_http_target = !caller_filters_redirects &&
+                                 location.is_valid() &&
+                                 location.SchemeIsHTTPOrHTTPS();
+  if (job_policy::allow_redirect_without_factory(caller_filters_redirects,
+                                                 valid_http_target)) {
     return true;
   }
   // Query URLRequestJobFactory as to whether |location| would be safe to
@@ -1579,28 +1591,19 @@ bool URLRequestHttpJob::NeedsAuth() {
     // guaranteed to have a transaction here.
     return false;
   }
-  int code = GetResponseCode();
-  if (code == -1) {
-    return false;
-  }
-
-  // Check if we need either Proxy or WWW Authentication. This could happen
-  // because we either provided no auth info, or provided incorrect info.
-  switch (code) {
-    case 407:
-      if (proxy_auth_state_ == AUTH_STATE_CANCELED) {
-        return false;
-      }
+  switch (job_policy::auth_target(GetResponseCode(),
+                                  proxy_auth_state_ == AUTH_STATE_CANCELED,
+                                  server_auth_state_ == AUTH_STATE_CANCELED)) {
+    case job_policy::AuthTarget::Proxy:
       proxy_auth_state_ = AUTH_STATE_NEED_AUTH;
       return true;
-    case 401:
-      if (server_auth_state_ == AUTH_STATE_CANCELED) {
-        return false;
-      }
+    case job_policy::AuthTarget::Server:
       server_auth_state_ = AUTH_STATE_NEED_AUTH;
       return true;
+    case job_policy::AuthTarget::None:
+      return false;
   }
-  return false;
+  NOTREACHED();
 }
 
 bool URLRequestHttpJob::NeedsRetryWithStorageAccess() {
@@ -1611,17 +1614,21 @@ bool URLRequestHttpJob::NeedsRetryWithStorageAccess() {
   //
   // Note: we use the Origin header's value directly, rather than
   // `request_.initiator()`, because the header may be "null" in some cases.
-  return request_->response_headers() &&
-         request_->response_headers()->HasStorageAccessRetryHeader(
-             base::OptionalToPtr(request_info_.extra_headers.GetHeader(
-                 HttpRequestHeaders::kOrigin))) &&
-         ShouldAddCookieHeader() &&
-         request_->storage_access_status() ==
-             cookie_util::StorageAccessStatus::kInactive &&
-         !request_->cookie_setting_overrides().Has(
-             CookieSettingOverride::kStorageAccessGrantEligible) &&
-         !request_->cookie_setting_overrides().Has(
-             CookieSettingOverride::kStorageAccessGrantEligibleViaHeader);
+  if (!request_->response_headers() ||
+      !request_->response_headers()->HasStorageAccessRetryHeader(
+          base::OptionalToPtr(request_info_.extra_headers.GetHeader(
+              HttpRequestHeaders::kOrigin)))) {
+    return false;
+  }
+  const auto& overrides = request_->cookie_setting_overrides();
+  return job_policy::retry_with_storage_access(
+      request_->context()->cookie_store() != nullptr,
+      request_->allow_credentials(),
+      request_->storage_access_status() ==
+          cookie_util::StorageAccessStatus::kInactive,
+      overrides.Has(CookieSettingOverride::kStorageAccessGrantEligible),
+      overrides.Has(
+          CookieSettingOverride::kStorageAccessGrantEligibleViaHeader));
 }
 
 void URLRequestHttpJob::SetSharedDictionaryGetter(
@@ -1771,30 +1778,23 @@ void URLRequestHttpJob::ContinueDespiteLastError() {
                                 weak_factory_.GetWeakPtr(), rv));
 }
 
-bool URLRequestHttpJob::ShouldFixMismatchedContentLength(int rv) const {
-  // Some servers send the body compressed, but specify the content length as
-  // the uncompressed size. Although this violates the HTTP spec we want to
-  // support it (as IE and FireFox do), but *only* for an exact match.
-  // See http://crbug.com/79694.
-  if (rv == ERR_CONTENT_LENGTH_MISMATCH ||
-      rv == ERR_INCOMPLETE_CHUNKED_ENCODING) {
-    if (request_->response_headers()) {
-      std::optional<base::ByteSize> content_length =
-          request_->response_headers()->GetContentLength();
-      VLOG(1) << __func__ << "() \"" << request_->url().spec() << "\""
-              << " content-length = "
-              << content_length.transform(&base::ByteSizeDelta::FromByteSize)
-                     .value_or(base::ByteSizeDelta(-1))
-              << " pre total = " << prefilter_bytes_read()
-              << " post total = " << postfilter_bytes_read();
-      if (content_length.has_value() &&
-          postfilter_bytes_read() == content_length.value()) {
-        // Clear the error.
-        return true;
-      }
-    }
+bool URLRequestHttpJob::ShouldFixMismatchedContentLength() const {
+  // Some servers specify the uncompressed size as Content-Length. Work around
+  // this only for an exact match. See http://crbug.com/79694.
+  if (!request_->response_headers()) {
+    return false;
   }
-  return false;
+  const auto content_length = request_->response_headers()->GetContentLength();
+  VLOG(1) << __func__ << "() \"" << request_->url().spec() << "\""
+          << " content-length = "
+          << content_length.transform(&base::ByteSizeDelta::FromByteSize)
+                 .value_or(base::ByteSizeDelta(-1))
+          << " pre total = " << prefilter_bytes_read()
+          << " post total = " << postfilter_bytes_read();
+  return job_policy::ignore_body_length_error(
+      content_length.has_value(),
+      content_length.value_or(base::ByteSize()).InBytes(),
+      postfilter_bytes_read().InBytes());
 }
 
 int URLRequestHttpJob::ReadRawData(IOBuffer* buf, int buf_size) {
@@ -1806,16 +1806,21 @@ int URLRequestHttpJob::ReadRawData(IOBuffer* buf, int buf_size) {
                          base::BindOnce(&URLRequestHttpJob::OnReadCompleted,
                                         base::Unretained(this)));
 
-  if (ShouldFixMismatchedContentLength(rv)) {
+  const auto disposition =
+      job_policy::read_disposition(rv, /*from_callback=*/false, kReadErrors);
+  if (disposition.check_content_length && ShouldFixMismatchedContentLength()) {
     rv = OK;
   }
 
-  if (rv == 0 || (rv < 0 && rv != ERR_IO_PENDING)) {
-    DoneWithRequest(FINISHED);
-  }
-
-  if (rv == ERR_IO_PENDING) {
-    read_in_progress_ = true;
+  switch (disposition.action) {
+    case job_policy::ReadAction::Finish:
+      DoneWithRequest(FINISHED);
+      break;
+    case job_policy::ReadAction::Wait:
+      read_in_progress_ = true;
+      break;
+    case job_policy::ReadAction::Continue:
+      break;
   }
 
   return rv;
@@ -2128,7 +2133,9 @@ bool URLRequestHttpJob::ShouldAddCookieHeader() const {
   // Read cookies whenever allow_credentials() is true, even if the PrivacyMode
   // is being overridden by NetworkDelegate and will eventually block them, as
   // blocked cookies still need to be logged in that case.
-  return request_->context()->cookie_store() && request_->allow_credentials();
+  return job_policy::may_read_cookies(
+      request_->context()->cookie_store() != nullptr,
+      request_->allow_credentials());
 }
 
 bool URLRequestHttpJob::ShouldRecordPartitionedCookieUsage() const {

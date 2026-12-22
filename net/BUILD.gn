@@ -440,6 +440,30 @@ rust_static_library("stream_pool_attempts_rust") {
   visibility = [ ":*" ]
 }
 
+rust_static_library("http_server_properties_manager_policy_rust") {
+  crate_root = "http/http_server_properties_manager_policy.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("request_http_job_rust") {
+  crate_root = "url_request/request_http_job.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("stream_pool_rust") {
+  crate_root = "http/stream_pool.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
 rust_static_library("http_framing_rust") {
   crate_root = "http/http_framing.rs"
   sources = [
@@ -2046,6 +2070,7 @@ component("net") {
     ":http_range_parser",
     ":http_request_headers_rust",
     ":http_response_info_rust",
+    ":http_server_properties_manager_policy_rust",
     ":http_status_code_rust",
     ":http_vary_data_rust",
     ":mime_policy_rust",
@@ -2069,10 +2094,12 @@ component("net") {
     ":quality_parameters_rust",
     ":redirect_policy_rust",
     ":referrer_policy_parser",
+    ":request_http_job_rust",
     ":request_lifecycle_rust",
     ":socks_handshake_rust",
     ":stream_job_policy_rust",
     ":stream_pool_attempts_rust",
+    ":stream_pool_rust",
     ":tcp_client_socket_rust",
     ":throughput_policy_rust",
     ":tls_session_cache_rust",

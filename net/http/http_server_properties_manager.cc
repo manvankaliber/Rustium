@@ -5,16 +5,18 @@
 #include "net/http/http_server_properties_manager.h"
 
 #include <algorithm>
+#include <map>
 #include <optional>
 #include <ranges>
+#include <string_view>
 #include <utility>
+#include <vector>
 
+#include "base/check.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/metrics/histogram_macros.h"
-#include "base/notreached.h"
 #include "base/strings/strcat.h"
-#include "base/strings/string_number_conversions.h"
 #include "base/time/tick_clock.h"
 #include "base/time/time.h"
 #include "base/values.h"
@@ -22,10 +24,9 @@
 #include "net/base/host_port_pair.h"
 #include "net/base/ip_address.h"
 #include "net/base/network_anonymization_key.h"
-#include "net/base/port_util.h"
 #include "net/base/privacy_mode.h"
 #include "net/http/http_server_properties.h"
-#include "net/third_party/quiche/src/quiche/quic/platform/api/quic_hostname_utils.h"
+#include "net/http/http_server_properties_manager_policy.rs.h"
 #include "url/gurl.h"
 #include "url/scheme_host_port.h"
 
@@ -36,12 +37,6 @@ namespace {
 // "version" 0 indicates, http_server_properties doesn't have "version"
 // property.
 const int kMissingVersion = 0;
-
-// The version number of persisted http_server_properties.
-const int kVersionNumber = 5;
-
-// Persist at most 200 currently-broken alternative services to disk.
-const int kMaxBrokenAlternativeServicesToPersist = 200;
 
 const char kServerKey[] = "server";
 const char kQuicServerIdKey[] = "server_id";
@@ -66,46 +61,64 @@ const char kBrokenAlternativeServicesKey[] = "broken_alternative_services";
 const char kBrokenUntilKey[] = "broken_until";
 const char kBrokenCountKey[] = "broken_count";
 
-// Utility method to return only those AlternativeServiceInfos that should be
-// persisted to disk. In particular, removes expired and invalid alternative
-// services. Also checks if an alternative service for the same canonical suffix
-// has already been saved, and if so, returns an empty list.
+namespace policy = http_server_properties_manager_policy;
+
+rust::Slice<const uint8_t> PrefBytes(std::string_view value) {
+  return {reinterpret_cast<const uint8_t*>(value.data()), value.size()};
+}
+
+rust::Slice<const uint8_t> PrefBytes(const std::string* value) {
+  return PrefBytes(value ? std::string_view(*value) : std::string_view());
+}
+
+static_assert(static_cast<uint8_t>(NextProto::kProtoHTTP2) ==
+              static_cast<uint8_t>(policy::Protocol::Http2));
+static_assert(static_cast<uint8_t>(NextProto::kProtoQUIC) ==
+              static_cast<uint8_t>(policy::Protocol::Quic));
+
 AlternativeServiceInfoVector GetAlternativeServiceToPersist(
     const std::optional<AlternativeServiceInfoVector>& alternative_services,
     const HttpServerProperties::ServerInfoMapKey& server_info_key,
     base::Time now,
     const HttpServerPropertiesManager::GetCannonicalSuffix&
         get_canonical_suffix,
-    std::set<std::pair<std::string, NetworkAnonymizationKey>>*
-        persisted_canonical_suffix_set) {
-  if (!alternative_services)
-    return AlternativeServiceInfoVector();
-  // Separate out valid, non-expired AlternativeServiceInfo entries.
-  AlternativeServiceInfoVector notbroken_alternative_service_info_vector;
-  for (const auto& alternative_service_info : alternative_services.value()) {
-    if (alternative_service_info.expiration() < now ||
-        !IsAlternateProtocolValid(
-            alternative_service_info.alternative_service().protocol)) {
-      continue;
-    }
-    notbroken_alternative_service_info_vector.push_back(
-        alternative_service_info);
+    std::map<NetworkAnonymizationKey, size_t>& partitions,
+    policy::CanonicalSuffixes& persisted_suffixes) {
+  if (!alternative_services || alternative_services->empty()) {
+    return {};
   }
-  if (notbroken_alternative_service_info_vector.empty())
-    return notbroken_alternative_service_info_vector;
-  const std::string* canonical_suffix =
-      get_canonical_suffix.Run(server_info_key.server.host());
-  if (canonical_suffix) {
-    // Don't save if have already saved information associated with the same
-    // canonical suffix.
-    if (!persisted_canonical_suffix_set
-             ->emplace(*canonical_suffix,
-                       server_info_key.network_anonymization_key)
-             .second) {
-      return AlternativeServiceInfoVector();
+
+  std::vector<policy::AlternativeServiceCandidate> candidates;
+  candidates.reserve(alternative_services->size());
+  for (const auto& info : *alternative_services) {
+    candidates.push_back(
+        {info.expiration().ToInternalValue(),
+         static_cast<uint8_t>(info.alternative_service().protocol)});
+  }
+  auto indices = policy::persisted_alternative_services(
+      {candidates.data(), candidates.size()}, now.ToInternalValue());
+  if (indices.empty()) {
+    return {};
+  }
+
+  if (const std::string* suffix =
+          get_canonical_suffix.Run(server_info_key.server.host())) {
+    // Keep NAK comparison in Chromium and give Rust an ID for each partition.
+    auto partition = partitions
+                         .try_emplace(server_info_key.network_anonymization_key,
+                                      partitions.size())
+                         .first;
+    if (!persisted_suffixes.claim(partition->second, PrefBytes(*suffix))) {
+      return {};
     }
   }
-  return notbroken_alternative_service_info_vector;
+
+  AlternativeServiceInfoVector selected;
+  selected.reserve(indices.size());
+  for (size_t index : indices) {
+    selected.push_back((*alternative_services)[index]);
+  }
+  return selected;
 }
 
 void AddAlternativeServiceFieldsToDictionaryValue(
@@ -136,39 +149,14 @@ bool TryAddBrokenAlternativeServiceFieldsToDictionaryValue(
   return true;
 }
 
-static constexpr std::string_view kPrivacyModeDisabledPath = "/";
-static constexpr std::string_view kPrivacyModeEnabledPath = "/private";
-static constexpr std::string_view kPrivacyModeEnabledWithoutClientCertsPath =
-    "/private_without_client_certs";
-static constexpr std::string_view
-    kPrivacyModeEnabledPartitionedStateAllowedPath =
-        "/private_partitioned_state_allowed";
-
-std::string_view PrivacyModeToPathString(PrivacyMode privacy_mode) {
-  switch (privacy_mode) {
-    case PRIVACY_MODE_DISABLED:
-      NOTREACHED();
-    case PRIVACY_MODE_ENABLED:
-      return kPrivacyModeEnabledPath;
-    case PRIVACY_MODE_ENABLED_WITHOUT_CLIENT_CERTS:
-      return kPrivacyModeEnabledWithoutClientCertsPath;
-    case PRIVACY_MODE_ENABLED_PARTITIONED_STATE_ALLOWED:
-      return kPrivacyModeEnabledPartitionedStateAllowedPath;
-  }
-}
-
-std::optional<PrivacyMode> PrivacyModeFromPathString(std::string_view path) {
-  if (path == kPrivacyModeDisabledPath) {
-    return PRIVACY_MODE_DISABLED;
-  } else if (path == kPrivacyModeEnabledPath) {
-    return PRIVACY_MODE_ENABLED;
-  } else if (path == kPrivacyModeEnabledWithoutClientCertsPath) {
-    return PRIVACY_MODE_ENABLED_WITHOUT_CLIENT_CERTS;
-  } else if (path == kPrivacyModeEnabledPartitionedStateAllowedPath) {
-    return PRIVACY_MODE_ENABLED_PARTITIONED_STATE_ALLOWED;
-  }
-  return std::nullopt;
-}
+static_assert(PRIVACY_MODE_DISABLED ==
+              static_cast<int>(policy::PrivacyMode::Disabled));
+static_assert(PRIVACY_MODE_ENABLED ==
+              static_cast<int>(policy::PrivacyMode::Enabled));
+static_assert(PRIVACY_MODE_ENABLED_WITHOUT_CLIENT_CERTS ==
+              static_cast<int>(policy::PrivacyMode::WithoutClientCerts));
+static_assert(PRIVACY_MODE_ENABLED_PARTITIONED_STATE_ALLOWED ==
+              static_cast<int>(policy::PrivacyMode::PartitionedStateAllowed));
 
 struct QuicServerIdAndPrivacyMode {
   quic::QuicServerId server_id;
@@ -181,9 +169,8 @@ std::optional<QuicServerIdAndPrivacyMode> QuicServerIdFromString(
   if (!url.is_valid()) {
     return std::nullopt;
   }
-  std::optional<PrivacyMode> privacy_mode =
-      PrivacyModeFromPathString(url.path());
-  if (!privacy_mode.has_value()) {
+  auto privacy_mode = policy::decode_privacy_path(PrefBytes(url.path()));
+  if (privacy_mode == policy::PrivacyMode::Invalid) {
     return std::nullopt;
   }
 
@@ -191,15 +178,15 @@ std::optional<QuicServerIdAndPrivacyMode> QuicServerIdFromString(
 
   return QuicServerIdAndPrivacyMode{
       quic::QuicServerId(host_port_pair.host(), host_port_pair.port()),
-      *privacy_mode};
+      static_cast<PrivacyMode>(privacy_mode)};
 }
 
 std::string QuicServerIdToString(const quic::QuicServerId& server_id,
                                  PrivacyMode privacy_mode) {
+  const auto path = policy::encode_privacy_path(
+      static_cast<policy::PrivacyMode>(privacy_mode));
   return base::StrCat({"https://", server_id.ToHostPortString(),
-                       privacy_mode == PRIVACY_MODE_DISABLED
-                           ? ""
-                           : PrivacyModeToPathString(privacy_mode)});
+                       std::string_view(path.data(), path.size())});
 }
 
 // Takes in a base::DictValue, and whether NetworkAnonymizationKeys are
@@ -223,8 +210,9 @@ bool GetNetworkAnonymizationKeyFromDict(
 
   // Fail if NetworkAnonymizationKeys are disabled, but the entry has a
   // non-empty NetworkAnonymizationKey.
-  if (!use_network_anonymization_key && !network_anonymization_key.IsEmpty())
+  if (!use_network_anonymization_key && !network_anonymization_key.IsEmpty()) {
     return false;
+  }
 
   *out_network_anonymization_key = std::move(network_anonymization_key);
   return true;
@@ -284,8 +272,8 @@ void HttpServerPropertiesManager::ReadPrefs(
                     [&] { return http_server_properties_dict.Clone(); });
   std::optional<int> maybe_version_number =
       http_server_properties_dict.FindInt(kVersionKey);
-  if (!maybe_version_number.has_value() ||
-      *maybe_version_number != kVersionNumber) {
+  if (maybe_version_number.value_or(kMissingVersion) !=
+      policy::pref_version()) {
     DVLOG(1) << "Missing or unsupported. Clearing all properties. "
              << maybe_version_number.value_or(kMissingVersion);
     return;
@@ -398,59 +386,53 @@ void HttpServerPropertiesManager::AddToBrokenAlternativeServices(
     return;
   }
 
-  // Each entry must contain either broken-count and/or broken-until fields.
-  bool contains_broken_count_or_broken_until = false;
+  const base::Value* count_field =
+      broken_alt_svc_entry_dict.Find(kBrokenCountKey);
+  const base::Value* until_field =
+      broken_alt_svc_entry_dict.Find(kBrokenUntilKey);
+  const auto count = count_field ? count_field->GetIfInt() : std::nullopt;
+  const std::string* until = until_field ? until_field->GetIfString() : nullptr;
+  const auto fields = policy::decode_broken_fields(
+      count_field != nullptr, count.value_or(-1), count.has_value(),
+      until_field != nullptr, PrefBytes(until));
 
-  // Read broken-count and add an entry for |alt_service| into
-  // |recently_broken_alternative_services|.
-  if (broken_alt_svc_entry_dict.Find(kBrokenCountKey)) {
-    std::optional<int> broken_count =
-        broken_alt_svc_entry_dict.FindInt(kBrokenCountKey);
-    if (!broken_count.has_value()) {
-      DVLOG(1) << "Recently broken alternative service has malformed "
-               << "broken-count.";
-      return;
-    }
-    if (broken_count.value() < 0) {
-      DVLOG(1) << "Broken alternative service has negative broken-count.";
-      return;
-    }
+  if (fields.keep_count) {
     recently_broken_alternative_services->Put(
         BrokenAlternativeService(alt_service, network_anonymization_key,
                                  use_network_anonymization_key),
-        broken_count.value());
-    contains_broken_count_or_broken_until = true;
+        *count);
   }
-
-  // Read broken-until and add an entry for |alt_service| in
-  // |broken_alternative_service_list|.
-  if (broken_alt_svc_entry_dict.Find(kBrokenUntilKey)) {
-    const std::string* expiration_string =
-        broken_alt_svc_entry_dict.FindString(kBrokenUntilKey);
-    int64_t expiration_int64;
-    if (!expiration_string ||
-        !base::StringToInt64(*expiration_string, &expiration_int64)) {
+  switch (fields.status) {
+    case policy::BrokenStatus::CountOnly:
+      return;
+    case policy::BrokenStatus::InvalidCount:
+      DVLOG(1) << "Recently broken alternative service has malformed "
+               << "broken-count.";
+      return;
+    case policy::BrokenStatus::NegativeCount:
+      DVLOG(1) << "Broken alternative service has negative broken-count.";
+      return;
+    case policy::BrokenStatus::InvalidUntil:
       DVLOG(1) << "Broken alternative service has malformed broken-until "
                << "string.";
       return;
-    }
-
-    time_t expiration_time_t = static_cast<time_t>(expiration_int64);
-    // Convert expiration from time_t to Time to TimeTicks
-    base::TimeTicks expiration_time_ticks =
-        clock_->NowTicks() +
-        (base::Time::FromTimeT(expiration_time_t) - base::Time::Now());
-    broken_alternative_service_list->emplace_back(
-        BrokenAlternativeService(alt_service, network_anonymization_key,
-                                 use_network_anonymization_key),
-        expiration_time_ticks);
-    contains_broken_count_or_broken_until = true;
+    case policy::BrokenStatus::MissingFields:
+      DVLOG(1) << "Broken alternative service has neither broken-count nor "
+               << "broken-until specified.";
+      return;
+    case policy::BrokenStatus::HasUntil:
+      break;
   }
 
-  if (!contains_broken_count_or_broken_until) {
-    DVLOG(1) << "Broken alternative service has neither broken-count nor "
-             << "broken-until specified.";
-  }
+  const time_t expiration_time_t =
+      static_cast<time_t>(fields.until_unix_seconds);
+  const base::TimeTicks expiration_time_ticks =
+      clock_->NowTicks() +
+      (base::Time::FromTimeT(expiration_time_t) - base::Time::Now());
+  broken_alternative_service_list->emplace_back(
+      BrokenAlternativeService(alt_service, network_anonymization_key,
+                               use_network_anonymization_key),
+      expiration_time_ticks);
 }
 
 void HttpServerPropertiesManager::AddServerData(
@@ -478,8 +460,9 @@ void HttpServerPropertiesManager::AddServerData(
 
   server_info.supports_spdy = server_dict.FindBool(kSupportsSpdyKey);
 
-  if (ParseAlternativeServiceInfo(spdy_server, server_dict, &server_info))
+  if (ParseAlternativeServiceInfo(spdy_server, server_dict, &server_info)) {
     ParseNetworkStats(spdy_server, server_dict, &server_info);
+  }
 
   if (!server_info.empty()) {
     server_info_map->Put(HttpServerProperties::ServerInfoMapKey(
@@ -501,40 +484,34 @@ bool HttpServerPropertiesManager::ParseAlternativeServiceDict(
              << parsing_under;
     return false;
   }
-  NextProto protocol = NextProtoFromString(*protocol_str);
-  if (!IsAlternateProtocolValid(protocol)) {
-    DVLOG(1) << "Invalid alternative service protocol string \"" << protocol_str
-             << "\" under: " << parsing_under;
-    return false;
-  }
-  alternative_service->protocol = protocol;
-
-  // If host is optional, it defaults to "".
-  std::string host = "";
-  const std::string* hostp = nullptr;
-  if (dict.Find(kHostKey)) {
-    hostp = dict.FindString(kHostKey);
-    if (!hostp) {
+  const base::Value* host_field = dict.Find(kHostKey);
+  const std::string* host = host_field ? host_field->GetIfString() : nullptr;
+  const auto decoded = policy::decode_alternative_service(
+      PrefBytes(*protocol_str), host_optional, host_field != nullptr,
+      host != nullptr, dict.FindInt(kPortKey).value_or(-1));
+  switch (decoded.status) {
+    case policy::AlternativeStatus::InvalidProtocol:
+      DVLOG(1) << "Invalid alternative service protocol string \""
+               << protocol_str << "\" under: " << parsing_under;
+      return false;
+    case policy::AlternativeStatus::InvalidHost:
       DVLOG(1) << "Malformed alternative service host string under: "
                << parsing_under;
       return false;
-    }
-    host = *hostp;
-  } else if (!host_optional) {
-    DVLOG(1) << "alternative service missing host string under: "
-             << parsing_under;
-    return false;
+    case policy::AlternativeStatus::MissingHost:
+      DVLOG(1) << "alternative service missing host string under: "
+               << parsing_under;
+      return false;
+    case policy::AlternativeStatus::InvalidPort:
+      DVLOG(1) << "Malformed alternative service port under: " << parsing_under;
+      return false;
+    case policy::AlternativeStatus::Valid:
+      break;
   }
-  alternative_service->host = host;
 
-  // Port is mandatory.
-  std::optional<int> maybe_port = dict.FindInt(kPortKey);
-  if (!maybe_port.has_value() || !IsPortValid(maybe_port.value())) {
-    DVLOG(1) << "Malformed alternative service port under: " << parsing_under;
-    return false;
-  }
-  alternative_service->port = static_cast<uint32_t>(maybe_port.value());
-
+  alternative_service->protocol = static_cast<NextProto>(decoded.protocol);
+  alternative_service->host = host ? *host : std::string();
+  alternative_service->port = decoded.port;
   return true;
 }
 
@@ -549,25 +526,23 @@ bool HttpServerPropertiesManager::ParseAlternativeServiceInfoDictOfServer(
   }
   alternative_service_info->set_alternative_service(alternative_service);
 
-  // Expiration is optional, defaults to one day.
-  if (!dict.Find(kExpirationKey)) {
-    alternative_service_info->set_expiration(base::Time::Now() + base::Days(1));
-  } else {
-    const std::string* expiration_string = dict.FindString(kExpirationKey);
-    if (expiration_string) {
-      int64_t expiration_int64 = 0;
-      if (!base::StringToInt64(*expiration_string, &expiration_int64)) {
-        DVLOG(1) << "Malformed alternative service expiration for server: "
-                 << server_str;
-        return false;
-      }
-      alternative_service_info->set_expiration(
-          base::Time::FromInternalValue(expiration_int64));
-    } else {
+  const base::Value* expiration_field = dict.Find(kExpirationKey);
+  const auto expiration = policy::decode_expiration(
+      expiration_field != nullptr,
+      PrefBytes(expiration_field ? expiration_field->GetIfString() : nullptr));
+  switch (expiration.status) {
+    case policy::ExpiryStatus::Invalid:
       DVLOG(1) << "Malformed alternative service expiration for server: "
                << server_str;
       return false;
-    }
+    case policy::ExpiryStatus::RelativeSeconds:
+      alternative_service_info->set_expiration(base::Time::Now() +
+                                               base::Seconds(expiration.value));
+      break;
+    case policy::ExpiryStatus::AbsoluteMicroseconds:
+      alternative_service_info->set_expiration(
+          base::Time::FromInternalValue(expiration.value));
+      break;
   }
 
   // Advertised versions list is optional.
@@ -614,15 +589,18 @@ bool HttpServerPropertiesManager::ParseAlternativeServiceInfo(
 
   AlternativeServiceInfoVector alternative_service_info_vector;
   for (const auto& alternative_service_list_item : *alternative_service_list) {
-    if (!alternative_service_list_item.is_dict())
+    if (!alternative_service_list_item.is_dict()) {
       return false;
+    }
     AlternativeServiceInfo alternative_service_info;
     if (!ParseAlternativeServiceInfoDictOfServer(
             alternative_service_list_item.GetDict(), server.Serialize(),
             &alternative_service_info)) {
       return false;
     }
-    if (base::Time::Now() < alternative_service_info.expiration()) {
+    if (policy::load_alternative_service(
+            base::Time::Now().ToInternalValue(),
+            alternative_service_info.expiration().ToInternalValue())) {
       alternative_service_info_vector.push_back(alternative_service_info);
     }
   }
@@ -648,8 +626,9 @@ void HttpServerPropertiesManager::ReadLastLocalAddressWhenQuicWorked(
     DVLOG(1) << "Malformed SupportsQuic";
     return;
   }
-  if (!used_quic->GetBool())
+  if (!used_quic->GetBool()) {
     return;
+  }
 
   const std::string* address = supports_quic_dict->FindString(kAddressKey);
   if (!address ||
@@ -695,13 +674,15 @@ void HttpServerPropertiesManager::AddToQuicServerInfoMap(
   for (const auto& quic_server_info_value : *quic_server_info_list) {
     const base::DictValue* quic_server_info_dict =
         quic_server_info_value.GetIfDict();
-    if (!quic_server_info_dict)
+    if (!quic_server_info_dict) {
       continue;
+    }
 
     const std::string* quic_server_id_str =
         quic_server_info_dict->FindString(kQuicServerIdKey);
-    if (!quic_server_id_str || quic_server_id_str->empty())
+    if (!quic_server_id_str || quic_server_id_str->empty()) {
       continue;
+    }
 
     std::optional<QuicServerIdAndPrivacyMode> result =
         QuicServerIdFromString(*quic_server_id_str);
@@ -751,8 +732,8 @@ void HttpServerPropertiesManager::WriteToPrefs(
   // existing prefs.
   on_prefs_loaded_callback_.Reset();
 
-  std::set<std::pair<std::string, NetworkAnonymizationKey>>
-      persisted_canonical_suffix_set;
+  std::map<NetworkAnonymizationKey, size_t> partitions;
+  auto persisted_suffixes = policy::new_canonical_suffixes();
   const base::Time now = base::Time::Now();
   base::DictValue http_server_properties_dict;
 
@@ -771,15 +752,17 @@ void HttpServerPropertiesManager::WriteToPrefs(
     base::DictValue server_dict;
 
     bool supports_spdy = server_info.supports_spdy.value_or(false);
-    if (supports_spdy)
+    if (supports_spdy) {
       server_dict.Set(kSupportsSpdyKey, supports_spdy);
+    }
 
     AlternativeServiceInfoVector alternative_services =
         GetAlternativeServiceToPersist(server_info.alternative_services, key,
-                                       now, get_canonical_suffix,
-                                       &persisted_canonical_suffix_set);
-    if (!alternative_services.empty())
+                                       now, get_canonical_suffix, partitions,
+                                       *persisted_suffixes);
+    if (!alternative_services.empty()) {
       SaveAlternativeServiceToServerPrefs(alternative_services, server_dict);
+    }
 
     if (server_info.server_network_stats) {
       SaveNetworkStatsToServerPrefs(*server_info.server_network_stats,
@@ -789,8 +772,9 @@ void HttpServerPropertiesManager::WriteToPrefs(
     // Don't add empty entries. This can happen if, for example, all alternative
     // services are empty, or |supports_spdy| is set to false, and all other
     // fields are not set.
-    if (server_dict.empty())
+    if (server_dict.empty()) {
       continue;
+    }
     server_dict.Set(kServerKey, key.server.Serialize());
     server_dict.Set(kNetworkAnonymizationKey,
                     std::move(network_anonymization_key_value));
@@ -801,7 +785,7 @@ void HttpServerPropertiesManager::WriteToPrefs(
 
   http_server_properties_dict.Set(kServersKey, std::move(servers_list));
 
-  http_server_properties_dict.Set(kVersionKey, kVersionNumber);
+  http_server_properties_dict.Set(kVersionKey, policy::pref_version());
 
   SaveLastLocalAddressWhenQuicWorkedToPrefs(last_local_address_when_quic_worked,
                                             http_server_properties_dict);
@@ -810,7 +794,7 @@ void HttpServerPropertiesManager::WriteToPrefs(
                                      http_server_properties_dict);
 
   SaveBrokenAlternativeServicesToPrefs(
-      broken_alternative_service_list, kMaxBrokenAlternativeServicesToPersist,
+      broken_alternative_service_list, policy::broken_service_limit(),
       recently_broken_alternative_services, http_server_properties_dict);
 
   net_log_.AddEvent(NetLogEventType::HTTP_SERVER_PROPERTIES_UPDATE_PREFS,
@@ -838,8 +822,8 @@ void HttpServerPropertiesManager::SaveAlternativeServiceToServerPrefs(
     // JSON cannot store int64_t, so expiration is converted to a string.
     alternative_service_dict.Set(
         kExpirationKey,
-        base::NumberToString(
-            alternative_service_info.expiration().ToInternalValue()));
+        std::string(policy::encode_expiration(
+            alternative_service_info.expiration().ToInternalValue())));
     base::ListValue advertised_versions_list;
     for (const auto& version : alternative_service_info.advertised_versions()) {
       advertised_versions_list.Append(quic::AlpnForVersion(version));
@@ -848,8 +832,9 @@ void HttpServerPropertiesManager::SaveAlternativeServiceToServerPrefs(
                                  std::move(advertised_versions_list));
     alternative_service_list.Append(std::move(alternative_service_dict));
   }
-  if (alternative_service_list.size() == 0)
+  if (alternative_service_list.size() == 0) {
     return;
+  }
   server_pref_dict.Set(kAlternativeServiceKey,
                        std::move(alternative_service_list));
 }
@@ -857,8 +842,9 @@ void HttpServerPropertiesManager::SaveAlternativeServiceToServerPrefs(
 void HttpServerPropertiesManager::SaveLastLocalAddressWhenQuicWorkedToPrefs(
     const IPAddress& last_local_address_when_quic_worked,
     base::DictValue& http_server_properties_dict) {
-  if (!last_local_address_when_quic_worked.IsValid())
+  if (!last_local_address_when_quic_worked.IsValid()) {
     return;
+  }
 
   base::DictValue supports_quic_dict;
   supports_quic_dict.Set(kUsedQuicKey, true);
@@ -883,8 +869,9 @@ void HttpServerPropertiesManager::SaveNetworkStatsToServerPrefs(
 void HttpServerPropertiesManager::SaveQuicServerInfoMapToServerPrefs(
     const HttpServerProperties::QuicServerInfoMap& quic_server_info_map,
     base::DictValue& http_server_properties_dict) {
-  if (quic_server_info_map.empty())
+  if (quic_server_info_map.empty()) {
     return;
+  }
   base::ListValue quic_servers_list;
   for (const auto& [key, server_info] :
        std::views::reverse(quic_server_info_map)) {
@@ -960,7 +947,8 @@ void HttpServerPropertiesManager::SaveBrokenAlternativeServicesToPrefs(
       time_t expiration_time_t =
           (base::Time::Now() + (expiration_time_ticks - clock_->NowTicks()))
               .ToTimeT();
-      int64_t expiration_int64 = static_cast<int64_t>(expiration_time_t);
+      const std::string expiration(
+          policy::encode_expiration(static_cast<int64_t>(expiration_time_t)));
 
       auto index_map_it = json_list_index_map.find(broken_alt_service);
       if (index_map_it != json_list_index_map.end()) {
@@ -968,15 +956,14 @@ void HttpServerPropertiesManager::SaveBrokenAlternativeServicesToPrefs(
         base::Value& entry_dict = json_list[json_list_index];
         DCHECK(entry_dict.is_dict());
         DCHECK(!entry_dict.GetDict().Find(kBrokenUntilKey));
-        entry_dict.GetDict().Set(kBrokenUntilKey,
-                                 base::NumberToString(expiration_int64));
+        entry_dict.GetDict().Set(kBrokenUntilKey, expiration);
       } else {
         base::DictValue entry_dict;
         if (!TryAddBrokenAlternativeServiceFieldsToDictionaryValue(
                 broken_alt_service, entry_dict)) {
           continue;
         }
-        entry_dict.Set(kBrokenUntilKey, base::NumberToString(expiration_int64));
+        entry_dict.Set(kBrokenUntilKey, expiration);
         json_list.Append(std::move(entry_dict));
       }
     }
@@ -984,8 +971,9 @@ void HttpServerPropertiesManager::SaveBrokenAlternativeServicesToPrefs(
 
   // This can happen if all the entries are for NetworkAnonymizationKeys for
   // opaque origins, which isn't exactly common, but can theoretically happen.
-  if (json_list.empty())
+  if (json_list.empty()) {
     return;
+  }
 
   http_server_properties_dict.Set(kBrokenAlternativeServicesKey,
                                   std::move(json_list));
@@ -995,8 +983,9 @@ void HttpServerPropertiesManager::OnHttpServerPropertiesLoaded() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 
   // If prefs have already been written, nothing to do.
-  if (!on_prefs_loaded_callback_)
+  if (!on_prefs_loaded_callback_) {
     return;
+  }
 
   std::unique_ptr<HttpServerProperties::ServerInfoMap> server_info_map;
   IPAddress last_local_address_when_quic_worked;

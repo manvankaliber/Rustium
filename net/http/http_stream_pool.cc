@@ -5,6 +5,7 @@
 #include "net/http/http_stream_pool.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <ostream>
@@ -37,6 +38,7 @@
 #include "net/http/http_stream_pool_group.h"
 #include "net/http/http_stream_pool_job_controller.h"
 #include "net/http/http_stream_request.h"
+#include "net/http/stream_pool.rs.h"
 #include "net/log/net_log_with_source.h"
 #include "net/quic/quic_session_pool.h"
 #include "net/socket/next_proto.h"
@@ -258,11 +260,9 @@ int HttpStreamPool::Preconnect(HttpStreamPoolRequestInfo request_info,
 }
 
 bool HttpStreamPool::EnsureTotalActiveStreamCountBelowLimit() const {
-  if (limit_ignoring_job_controller_counts_ > 0) {
-    return true;
-  }
-  return TotalActiveStreamCount() <
-         (max_stream_sockets_per_pool_ + additional_capacity_.capacity());
+  return stream_pool::allocation_below_hard_limit(
+      TotalActiveStreamCount(), max_stream_sockets_per_pool_,
+      additional_capacity_.capacity(), limit_ignoring_job_controller_counts_);
 }
 
 void HttpStreamPool::IncrementTotalIdleStreamCount() {
@@ -397,17 +397,10 @@ void HttpStreamPool::CloseIdleStreams(
 }
 
 bool HttpStreamPool::ReachedMaxStreamLimit() const {
-  // Enforce hard/soft caps directly to guarantee deterministic behavior when
-  // randomization is disabled (capacity == 0) and for call paths that bypass
-  // UpdateExpandabilityBeforeAllocation().
-  if (TotalActiveStreamCount() >=
-      max_stream_sockets_per_pool_ + additional_capacity_.capacity()) {
-    return true;
-  }
-  if (TotalActiveStreamCount() < max_stream_sockets_per_pool_) {
-    return false;
-  }
-  return expandability_ == SocketPoolExpandability::kCapped;
+  return stream_pool::pool_limit_reached(
+      TotalActiveStreamCount(), max_stream_sockets_per_pool_,
+      additional_capacity_.capacity(),
+      expandability_ == SocketPoolExpandability::kCapped);
 }
 
 void HttpStreamPool::UpdateExpandabilityBeforeAllocation() {
@@ -436,28 +429,26 @@ void HttpStreamPool::ProcessPendingRequestsInGroups() {
     return;
   }
 
-  while (true) {
-    Group* group = FindHighestStalledGroup();
-    if (!group) {
-      return;
-    }
-
-    if (ReachedMaxStreamLimit()) {
-      while (total_idle_stream_count_ > 0) {
-        if (!CloseOneIdleStreamSocket()) {
-          return;
-        }
-        // CloseOneIdleStreamSocket() updates expandability after release.
-        // ProcessPendingRequest() will update expandability before allocation.
-        if (!ReachedMaxStreamLimit()) {
-          break;
-        }
-      }
-      if (ReachedMaxStreamLimit()) {
+  using stream_pool::PendingAction;
+  const auto next_action = [this] {
+    return stream_pool::pending_action(
+        TotalActiveStreamCount(), max_stream_sockets_per_pool_,
+        additional_capacity_.capacity(),
+        expandability_ == SocketPoolExpandability::kCapped,
+        total_idle_stream_count_);
+  };
+  while (Group* group = FindHighestStalledGroup()) {
+    PendingAction action = next_action();
+    while (action == PendingAction::ReclaimIdle) {
+      // Reclaim updates expandability before it is sampled again.
+      if (!CloseOneIdleStreamSocket()) {
         return;
       }
+      action = next_action();
     }
-
+    if (action == PendingAction::Stop) {
+      return;
+    }
     group->ProcessPendingRequest();
   }
 }
@@ -591,22 +582,16 @@ HttpStreamPool::Group* HttpStreamPool::GetGroup(
 }
 
 HttpStreamPool::Group* HttpStreamPool::FindHighestStalledGroup() {
-  Group* highest_stalled_group = nullptr;
-  std::optional<RequestPriority> highest_priority;
-
-  for (auto& group : groups_) {
-    std::optional<RequestPriority> priority =
-        group.second.GetPriorityIfStalledByPoolLimit();
-    if (!priority) {
-      continue;
-    }
-    if (!highest_priority || *priority > *highest_priority) {
-      highest_priority = priority;
-      highest_stalled_group = &group.second;
+  Group* selected = nullptr;
+  stream_pool::StalledPriority priority_state{false, 0};
+  for (auto& [key, group] : groups_) {
+    if (auto priority = group.GetPriorityIfStalledByPoolLimit();
+        priority && stream_pool::consider_stalled_priority(
+                        priority_state, static_cast<int32_t>(*priority))) {
+      selected = &group;
     }
   }
-
-  return highest_stalled_group;
+  return selected;
 }
 
 bool HttpStreamPool::CloseOneIdleStreamSocket() {
