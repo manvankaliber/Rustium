@@ -59,6 +59,7 @@
 #include "net/disk_cache/disk_cache.h"
 #include "net/disk_cache/memory_entry_data_hints.h"
 #include "net/http/cache_body_decompressor.h"
+#include "net/http/cache_transaction_policy.rs.h"
 #include "net/http/http_cache.h"
 #include "net/http/http_cache_util.h"
 #include "net/http/http_cache_writers.h"
@@ -84,6 +85,23 @@ namespace net {
 using CacheEntryStatus = HttpResponseInfo::CacheEntryStatus;
 
 namespace {
+
+namespace policy = cache_transaction_policy;
+
+// Keep the load flags passed through to Rust in sync with load_flags_list.h.
+static_assert(LOAD_VALIDATE_CACHE == (1 << 0));
+static_assert(LOAD_BYPASS_CACHE == (1 << 1));
+static_assert(LOAD_SKIP_CACHE_VALIDATION == (1 << 2));
+static_assert(LOAD_ONLY_FROM_CACHE == (1 << 3));
+static_assert(LOAD_DISABLE_CACHE == (1 << 4));
+static_assert(LOAD_PREFETCH == (1 << 9));
+static_assert(LOAD_SUPPORT_ASYNC_REVALIDATION == (1 << 13));
+static_assert(LOAD_CAN_USE_RESTRICTED_PREFETCH_FOR_MAIN_FRAME == (1 << 15));
+
+rust::Slice<const uint8_t> MethodBytes(std::string_view method) {
+  const auto bytes = base::as_byte_span(method);
+  return rust::Slice<const uint8_t>(bytes);
+}
 
 constexpr base::TimeDelta kStaleRevalidateTimeout = base::Seconds(60);
 
@@ -1027,57 +1045,26 @@ int HttpCache::Transaction::DoGetBackendComplete(int result) {
   // opaque top-frame origin won’t be used again. Also, if the request does not
   // have a top frame origin, bypass the cache otherwise resources from
   // different pages could share a cached entry in such cases.
-  if (!should_pass_through && cache_key.has_value()) {
+  const auto selection = policy::select_cache_mode(
+      effective_load_flags_, MethodBytes(method_), should_pass_through,
+      cache_key.has_value(), external_validation_.has_value());
+  if (selection.store_cache_key) {
     cache_key_ = *cache_key;
-
-    // Requested cache access mode.
-    if (effective_load_flags_ & LOAD_ONLY_FROM_CACHE) {
-      if (effective_load_flags_ & LOAD_BYPASS_CACHE) {
-        // The client has asked for nonsense.
-        TransitionToState(STATE_FINISH_HEADERS);
-        return ERR_CACHE_MISS;
-      }
-      mode_ = READ;
-    } else if (effective_load_flags_ & LOAD_BYPASS_CACHE) {
-      mode_ = WRITE;
-    } else {
-      CHECK(!done_headers_create_new_entry_);
-      mode_ = READ_WRITE;
-    }
-
-    // Downgrade to UPDATE if the request has been externally conditionalized.
-    if (external_validation_) {
-      if (mode_ & WRITE) {
-        // Strip off the READ_DATA bit (and maybe add back a READ_META bit
-        // in case READ was off).
-        mode_ = UPDATE;
-      } else {
-        mode_ = NONE;
-      }
-    }
   }
-
-  // Use PUT, DELETE, and PATCH only to invalidate existing stored entries.
-  if ((method_ == "PUT" || method_ == "DELETE" || method_ == "PATCH") &&
-      mode_ != READ_WRITE && mode_ != WRITE) {
-    mode_ = NONE;
+  if (selection.check_new_entry) {
+    CHECK(!done_headers_create_new_entry_);
   }
-
-  // Note that if mode_ == UPDATE (which is tied to external_validation_), the
-  // transaction behaves the same for GET and HEAD requests at this point: if it
-  // was not modified, the entry is updated and a response is not returned from
-  // the cache. If we receive 200, it doesn't matter if there was a validation
-  // header or not.
-  if (method_ == "HEAD" && mode_ == WRITE) {
-    mode_ = NONE;
-  }
-
-  // If must use cache, then we must fail.  This can happen for back/forward
-  // navigations to a page generated via a form post.
-  if (!(mode_ & READ) && effective_load_flags_ & LOAD_ONLY_FROM_CACHE) {
+  if (selection.cache_miss) {
     TransitionToState(STATE_FINISH_HEADERS);
     return ERR_CACHE_MISS;
   }
+
+  static_assert(NONE == static_cast<int>(policy::CacheMode::None));
+  static_assert(READ == static_cast<int>(policy::CacheMode::Read));
+  static_assert(WRITE == static_cast<int>(policy::CacheMode::Write));
+  static_assert(READ_WRITE == static_cast<int>(policy::CacheMode::ReadWrite));
+  static_assert(UPDATE == static_cast<int>(policy::CacheMode::Update));
+  mode_ = static_cast<Mode>(selection.mode);
 
   if (mode_ == NONE) {
     if (partial_) {
@@ -1805,31 +1792,21 @@ int HttpCache::Transaction::DoCacheReadResponseComplete(int result) {
     }
   }
 
-  if (response_.restricted_prefetch &&
-      !(request_->load_flags &
-        LOAD_CAN_USE_RESTRICTED_PREFETCH_FOR_MAIN_FRAME)) {
+  const auto prefetch = policy::prefetch_reuse(request_->load_flags,
+                                               response_.restricted_prefetch,
+                                               response_.unused_since_prefetch);
+  if (prefetch.bypass) {
     TransitionToState(STATE_SEND_REQUEST);
     return OK;
   }
+  DCHECK(!prefetch.lift_restriction || response_.unused_since_prefetch);
 
-  // When a restricted prefetch is reused, we lift its reuse restriction.
-  bool restricted_prefetch_reuse =
-      response_.restricted_prefetch &&
-      request_->load_flags & LOAD_CAN_USE_RESTRICTED_PREFETCH_FOR_MAIN_FRAME;
-  DCHECK(!restricted_prefetch_reuse || response_.unused_since_prefetch);
-
-  if (response_.unused_since_prefetch !=
-      !!(request_->load_flags & LOAD_PREFETCH)) {
-    // Either this is the first use of an entry since it was prefetched XOR
-    // this is a prefetch. The value of response.unused_since_prefetch is
-    // valid for this transaction but the bit needs to be flipped in storage.
+  if (prefetch.update_entry) {
     DCHECK(!updated_prefetch_response_);
     updated_prefetch_response_ = std::make_unique<HttpResponseInfo>(response_);
     updated_prefetch_response_->unused_since_prefetch =
         !response_.unused_since_prefetch;
-    if (response_.restricted_prefetch &&
-        request_->load_flags &
-            LOAD_CAN_USE_RESTRICTED_PREFETCH_FOR_MAIN_FRAME) {
+    if (prefetch.lift_restriction) {
       updated_prefetch_response_->restricted_prefetch = false;
     }
 
@@ -2178,25 +2155,23 @@ int HttpCache::Transaction::DoSuccessfulSendRequest() {
                                 request_->initiator);
   }
 
-  if (new_response_->headers->response_code() ==
-          HTTP_REQUESTED_RANGE_NOT_SATISFIABLE &&
-      (method_ == "GET" || method_ == "POST")) {
-    // If there is an active entry it may be destroyed with this transaction.
-    SetResponse(*new_response_);
-    TransitionToState(STATE_FINISH_HEADERS);
-    return OK;
-  }
-
-  // Are we expecting a response to a conditional query?
-  if (mode_ == READ_WRITE || mode_ == UPDATE) {
-    if (new_response->headers->response_code() == HTTP_NOT_MODIFIED ||
-        handling_206_) {
+  switch (policy::received_response(
+      static_cast<policy::CacheMode>(mode_), MethodBytes(method_),
+      new_response_->headers->response_code(), handling_206_)) {
+    case policy::ReceivedResponse::RangeNotSatisfiable:
+      SetResponse(*new_response_);
+      TransitionToState(STATE_FINISH_HEADERS);
+      return OK;
+    case policy::ReceivedResponse::UpdateMetadata:
       UpdateCacheEntryStatus(CacheEntryStatus::ENTRY_VALIDATED);
       TransitionToState(STATE_UPDATE_CACHED_RESPONSE);
       return OK;
-    }
-    UpdateCacheEntryStatus(CacheEntryStatus::ENTRY_UPDATED);
-    mode_ = WRITE;
+    case policy::ReceivedResponse::ReplaceEntry:
+      UpdateCacheEntryStatus(CacheEntryStatus::ENTRY_UPDATED);
+      mode_ = WRITE;
+      break;
+    case policy::ReceivedResponse::OverwriteResponse:
+      break;
   }
 
   TransitionToState(STATE_OVERWRITE_CACHED_RESPONSE);
@@ -2873,15 +2848,13 @@ void HttpCache::Transaction::SetRequest(const NetLogWithSource& net_log) {
   effective_load_flags_ = request_->load_flags;
   method_ = request_->method;
 
-  if (cache_->mode() == DISABLE) {
-    effective_load_flags_ |= LOAD_DISABLE_CACHE;
-  }
-
+  const bool cache_disabled = cache_->mode() == DISABLE;
   bool range_found =
       request_->extra_headers.HasHeader(HttpRequestHeaders::kRange);
   int load_flags_for_extra_headers =
       http_cache_util::GetLoadFlagsForExtraHeaders(request_->extra_headers);
-  effective_load_flags_ |= load_flags_for_extra_headers;
+  effective_load_flags_ = policy::merge_load_flags(
+      effective_load_flags_, cache_disabled, load_flags_for_extra_headers);
 
   base::expected<std::optional<http_cache_util::ValidationHeaders>,
                  std::string_view>
@@ -2904,23 +2877,22 @@ void HttpCache::Transaction::SetRequest(const NetLogWithSource& net_log) {
                          empty, &request_->extra_headers);
   }
 
-  // We don't support ranges and validation headers.
-  if (range_found && external_validation_) {
+  const auto range = policy::range_request(
+      effective_load_flags_, MethodBytes(method_), range_found,
+      external_validation_.has_value(), external_validation_error.has_value());
+  if (range.conflicting_headers) {
     LOG(WARNING) << "Byte ranges AND validation headers found.";
-    effective_load_flags_ |= LOAD_DISABLE_CACHE;
   }
-
-  // If there is an invalid validation header, we can't treat this request as
-  // a cache validation.
   if (external_validation_error) {
     LOG(WARNING) << *external_validation_error;
-    effective_load_flags_ |= LOAD_DISABLE_CACHE;
   }
+  effective_load_flags_ = range.load_flags;
 
-  if (range_found && !(effective_load_flags_ & LOAD_DISABLE_CACHE)) {
+  if (range.action != policy::RangeAction::Ignore) {
     UpdateCacheEntryStatusToOther(OtherStatusReason::kRangeHeaderFound);
     partial_ = std::make_unique<PartialData>();
-    if (method_ == "GET" && partial_->Init(request_->extra_headers)) {
+    if (range.action == policy::RangeAction::Parse &&
+        partial_->Init(request_->extra_headers)) {
       // We will be modifying the actual range requested to the server, so
       // let's remove the header here.
       // Note that mutable_request_ is a shallow copy so will keep the same
@@ -2938,36 +2910,19 @@ void HttpCache::Transaction::SetRequest(const NetLogWithSource& net_log) {
 }
 
 bool HttpCache::Transaction::ShouldPassThrough() {
-  // We may have a null disk_cache if there is an error we cannot recover from,
-  // like not enough disk space, or sharing violations.
-  if (!cache_->disk_cache_.get()) {
-    return true;
+  switch (policy::cache_access(effective_load_flags_, MethodBytes(method_),
+                               cache_->disk_cache_.get() != nullptr)) {
+    case policy::CacheAccess::PassThrough:
+      return true;
+    case policy::CacheAccess::Allow:
+      return false;
+    case policy::CacheAccess::RequireUpload:
+      return !request_->upload_data_stream;
+    case policy::CacheAccess::RequireUploadId:
+      return !request_->upload_data_stream ||
+             !request_->upload_data_stream->identifier();
   }
-
-  if (effective_load_flags_ & LOAD_DISABLE_CACHE) {
-    return true;
-  }
-
-  if (method_ == "GET" || method_ == "HEAD") {
-    return false;
-  }
-
-  if (method_ == "POST" && request_->upload_data_stream &&
-      request_->upload_data_stream->identifier()) {
-    return false;
-  }
-
-  if (method_ == "PUT" && request_->upload_data_stream) {
-    return false;
-  }
-
-  // DELETE and PATCH requests may result in invalidating the cache, so cannot
-  // just pass through.
-  if (method_ == "DELETE" || method_ == "PATCH") {
-    return false;
-  }
-
-  return true;
+  NOTREACHED();
 }
 
 int HttpCache::Transaction::BeginCacheRead() {
@@ -3011,117 +2966,100 @@ int HttpCache::Transaction::BeginCacheValidation() {
 
   ValidationType required_validation = RequiresValidation();
 
-  bool skip_validation = (required_validation == VALIDATION_NONE);
-  bool needs_stale_while_revalidate_cache_update = false;
   const bool incomplete_body =
       truncated_ || response_.headers->response_code() == HTTP_PARTIAL_CONTENT;
-
-  if (IsUsingURLFromNoVarySearchCache() && incomplete_body) {
-    // Avoid using the No-Vary-Search cache in partial content situations.
+  const auto plan = policy::plan_cache_validation(
+      static_cast<policy::Validation>(required_validation),
+      effective_load_flags_, MethodBytes(method_), incomplete_body, truncated_,
+      IsUsingURLFromNoVarySearchCache());
+  if (plan.action == policy::ValidationAction::RestartIncomplete) {
     return RestartWithoutNoVarySearchCache(
         RestartCacheEntryAction::kErase,
         NoVarySearchUseResult::kIncompleteBody);
   }
 
-  // Handle Stale-While-Revalidate if the client supports it.
-  // This is not done for truncated entries since they need validation in order
-  // to figure out how to deal with the missing part.
-  if ((effective_load_flags_ & LOAD_SUPPORT_ASYNC_REVALIDATION) &&
-      required_validation == VALIDATION_ASYNCHRONOUS && !truncated_) {
+  bool needs_stale_while_revalidate_cache_update = false;
+  if (plan.request_async_revalidation) {
     DCHECK_EQ(request_->method, "GET");
-    skip_validation = true;
     response_.async_revalidation_requested = true;
     needs_stale_while_revalidate_cache_update =
         response_.stale_revalidate_timeout.is_null();
   }
 
-  if (method_ == "HEAD" && incomplete_body) {
+  if (plan.action == policy::ValidationAction::ConnectHead) {
     DCHECK(!partial_);
-    if (skip_validation) {
-      DCHECK(!reading_);
-      TransitionToState(STATE_CONNECTED_CALLBACK);
-      return OK;
-    }
-
-    // Bail out!
+    DCHECK(!reading_);
+    TransitionToState(STATE_CONNECTED_CALLBACK);
+    return OK;
+  }
+  if (plan.action == policy::ValidationAction::SendHead) {
+    DCHECK(!partial_);
     TransitionToState(STATE_SEND_REQUEST);
     mode_ = NONE;
     return OK;
   }
 
   if (truncated_) {
-    // Truncated entries can cause partial gets, so we shouldn't record this
-    // load in histograms.
     UpdateCacheEntryStatusToOther(OtherStatusReason::kTruncatedEntry);
-    skip_validation = !partial_->initial_validation();
   }
-
-  // If this is the first request (!reading_) of a 206 entry (is_sparse_) that
-  // doesn't actually cover the entire file (which with !reading would require
-  // partial->IsLastRange()), and the user is requesting the whole thing
-  // (!partial_->range_requested()), make sure to validate the first chunk,
-  // since afterwards it will be too late if it's actually out-of-date (or the
-  // server bungles invalidation). This is limited to the whole-file request
-  // as a targeted fix for https://crbug.com/888742 while avoiding extra
-  // requests in other cases, but the problem can occur more generally as well;
-  // it's just a lot less likely with applications actively using ranges.
-  // See https://crbug.com/902724 for the more general case.
-  bool first_read_of_full_from_partial =
-      is_sparse_ && !reading_ &&
-      (partial_ && !partial_->range_requested() && !partial_->IsLastRange());
-
-  if (partial_ && (is_sparse_ || truncated_) &&
-      (!partial_->IsCurrentRangeCached() || invalid_range_ ||
-       first_read_of_full_from_partial)) {
-    // Force revalidation for sparse or truncated entries. Note that we don't
-    // want to ignore the regular validation logic just because a byte range was
-    // part of the request.
-    skip_validation = false;
-  }
-
-  if (skip_validation) {
+  const bool initial_validation = truncated_ && partial_->initial_validation();
+  const bool first_chunk_of_full_request =
+      is_sparse_ && !reading_ && partial_ && !partial_->range_requested() &&
+      !partial_->IsLastRange();
+  const bool check_range = partial_ && (is_sparse_ || truncated_);
+  const auto reuse = policy::reuse_after_range_check({
+      .skip_validation = plan.skip_validation,
+      .truncated = truncated_,
+      .initial_validation = initial_validation,
+      .check_range = check_range,
+      .current_range_cached = check_range && partial_->IsCurrentRangeCached(),
+      .invalid_range = invalid_range_,
+      .first_chunk_of_full_request = first_chunk_of_full_request,
+      .record_async_deadline = needs_stale_while_revalidate_cache_update,
+  });
+  if (reuse != policy::ReuseAction::Validate) {
     UpdateCacheEntryStatus(CacheEntryStatus::ENTRY_USED);
     DCHECK(!reading_);
-    TransitionToState(needs_stale_while_revalidate_cache_update
+    TransitionToState(reuse == policy::ReuseAction::UpdateAsyncDeadline
                           ? STATE_CACHE_UPDATE_STALE_WHILE_REVALIDATE_TIMEOUT
                           : STATE_CONNECTED_CALLBACK);
     return OK;
-  } else {
-    // Make the network request conditional, to see if we may reuse our cached
-    // response.  If we cannot do so, then we just resort to a normal fetch.
-    // Our mode remains READ_WRITE for a conditional request.  Even if the
-    // conditionalization fails, we don't switch to WRITE mode until we
-    // know we won't be falling back to using the cache entry in the
-    // LOAD_FROM_CACHE_IF_OFFLINE case.
-    if (!ConditionalizeRequest()) {
-      couldnt_conditionalize_request_ = true;
-      if (cache_entry_status_ != CacheEntryStatus::ENTRY_CANT_CONDITIONALIZE) {
-        // `cache_entry_status_` may already be marked as
-        // `ENTRY_CANT_CONDITIONALIZE`. This can occur if an existed cache entry
-        // was initially deemed unusable (e.g. a "no-cache" header), and then,
-        // another concurrent same URL transactions receives the "no-cache"
-        // response again which leads this transaction's BeginCacheValidation()
-        // to re-evaluate the entry as unusable. This check avoids redundant
-        // status updates.
-        UpdateCacheEntryStatus(CacheEntryStatus::ENTRY_CANT_CONDITIONALIZE);
-      }
-      if (partial_) {
-        return DoRestartPartialRequest();
-      }
-      if (IsUsingURLFromNoVarySearchCache()) {
-        // We shouldn't send an unconditional request for the original URL, so
-        // restart the transaction. However, don't remove the cache entry, as it
-        // might still be usable by a future request with the
-        // LOAD_SKIP_CACHE_VALIDATION flag.
-        return RestartWithoutNoVarySearchCache(
-            RestartCacheEntryAction::kDontErase,
-            NoVarySearchUseResult::kCouldntConditionalize);
-      }
-
-      DCHECK_NE(HTTP_PARTIAL_CONTENT, response_.headers->response_code());
-    }
-    TransitionToState(STATE_SEND_REQUEST);
   }
+
+  // Make the network request conditional, to see if we may reuse our cached
+  // response.  If we cannot do so, then we just resort to a normal fetch.
+  // Our mode remains READ_WRITE for a conditional request.  Even if the
+  // conditionalization fails, we don't switch to WRITE mode until we
+  // know we won't be falling back to using the cache entry in the
+  // LOAD_FROM_CACHE_IF_OFFLINE case.
+  if (!ConditionalizeRequest()) {
+    couldnt_conditionalize_request_ = true;
+    if (cache_entry_status_ != CacheEntryStatus::ENTRY_CANT_CONDITIONALIZE) {
+      // `cache_entry_status_` may already be marked as
+      // `ENTRY_CANT_CONDITIONALIZE`. This can occur if an existed cache entry
+      // was initially deemed unusable (e.g. a "no-cache" header), and then,
+      // another concurrent same URL transactions receives the "no-cache"
+      // response again which leads this transaction's BeginCacheValidation()
+      // to re-evaluate the entry as unusable. This check avoids redundant
+      // status updates.
+      UpdateCacheEntryStatus(CacheEntryStatus::ENTRY_CANT_CONDITIONALIZE);
+    }
+    if (partial_) {
+      return DoRestartPartialRequest();
+    }
+    if (IsUsingURLFromNoVarySearchCache()) {
+      // We shouldn't send an unconditional request for the original URL, so
+      // restart the transaction. However, don't remove the cache entry, as it
+      // might still be usable by a future request with the
+      // LOAD_SKIP_CACHE_VALIDATION flag.
+      return RestartWithoutNoVarySearchCache(
+          RestartCacheEntryAction::kDontErase,
+          NoVarySearchUseResult::kCouldntConditionalize);
+    }
+
+    DCHECK_NE(HTTP_PARTIAL_CONTENT, response_.headers->response_code());
+  }
+  TransitionToState(STATE_SEND_REQUEST);
   return OK;
 }
 
@@ -3243,48 +3181,35 @@ ValidationType HttpCache::Transaction::RequiresValidation() {
   //  - make sure we have a matching request method
   //  - watch out for cached responses that depend on authentication
 
-  if (response_.vary_data.is_valid() &&
+  static_assert(VALIDATION_NONE == static_cast<int>(policy::Validation::None));
+  static_assert(VALIDATION_ASYNCHRONOUS ==
+                static_cast<int>(policy::Validation::Asynchronous));
+  static_assert(VALIDATION_SYNCHRONOUS ==
+                static_cast<int>(policy::Validation::Synchronous));
+
+  const bool vary_mismatch =
+      response_.vary_data.is_valid() &&
       !response_.vary_data.MatchesRequest(request_->extra_headers,
-                                          *response_.headers.get())) {
+                                          *response_.headers.get());
+  if (vary_mismatch) {
     vary_mismatch_ = true;
+  }
+
+  const auto validation = policy::validation_before_freshness(
+      effective_load_flags_, MethodBytes(method_), vary_mismatch);
+  if (validation != policy::Validation::CheckFreshness) {
+    return static_cast<ValidationType>(validation);
+  }
+
+  const auto header_validation = response_.headers->RequiresValidation(
+      response_.request_time, response_.response_time, cache_->clock_->Now());
+  if (header_validation == VALIDATION_ASYNCHRONOUS &&
+      (request_->method != "GET" ||
+       (!response_.stale_revalidate_timeout.is_null() &&
+        response_.stale_revalidate_timeout < cache_->clock_->Now()))) {
     return VALIDATION_SYNCHRONOUS;
   }
-
-  if (effective_load_flags_ & LOAD_SKIP_CACHE_VALIDATION) {
-    return VALIDATION_NONE;
-  }
-
-  if (method_ == "PUT" || method_ == "DELETE" || method_ == "PATCH") {
-    return VALIDATION_SYNCHRONOUS;
-  }
-
-  bool validate_flag = effective_load_flags_ & LOAD_VALIDATE_CACHE;
-
-  ValidationType validation_required_by_headers =
-      validate_flag ? VALIDATION_SYNCHRONOUS
-                    : response_.headers->RequiresValidation(
-                          response_.request_time, response_.response_time,
-                          cache_->clock_->Now());
-
-  if (validate_flag) {
-    return VALIDATION_SYNCHRONOUS;
-  }
-
-  if (validation_required_by_headers == VALIDATION_ASYNCHRONOUS) {
-    // Asynchronous revalidation is only supported for GET methods.
-    if (request_->method != "GET") {
-      return VALIDATION_SYNCHRONOUS;
-    }
-
-    // If the timeout on the staleness revalidation is set don't hand out
-    // a resource that hasn't been async validated.
-    if (!response_.stale_revalidate_timeout.is_null() &&
-        response_.stale_revalidate_timeout < cache_->clock_->Now()) {
-      return VALIDATION_SYNCHRONOUS;
-    }
-  }
-
-  return validation_required_by_headers;
+  return header_validation;
 }
 
 bool HttpCache::Transaction::IsResponseConditionalizable(
@@ -3316,10 +3241,8 @@ bool HttpCache::Transaction::IsResponseConditionalizable(
 }
 
 bool HttpCache::Transaction::ShouldOpenOnlyMethods() const {
-  // These methods indicate that we should only try to open an entry and not
-  // fallback to create.
-  return method_ == "PUT" || method_ == "DELETE" || method_ == "PATCH" ||
-         (method_ == "HEAD" && mode_ == READ_WRITE);
+  return policy::should_open_only(MethodBytes(method_),
+                                  static_cast<policy::CacheMode>(mode_));
 }
 
 bool HttpCache::Transaction::ConditionalizeRequest() {
@@ -3342,46 +3265,26 @@ bool HttpCache::Transaction::ConditionalizeRequest() {
   DCHECK(response_.headers->response_code() != HTTP_PARTIAL_CONTENT ||
          response_.headers->HasStrongValidators());
 
-  if (vary_mismatch_) {
-    // Can't rely on last-modified if vary is different.
-    last_modified_value.clear();
-    if (etag_value.empty()) {
-      return false;
-    }
+  // With a Vary mismatch we need an ETag before copying the request.
+  if (vary_mismatch_ && etag_value.empty()) {
+    return false;
   }
-
-  // We will need to modify `request_` to change the headers, so allocate
-  // `mutable_request_` if it has not been allocated already.
   EnsureMutableRequest();
 
-  bool use_if_range =
-      partial_ && !partial_->IsCurrentRangeCached() && !invalid_range_;
-
-  if (!etag_value.empty()) {
-    if (use_if_range) {
-      // We don't want to switch to WRITE mode if we don't have this block of a
-      // byte-range request because we may have other parts cached.
-      mutable_request_->extra_headers.SetHeader(HttpRequestHeaders::kIfRange,
-                                                etag_value);
-    } else {
-      mutable_request_->extra_headers.SetHeader(
-          HttpRequestHeaders::kIfNoneMatch, etag_value);
-    }
-    // For byte-range requests, make sure that we use only one way to validate
-    // the request.
-    if (partial_ && !partial_->IsCurrentRangeCached()) {
-      return true;
-    }
+  const auto headers = policy::conditional_headers(
+      !etag_value.empty(), !last_modified_value.empty(), vary_mismatch_,
+      partial_ && !partial_->IsCurrentRangeCached(), invalid_range_);
+  if (headers.send_etag) {
+    mutable_request_->extra_headers.SetHeader(
+        headers.if_range ? HttpRequestHeaders::kIfRange
+                         : HttpRequestHeaders::kIfNoneMatch,
+        etag_value);
   }
-
-  if (!last_modified_value.empty()) {
-    if (use_if_range) {
-      mutable_request_->extra_headers.SetHeader(HttpRequestHeaders::kIfRange,
-                                                last_modified_value);
-    } else {
-      mutable_request_->extra_headers.SetHeader(
-          HttpRequestHeaders::kIfModifiedSince, last_modified_value);
-    }
+  if (headers.send_last_modified) {
+    mutable_request_->extra_headers.SetHeader(
+        headers.if_range ? HttpRequestHeaders::kIfRange
+                         : HttpRequestHeaders::kIfModifiedSince,
+        last_modified_value);
   }
 
   return true;
@@ -3499,114 +3402,64 @@ bool HttpCache::Transaction::ComputeUnusablePerCachingHeaders() {
 bool HttpCache::Transaction::ValidatePartialResponse() {
   const HttpResponseHeaders* headers = new_response_->headers.get();
   int response_code = headers->response_code();
-  bool partial_response = (response_code == HTTP_PARTIAL_CONTENT);
   handling_206_ = false;
 
   if (!entry_ || method_ != "GET") {
     return true;
   }
+  DCHECK(!invalid_range_ || !reading_);
 
-  if (invalid_range_) {
-    // We gave up trying to match this request with the stored data. If the
-    // server is ok with the request, delete the entry, otherwise just ignore
-    // this request
-    DCHECK(!reading_);
-    if (partial_response || response_code == HTTP_OK) {
+  // ResponseHeadersOK mutates PartialData, so only call it for the response
+  // codes selected by the policy.
+  switch (policy::partial_response(
+      response_code, invalid_range_, partial_ != nullptr,
+      !invalid_range_ && partial_ && partial_->IsCurrentRangeCached(), reading_,
+      is_sparse_, truncated_)) {
+    case policy::PartialResponse::Accept:
+      return true;
+    case policy::PartialResponse::DoomInvalidRange:
       DoomPartialEntry(true);
       CHECK(!IsUsingURLFromNoVarySearchCache());
       mode_ = NONE;
-    } else {
-      if (response_code == HTTP_NOT_MODIFIED) {
-        // Change the response code of the request to be 416 (Requested range
-        // not satisfiable).
-        SetResponse(*new_response_);
-        partial_->FixResponseHeaders(response_.headers.get(), false);
-      }
-      IgnoreRangeRequest();
-    }
-    return true;
-  }
-
-  if (!partial_) {
-    // We are not expecting 206 but we may have one.
-    if (partial_response) {
-      IgnoreRangeRequest();
-    }
-
-    return true;
-  }
-
-  // TODO(rvargas): Do we need to consider other results here?.
-  bool failure = response_code == HTTP_OK ||
-                 response_code == HTTP_REQUESTED_RANGE_NOT_SATISFIABLE;
-
-  if (partial_->IsCurrentRangeCached()) {
-    // We asked for "If-None-Match: " so a 206 means a new object.
-    if (partial_response) {
-      failure = true;
-    }
-
-    if (response_code == HTTP_NOT_MODIFIED &&
-        partial_->ResponseHeadersOK(headers)) {
       return true;
-    }
-  } else {
-    // We asked for "If-Range: " so a 206 means just another range.
-    if (partial_response) {
+    case policy::PartialResponse::FixInvalidRange:
+      SetResponse(*new_response_);
+      partial_->FixResponseHeaders(response_.headers.get(), false);
+      [[fallthrough]];
+    case policy::PartialResponse::IgnoreRange:
+      IgnoreRangeRequest();
+      return true;
+    case policy::PartialResponse::CheckCachedRange:
+      if (!partial_->ResponseHeadersOK(headers)) {
+        IgnoreRangeRequest();
+      }
+      return true;
+    case policy::PartialResponse::UseFullResponse:
+      DCHECK((truncated_ && !partial_->IsLastRange()) || range_requested_);
+      partial_.reset();
+      truncated_ = false;
+      return true;
+    case policy::PartialResponse::CheckNewRange:
       if (partial_->ResponseHeadersOK(headers)) {
         handling_206_ = true;
         return true;
-      } else {
-        failure = true;
       }
-    }
-
-    if (!reading_ && !is_sparse_ && !partial_response) {
-      // See if we can ignore the fact that we issued a byte range request.
-      // If the server sends 200, just store it. If it sends an error, redirect
-      // or something else, we may store the response as long as we didn't have
-      // anything already stored.
-      if (response_code == HTTP_OK ||
-          (!truncated_ && response_code != HTTP_NOT_MODIFIED &&
-           response_code != HTTP_REQUESTED_RANGE_NOT_SATISFIABLE)) {
-        // The server is sending something else, and we can save it.
-        DCHECK((truncated_ && !partial_->IsLastRange()) || range_requested_);
-        partial_.reset();
-        truncated_ = false;
-        return true;
+      [[fallthrough]];
+    case policy::PartialResponse::RejectRange:
+      UpdateCacheEntryStatusToOther(OtherStatusReason::kValidatePartial);
+      mode_ = NONE;
+      if (is_sparse_ || truncated_) {
+        // Restart only before returning headers and before the last range.
+        if (!reading_ && !partial_->IsLastRange()) {
+          ResetPartialState(true);
+          return false;
+        }
+        LOG(WARNING) << "Failed to revalidate partial entry";
       }
-    }
-
-    // 304 is not expected here, but we'll spare the entry (unless it was
-    // truncated).
-    if (truncated_) {
-      failure = true;
-    }
+      DoomPartialEntry(true);
+      return true;
   }
-
-  if (failure) {
-    // We cannot truncate this entry, it has to be deleted.
-    UpdateCacheEntryStatusToOther(OtherStatusReason::kValidatePartial);
-    mode_ = NONE;
-    if (is_sparse_ || truncated_) {
-      // There was something cached to start with, either sparsed data (206), or
-      // a truncated 200, which means that we probably modified the request,
-      // adding a byte range or modifying the range requested by the caller.
-      if (!reading_ && !partial_->IsLastRange()) {
-        // We have not returned anything to the caller yet so it should be safe
-        // to issue another network request, this time without us messing up the
-        // headers.
-        ResetPartialState(true);
-        return false;
-      }
-      LOG(WARNING) << "Failed to revalidate partial entry";
-    }
-    DoomPartialEntry(true);
-    return true;
-  }
-
-  IgnoreRangeRequest();
-  return true;
+  NOTREACHED();
 }
 
 void HttpCache::Transaction::IgnoreRangeRequest() {

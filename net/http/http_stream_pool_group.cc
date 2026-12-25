@@ -16,6 +16,7 @@
 #include "net/http/http_stream_key.h"
 #include "net/http/http_stream_pool_attempt_manager.h"
 #include "net/http/http_stream_pool_handle.h"
+#include "net/http/stream_pool.rs.h"
 #include "net/log/net_log_event_type.h"
 #include "net/log/net_log_with_source.h"
 #include "net/socket/next_proto.h"
@@ -38,34 +39,102 @@ void RecordNetLogClosingSocket(const StreamSocket& stream_socket,
       NetLogEventType::HTTP_STREAM_POOL_CLOSING_SOCKET, "reason", reason);
 }
 
+using stream_pool::IdleAction;
+using stream_pool::IdleScanMode;
+using stream_pool::SocketObservation;
+using stream_pool::SocketStatus;
+
+SocketObservation ObserveSocket(StreamSocket& socket, bool require_idle) {
+  if (require_idle && socket.IsConnectedAndIdle()) {
+    return SocketObservation::ConnectedIdle;
+  }
+  return socket.IsConnected() ? SocketObservation::Connected
+                              : SocketObservation::Disconnected;
+}
+
+std::string_view CloseReason(SocketStatus status) {
+  switch (status) {
+    case SocketStatus::Usable:
+      return {};
+    case SocketStatus::IdleTimeLimitExpired:
+      return HttpStreamPool::kIdleTimeLimitExpired;
+    case SocketStatus::UnexpectedData:
+      return HttpStreamPool::kDataReceivedUnexpectedly;
+    case SocketStatus::RemoteClosed:
+      return HttpStreamPool::kRemoteSideClosedConnection;
+    case SocketStatus::ReturnedClosed:
+      return HttpStreamPool::kClosedConnectionReturnedToPool;
+    case SocketStatus::OutdatedGeneration:
+      return HttpStreamPool::kSocketGenerationOutOfDate;
+    case SocketStatus::ExceededLimits:
+      return HttpStreamPool::kExceededSocketLimits;
+  }
+  NOTREACHED();
+}
+
+auto DiscardIdleSocket(auto& sockets,
+                       auto it,
+                       HttpStreamPool& pool,
+                       std::string_view reason) {
+  RecordNetLogClosingSocket(*it->stream_socket, reason);
+  auto next = sockets.erase(it);
+  pool.DecrementTotalIdleStreamCount();
+  pool.UpdateExpandabilityAfterRelease();
+  return next;
+}
+
+// Apply each decision before observing the next socket. Destruction and
+// expandability updates stay in the same order as the native list.
+auto ScanIdleSockets(auto& sockets,
+                     HttpStreamPool& pool,
+                     auto check_usable,
+                     IdleScanMode mode,
+                     std::string_view cleanup_reason = {}) {
+  auto selected = sockets.end();
+  for (auto it = sockets.begin(); it != sockets.end();) {
+    const auto usable = check_usable(*it);
+    const bool used = mode == IdleScanMode::Reuse && usable.has_value() &&
+                      it->stream_socket->WasEverUsed();
+    switch (stream_pool::idle_scan_action(mode, usable.has_value(), used,
+                                          selected != sockets.end())) {
+      case IdleAction::Close:
+        it = DiscardIdleSocket(
+            sockets, it, pool,
+            mode == IdleScanMode::Reuse ? usable.error() : cleanup_reason);
+        continue;
+      case IdleAction::Select:
+        selected = it;
+        break;
+      case IdleAction::Keep:
+        break;
+    }
+    ++it;
+  }
+  return selected;
+}
+
 }  // namespace
 
 // static
 base::expected<void, std::string_view>
 HttpStreamPool::Group::IsIdleStreamSocketUsable(const IdleStreamSocket& idle) {
-  base::TimeDelta timeout = idle.stream_socket->WasEverUsed()
-                                ? kUsedIdleStreamSocketTimeout
-                                : kUnusedIdleStreamSocketTimeout;
-  if (base::TimeTicks::Now() - idle.time_became_idle >= timeout) {
-    return base::unexpected(kIdleTimeLimitExpired);
+  StreamSocket& socket = *idle.stream_socket;
+  const bool was_used = socket.WasEverUsed();
+  const base::TimeDelta age = base::TimeTicks::Now() - idle.time_became_idle;
+  if (stream_pool::idle_time_limit_expired(
+          was_used, age.InMicroseconds(),
+          kUsedIdleStreamSocketTimeout.InMicroseconds(),
+          kUnusedIdleStreamSocketTimeout.InMicroseconds())) {
+    return base::unexpected(CloseReason(SocketStatus::IdleTimeLimitExpired));
   }
 
-  if (idle.stream_socket->WasEverUsed()) {
-    if (idle.stream_socket->IsConnectedAndIdle()) {
-      return base::ok();
-    }
-    if (idle.stream_socket->IsConnected()) {
-      return base::unexpected(kDataReceivedUnexpectedly);
-    } else {
-      return base::unexpected(kRemoteSideClosedConnection);
-    }
-  }
-
-  if (idle.stream_socket->IsConnected()) {
+  const bool require_idle = socket.WasEverUsed();
+  const SocketStatus status = stream_pool::idle_socket_status(
+      ObserveSocket(socket, require_idle), require_idle);
+  if (status == SocketStatus::Usable) {
     return base::ok();
   }
-
-  return base::unexpected(kRemoteSideClosedConnection);
+  return base::unexpected(CloseReason(status));
 }
 
 HttpStreamPool::Group::IdleStreamSocket::IdleStreamSocket(
@@ -160,19 +229,15 @@ void HttpStreamPool::Group::ReleaseStreamSocket(
   --handed_out_stream_count_;
   pool_->DecrementTotalHandedOutStreamCount();
 
-  bool reusable = false;
-  std::string_view not_reusable_reason;
-  if (!socket->IsConnectedAndIdle()) {
-    not_reusable_reason = socket->IsConnected()
-                              ? kDataReceivedUnexpectedly
-                              : kClosedConnectionReturnedToPool;
-  } else if (generation != generation_) {
-    not_reusable_reason = kSocketGenerationOutOfDate;
-  } else if (ReachedMaxStreamLimit() || pool_->ReachedMaxStreamLimit()) {
-    not_reusable_reason = kExceededSocketLimits;
-  } else {
-    reusable = true;
+  const SocketObservation observation =
+      ObserveSocket(*socket, /*require_idle=*/true);
+  SocketStatus status =
+      stream_pool::returned_socket_status(observation, generation, generation_);
+  if (status == SocketStatus::Usable) {
+    status = stream_pool::returned_socket_at_capacity(
+        ReachedMaxStreamLimit() || pool_->ReachedMaxStreamLimit());
   }
+  const bool reusable = status == SocketStatus::Usable;
 
   TRACE_EVENT_INSTANT("net.stream", "Group::ReleaseStreamSocket", track_, flow_,
                       "reusable", reusable, "handed_out_stream_count",
@@ -181,7 +246,7 @@ void HttpStreamPool::Group::ReleaseStreamSocket(
   if (reusable) {
     AddIdleStreamSocket(std::move(socket));
   } else {
-    RecordNetLogClosingSocket(*socket, not_reusable_reason);
+    RecordNetLogClosingSocket(*socket, CloseReason(status));
     socket.reset();
     pool_->UpdateExpandabilityAfterRelease();
   }
@@ -206,37 +271,11 @@ void HttpStreamPool::Group::AddIdleStreamSocket(
 }
 
 std::unique_ptr<StreamSocket> HttpStreamPool::Group::GetIdleStreamSocket() {
-  // Iterate through the idle streams from oldtest to newest and try to find a
-  // used idle stream. Prefer the newest used idle stream.
-  auto idle_it = idle_stream_sockets_.end();
-  for (auto it = idle_stream_sockets_.begin();
-       it != idle_stream_sockets_.end();) {
-    const base::expected<void, std::string_view> usable_result =
-        IsIdleStreamSocketUsable(*it);
-    if (!usable_result.has_value()) {
-      RecordNetLogClosingSocket(*it->stream_socket, usable_result.error());
-      it = idle_stream_sockets_.erase(it);
-      pool_->DecrementTotalIdleStreamCount();
-      pool_->UpdateExpandabilityAfterRelease();
-      continue;
-    }
-    if (it->stream_socket->WasEverUsed()) {
-      idle_it = it;
-    }
-    ++it;
-  }
-
-  if (idle_stream_sockets_.empty()) {
+  auto idle_it = ScanIdleSockets(idle_stream_sockets_, *pool_,
+                                 IsIdleStreamSocketUsable, IdleScanMode::Reuse);
+  if (idle_it == idle_stream_sockets_.end()) {
     return nullptr;
   }
-
-  if (idle_it == idle_stream_sockets_.end()) {
-    // There are no used idle streams. Pick the oldest (first) idle streams
-    // (FIFO).
-    idle_it = idle_stream_sockets_.begin();
-  }
-
-  CHECK(idle_it != idle_stream_sockets_.end());
 
   std::unique_ptr<StreamSocket> stream_socket =
       std::move(idle_it->stream_socket);
@@ -264,11 +303,8 @@ bool HttpStreamPool::Group::CloseOneIdleStreamSocket() {
     return false;
   }
 
-  RecordNetLogClosingSocket(*idle_stream_sockets_.front().stream_socket,
-                            kExceededSocketLimits);
-  idle_stream_sockets_.pop_front();
-  pool_->DecrementTotalIdleStreamCount();
-  pool_->UpdateExpandabilityAfterRelease();
+  DiscardIdleSocket(idle_stream_sockets_, idle_stream_sockets_.begin(), *pool_,
+                    kExceededSocketLimits);
   // Use MaybeCompleteLater since MaybeComplete() may delete `this`, and this
   // method could be called while iterating all groups.
   MaybeCompleteLater();
@@ -285,7 +321,8 @@ size_t HttpStreamPool::Group::ActiveStreamSocketCount() const {
 }
 
 bool HttpStreamPool::Group::ReachedMaxStreamLimit() const {
-  return ActiveStreamSocketCount() >= pool_->max_stream_sockets_per_group();
+  return stream_pool::group_limit_reached(
+      ActiveStreamSocketCount(), pool_->max_stream_sockets_per_group());
 }
 
 std::optional<RequestPriority>
@@ -403,27 +440,11 @@ void HttpStreamPool::Group::CleanupTimedoutIdleStreamSocketsForTesting() {
 void HttpStreamPool::Group::CleanupIdleStreamSockets(
     CleanupMode mode,
     std::string_view net_log_close_reason_utf8) {
-  // Iterate though the idle sockets to delete any disconnected ones.
-  for (auto it = idle_stream_sockets_.begin();
-       it != idle_stream_sockets_.end();) {
-    bool should_delete = mode == CleanupMode::kForce;
-    const base::expected<void, std::string_view> usable_result =
-        IsIdleStreamSocketUsable(*it);
-    if (!usable_result.has_value()) {
-      should_delete = true;
-    }
-
-    if (should_delete) {
-      RecordNetLogClosingSocket(*it->stream_socket, net_log_close_reason_utf8);
-      it = idle_stream_sockets_.erase(it);
-      pool_->DecrementTotalIdleStreamCount();
-      pool_->UpdateExpandabilityAfterRelease();
-    } else {
-      ++it;
-    }
-  }
-  // Use MaybeCompleteLater since MaybeComplete() may delete `this`, and this
-  // method could be called while iterating all groups.
+  ScanIdleSockets(idle_stream_sockets_, *pool_, IsIdleStreamSocketUsable,
+                  mode == CleanupMode::kForce ? IdleScanMode::ForceClose
+                                              : IdleScanMode::Prune,
+                  net_log_close_reason_utf8);
+  // Deferred completion keeps the group map stable during pool iteration.
   MaybeCompleteLater();
 }
 
@@ -437,9 +458,10 @@ HttpStreamPool::Group::GetAttemptManagerForAltSvcQuicPreconnect() {
 }
 
 bool HttpStreamPool::Group::CanComplete() const {
-  return ActiveStreamSocketCount() == 0 && !attempt_manager_ &&
-         !alt_svc_quic_preconnect_attempt_manager_ &&
-         shutting_down_attempt_managers_.empty();
+  return stream_pool::can_complete_group(
+      ActiveStreamSocketCount(), !!attempt_manager_,
+      !!alt_svc_quic_preconnect_attempt_manager_,
+      shutting_down_attempt_managers_.size());
 }
 
 void HttpStreamPool::Group::MaybeComplete() {

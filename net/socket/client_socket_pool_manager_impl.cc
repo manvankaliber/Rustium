@@ -4,7 +4,6 @@
 
 #include "net/socket/client_socket_pool_manager_impl.h"
 
-#include <algorithm>
 #include <utility>
 
 #include "base/check_op.h"
@@ -16,6 +15,7 @@
 #include "net/base/proxy_string_util.h"
 #include "net/http/http_network_session.h"
 #include "net/socket/socket_pool_additional_capacity.h"
+#include "net/socket/socket_pool_policy_ffi.h"
 #include "net/socket/socks_connect_job.h"
 #include "net/socket/ssl_connect_job.h"
 #include "net/socket/transport_client_socket_pool.h"
@@ -66,31 +66,24 @@ ClientSocketPool* ClientSocketPoolManagerImpl::GetSocketPool(
   if (it != socket_pools_.end())
     return it->second.get();
 
-  size_t sockets_per_proxy_chain;
-  size_t sockets_per_group;
-  if (proxy_chain.is_direct()) {
-    sockets_per_proxy_chain = socket_soft_cap_per_pool(pool_type_);
-    sockets_per_group = max_sockets_per_group(pool_type_);
-  } else {
-    sockets_per_proxy_chain = max_sockets_per_proxy_chain(pool_type_);
-    sockets_per_group =
-        std::min(sockets_per_proxy_chain, max_sockets_per_group(pool_type_));
-  }
+  using socket_pool_policy::PoolKind;
+  const auto plan = socket_pool_policy::rust_socket_pool_plan(
+      proxy_chain.is_direct(),
+      pool_type_ == HttpNetworkSession::SocketPoolType::kWebSocket,
+      socket_soft_cap_per_pool(pool_type_),
+      max_sockets_per_proxy_chain(pool_type_),
+      max_sockets_per_group(pool_type_));
 
   std::unique_ptr<ClientSocketPool> new_pool;
-
-  // Use specialized WebSockets pool for WebSockets when no proxies are in use.
-  if (pool_type_ == HttpNetworkSession::SocketPoolType::kWebSocket &&
-      proxy_chain.is_direct()) {
+  if (plan.kind == PoolKind::kDirectWebSocket) {
     new_pool = std::make_unique<WebSocketTransportClientSocketPool>(
-        sockets_per_proxy_chain, proxy_chain,
-        &websocket_common_connect_job_params_);
+        plan.pool_limit, proxy_chain, &websocket_common_connect_job_params_);
   } else {
     new_pool = std::make_unique<TransportClientSocketPool>(
-        sockets_per_proxy_chain, sockets_per_group,
+        plan.pool_limit, plan.group_limit,
         unused_idle_socket_timeout(pool_type_), proxy_chain,
-        pool_type_ == HttpNetworkSession::SocketPoolType::kWebSocket,
-        &common_connect_job_params_, cleanup_on_ip_address_change_);
+        plan.kind == PoolKind::kProxiedWebSocket, &common_connect_job_params_,
+        cleanup_on_ip_address_change_);
   }
 
   std::pair<SocketPoolMap::iterator, bool> ret =

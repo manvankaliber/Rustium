@@ -6,12 +6,10 @@
 
 #include <algorithm>
 #include <array>
-#include <cstring>
-#include <functional>
+#include <cstddef>
 #include <limits>
 #include <optional>
 
-#include "base/compiler_specific.h"
 #include "base/containers/span.h"
 #include "base/feature_list.h"
 #include "base/files/file_util.h"
@@ -21,7 +19,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/metrics/field_trial_params.h"
 #include "base/metrics/histogram_macros_local.h"
-#include "base/numerics/checked_math.h"
+#include "base/notreached.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/string_view_util.h"
 #include "base/task/sequenced_task_runner.h"
@@ -36,6 +34,7 @@
 #include "net/disk_cache/simple/simple_backend_version.h"
 #include "net/disk_cache/simple/simple_histogram_enums.h"
 #include "net/disk_cache/simple/simple_histogram_macros.h"
+#include "net/disk_cache/simple/simple_synchronous_entry.rs.h"
 #include "net/disk_cache/simple/simple_util.h"
 #include "third_party/abseil-cpp/absl/container/inlined_vector.h"
 #include "third_party/zlib/zlib.h"
@@ -46,6 +45,20 @@ using base::Time;
 namespace disk_cache {
 
 namespace {
+
+namespace entry_layout = net::simple_synchronous_entry;
+
+// Keep the native records used for I/O in sync with the Rust layout.
+static_assert(sizeof(SimpleFileHeader) == 24);
+static_assert(offsetof(SimpleFileHeader, initial_magic_number) == 0);
+static_assert(offsetof(SimpleFileHeader, version) == 8);
+static_assert(offsetof(SimpleFileHeader, key_length) == 12);
+static_assert(offsetof(SimpleFileHeader, key_hash) == 16);
+static_assert(sizeof(SimpleFileEOF) == 24);
+static_assert(sizeof(SimpleFileSparseRangeHeader) == 32);
+static_assert(sizeof(net::SHA256HashValue) == 32);
+static_assert(SimpleFileEOF::FLAG_HAS_CRC32 == 1);
+static_assert(SimpleFileEOF::FLAG_HAS_KEY_SHA256 == 2);
 
 void RecordSyncOpenResult(net::CacheType cache_type, OpenEntryResult result) {
   DCHECK_LT(result, OPEN_ENTRY_MAX);
@@ -109,7 +122,83 @@ int FileIndexForSubFile(SimpleFileTracker::SubFile sub_file) {
   return sub_file == SimpleFileTracker::SubFile::FILE_0 ? 0 : 1;
 }
 
+bool ReadSparseTransfer(CacheFile* file,
+                        const entry_layout::SparseTransfer& transfer,
+                        base::span<uint8_t> buf) {
+  auto data = buf.subspan(transfer.buffer_offset, transfer.length);
+  if (!file->ReadAndCheck(transfer.file_offset, data)) {
+    DLOG(WARNING) << "Could not read sparse range.";
+    return false;
+  }
+  if (transfer.whole_range && transfer.range_crc32 != 0 &&
+      simple_util::Crc32(data) != transfer.range_crc32) {
+    DLOG(WARNING) << "Sparse range crc32 mismatch.";
+    return false;
+  }
+  return true;
+}
+
+bool WriteSparseTransfer(CacheFile* file,
+                         entry_layout::SparseIndex& index,
+                         const entry_layout::SparseTransfer& transfer,
+                         base::span<const uint8_t> buf) {
+  auto data = buf.subspan(transfer.buffer_offset, transfer.length);
+  if (transfer.append) {
+    SimpleFileSparseRangeHeader header;
+    header.sparse_range_magic_number = kSimpleSparseRangeMagicNumber;
+    header.offset = transfer.range_offset;
+    header.length = transfer.length;
+    header.data_crc32 = simple_util::Crc32(data);
+
+    // The append path advances by the counts reported by the file, including
+    // short writes. The overwrite path requires complete writes.
+    auto bytes_written =
+        file->Write(index.tail(), base::byte_span_from_ref(header));
+    if (!bytes_written.has_value()) {
+      DLOG(WARNING) << "Could not append sparse range header.";
+      return false;
+    }
+    const uint64_t data_offset = index.advance_tail(*bytes_written);
+    bytes_written = file->Write(data_offset, data);
+    if (!bytes_written.has_value()) {
+      DLOG(WARNING) << "Could not append sparse range data.";
+      return false;
+    }
+    index.finish_append(header.offset, transfer.length, header.data_crc32,
+                        *bytes_written);
+    return true;
+  }
+
+  uint32_t crc32 = transfer.whole_range ? simple_util::Crc32(data) : 0;
+  if (crc32 != transfer.range_crc32) {
+    index.set_crc(transfer.range_offset, crc32);
+    SimpleFileSparseRangeHeader header;
+    header.sparse_range_magic_number = kSimpleSparseRangeMagicNumber;
+    header.offset = transfer.range_offset;
+    header.length = transfer.range_length;
+    header.data_crc32 = crc32;
+    if (!file->WriteAndCheck(transfer.range_header_offset,
+                             base::byte_span_from_ref(header))) {
+      DLOG(WARNING) << "Could not rewrite sparse range header.";
+      return false;
+    }
+  }
+  if (!file->WriteAndCheck(transfer.file_offset, data)) {
+    DLOG(WARNING) << "Could not write sparse range.";
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
+
+class SimpleSynchronousEntry::SparseState {
+ public:
+  explicit SparseState(uint64_t tail)
+      : index(entry_layout::new_sparse_index(tail)) {}
+
+  rust::Box<entry_layout::SparseIndex> index;
+};
 
 // Helper class to track a range of data prefetched from a file.
 class SimpleSynchronousEntry::PrefetchData final {
@@ -121,29 +210,20 @@ class SimpleSynchronousEntry::PrefetchData final {
   // prefetched.  Returns false if any part of the range has not been
   // prefetched.
   bool HasData(uint64_t offset, size_t length) {
-    uint64_t end = 0;
-    if (!base::CheckAdd(offset, length).AssignIfValid(&end))
-      return false;
-    UpdateEarliestOffset(offset);
-    return offset >= offset_in_file_ &&
-           end <= (offset_in_file_ + buffer_.size());
+    return FindRange(offset, length).found;
   }
 
-  // Read the given range out of the prefetch buffer into the target
-  // destination buffer.  If the range is not wholely contained within
-  // the prefetch buffer than no data will be written to the target
-  // buffer.  Returns true if the range has been copied.
+  // Reads only ranges that are completely contained in the prefetch buffer.
   bool ReadData(uint64_t offset, size_t length, base::span<uint8_t> dest) {
-    if (!length)
+    if (!length) {
       return true;
-    if (!HasData(offset, length))
+    }
+    const auto range = FindRange(offset, length);
+    if (!range.found) {
       return false;
-    DCHECK(offset >= offset_in_file_);
-    // `offset` could be larger than size_t but `buffer_offset` must be within
-    // size_t range.
-    size_t buffer_offset = base::checked_cast<size_t>(offset - offset_in_file_);
+    }
     dest.copy_prefix_from(
-        base::as_byte_span(buffer_).subspan(buffer_offset, length));
+        base::as_byte_span(buffer_).subspan(range.buffer_offset, length));
     return true;
   }
 
@@ -176,11 +256,13 @@ class SimpleSynchronousEntry::PrefetchData final {
   }
 
  private:
-  // Track the earliest offset requested in order to return an optimal trailer
-  // prefetch amount in GetDesiredTrailerPrefetchSize().
-  void UpdateEarliestOffset(uint64_t offset) {
+  entry_layout::PrefetchRange FindRange(uint64_t offset, size_t length) {
     DCHECK_LE(earliest_requested_offset_, file_size_);
-    earliest_requested_offset_ = std::min(earliest_requested_offset_, offset);
+    const auto range = entry_layout::prefetch_range(
+        offset_in_file_, buffer_.size(), earliest_requested_offset_, offset,
+        length);
+    earliest_requested_offset_ = range.earliest;
+    return range;
   }
 
   const uint64_t file_size_;
@@ -211,12 +293,10 @@ class SimpleSynchronousEntry::ScopedFileOperationsBinding final {
   std::unique_ptr<BackendFileOperations> file_operations_;
 };
 
-using simple_util::GetFilenameFromEntryFileKeyAndFileIndex;
-using simple_util::GetSparseFilenameFromEntryFileKey;
-using simple_util::GetHeaderSize;
-using simple_util::GetDataSizeFromFileSize;
-using simple_util::GetFileSizeFromDataSize;
 using simple_util::GetFileIndexFromStreamIndex;
+using simple_util::GetFilenameFromEntryFileKeyAndFileIndex;
+using simple_util::GetHeaderSize;
+using simple_util::GetSparseFilenameFromEntryFileKey;
 
 // Enables fixed-length prefetching of either the full or trailing portion of
 // a simple cache entry upon opening the entry. Applies to all cache types. See
@@ -295,38 +375,25 @@ SimpleEntryStat::SimpleEntryStat(
 int64_t SimpleEntryStat::GetOffsetInFile(size_t key_length,
                                          int64_t offset,
                                          int stream_index) const {
-  const int64_t headers_size =
-      sizeof(SimpleFileHeader) + base::checked_cast<int64_t>(key_length);
-  const int64_t additional_offset =
-      stream_index == 0 ? data_size_[1] + sizeof(SimpleFileEOF) : 0;
-  return headers_size + offset + additional_offset;
+  return entry_layout::stream_offset(key_length, data_size_[1], offset,
+                                     stream_index);
 }
 
 int64_t SimpleEntryStat::GetEOFOffsetInFile(size_t key_length,
                                             int stream_index) const {
-  const int64_t additional_offset =
-      stream_index == 0 ? sizeof(net::SHA256HashValue) : 0;
-  return additional_offset +
-         GetOffsetInFile(key_length, data_size_[stream_index], stream_index);
+  return entry_layout::eof_offset(key_length, data_size_[1],
+                                  data_size_[stream_index], stream_index);
 }
 
 int64_t SimpleEntryStat::GetLastEOFOffsetInFile(size_t key_length,
                                                 int stream_index) const {
-  if (stream_index == 1) {
-    return GetEOFOffsetInFile(key_length, 0);
-  }
-  return GetEOFOffsetInFile(key_length, stream_index);
+  return entry_layout::last_eof_offset(key_length, data_size_[0], data_size_[1],
+                                       data_size_[stream_index], stream_index);
 }
 
 int64_t SimpleEntryStat::GetFileSize(size_t key_length, int file_index) const {
-  int64_t total_data_size;
-  if (file_index == 0) {
-    total_data_size = data_size_[0] + data_size_[1] +
-                      sizeof(net::SHA256HashValue) + sizeof(SimpleFileEOF);
-  } else {
-    total_data_size = data_size_[2];
-  }
-  return GetFileSizeFromDataSize(key_length, total_data_size);
+  return entry_layout::file_size(key_length, data_size_[0], data_size_[1],
+                                 data_size_[2], file_index);
 }
 
 SimpleStreamPrefetchData::SimpleStreamPrefetchData()
@@ -340,10 +407,8 @@ SimpleEntryCreationResults::SimpleEntryCreationResults(
 
 SimpleEntryCreationResults::~SimpleEntryCreationResults() = default;
 
-SimpleSynchronousEntry::CRCRecord::CRCRecord() : index(-1),
-                                                 has_crc32(false),
-                                                 data_crc32(0) {
-}
+SimpleSynchronousEntry::CRCRecord::CRCRecord()
+    : index(-1), has_crc32(false), data_crc32(0) {}
 
 SimpleSynchronousEntry::CRCRecord::CRCRecord(int index_p,
                                              bool has_crc32_p,
@@ -436,8 +501,9 @@ void SimpleSynchronousEntry::CreateEntry(
         bound_file_operations, &out_results->entry_stat);
   }
   if (out_results->result != net::OK) {
-    if (out_results->result != net::ERR_FILE_EXISTS)
+    if (out_results->result != net::ERR_FILE_EXISTS) {
       sync_entry->Doom(/*sparse_file_may_be_unchecked=*/true);
+    }
     sync_entry->CloseFiles();
     out_results->unbound_file_operations =
         std::move(sync_entry->unbound_file_operations_);
@@ -511,8 +577,9 @@ void SimpleSynchronousEntry::OpenOrCreateEntry(
   // Try open, then if that fails create.
   OpenEntry(cache_type, path, key, entry_hash, file_tracker,
             std::move(file_operations), trailer_prefetch_size, out_results);
-  if (out_results->sync_entry)
+  if (out_results->sync_entry) {
     return;
+  }
   file_operations = std::move(out_results->unbound_file_operations);
   DCHECK(file_operations);
   CreateEntry(cache_type, path, key, entry_hash, file_tracker,
@@ -707,19 +774,18 @@ void SimpleSynchronousEntry::WriteData(const WriteRequest& in_entry_op,
       return;
     }
   }
-  int64_t offset = in_entry_op.offset;
   int buf_len = in_entry_op.buf_len;
-  bool truncate = in_entry_op.truncate;
-  bool doomed = in_entry_op.doomed;
   size_t key_size = key_->size();
-  const int64_t file_offset = out_entry_stat->GetOffsetInFile(
-      key_size, in_entry_op.offset, in_entry_op.index);
-  bool extending_by_write = offset + buf_len > out_entry_stat->data_size(index);
+  const int64_t file_offset =
+      out_entry_stat->GetOffsetInFile(key_size, in_entry_op.offset, index);
+  const auto write_layout = entry_layout::dense_write_layout(
+      out_entry_stat->data_size(index), in_entry_op.offset, buf_len,
+      in_entry_op.truncate);
 
   if (empty_file_omitted_[file_index]) {
     // Don't create a new file if the entry has been doomed, to avoid it being
     // mixed up with a newly-created entry with the same key.
-    if (doomed) {
+    if (in_entry_op.doomed) {
       DLOG(WARNING) << "Rejecting write to lazily omitted stream "
                     << in_entry_op.index << " of doomed cache entry.";
       RecordWriteResult(cache_type_,
@@ -753,7 +819,7 @@ void SimpleSynchronousEntry::WriteData(const WriteRequest& in_entry_op,
     return;
   }
 
-  if (extending_by_write) {
+  if (write_layout.pretruncate) {
     // The EOF record and the eventual stream afterward need to be zeroed out.
     const int64_t file_eof_offset =
         out_entry_stat->GetEOFOffsetInFile(key_size, index);
@@ -773,11 +839,8 @@ void SimpleSynchronousEntry::WriteData(const WriteRequest& in_entry_op,
       return;
     }
   }
-  if (!truncate && (buf_len > 0 || !extending_by_write)) {
-    out_entry_stat->set_data_size(
-        index, std::max(out_entry_stat->data_size(index), offset + buf_len));
-  } else {
-    out_entry_stat->set_data_size(index, offset + buf_len);
+  out_entry_stat->set_data_size(index, write_layout.data_size);
+  if (write_layout.truncate) {
     const int64_t file_eof_offset =
         out_entry_stat->GetLastEOFOffsetInFile(key_size, index);
     if (!file->SetLength(file_eof_offset)) {
@@ -827,60 +890,15 @@ void SimpleSynchronousEntry::ReadSparseData(const SparseRequest& in_entry_op,
     return;
   }
 
-  size_t read_so_far = 0;
-
-  // Find the first sparse range at or after the requested offset.
-  auto it = sparse_ranges_.lower_bound(offset);
-
-  if (it != sparse_ranges_.begin()) {
-    // Hop back one range and read the one overlapping with the start.
-    --it;
-    SparseRange* found_range = &it->second;
-    CHECK_EQ(it->first, found_range->offset);
-
-    CHECK(base::CheckAdd(found_range->offset, found_range->length).IsValid());
-    if (found_range->offset + found_range->length > offset) {
-      CHECK_LE(offset - found_range->offset,
-               std::numeric_limits<size_t>::max());
-      size_t offset_in_range =
-          base::checked_cast<size_t>(offset - found_range->offset);
-      size_t range_len_after_offset = found_range->length - offset_in_range;
-
-      size_t len_to_read = std::min(buf_len, range_len_after_offset);
-      if (!ReadSparseRange(sparse_file.get(), found_range, offset_in_range,
-                           len_to_read, buf)) {
-        DoomInternal(file_operations);
-        *out_result = net::ERR_CACHE_READ_FAILURE;
-        return;
-      }
-      read_so_far += len_to_read;
-    }
-    ++it;
-  }
-
-  // Keep reading until the buffer is full or there is not another contiguous
-  // range.
-  while (read_so_far < buf_len && it != sparse_ranges_.end() &&
-         it->second.offset == offset + read_so_far) {
-    SparseRange* found_range = &it->second;
-    CHECK_EQ(it->first, found_range->offset);
-    size_t range_len = found_range->length;
-    size_t len_to_read = std::min(buf_len - read_so_far, range_len);
-    if (!ReadSparseRange(sparse_file.get(), found_range, 0, len_to_read,
-                         buf.subspan(read_so_far))) {
+  const auto plan = sparse_state_->index->plan_read(offset, buf_len);
+  for (const auto& transfer : plan.transfers) {
+    if (!ReadSparseTransfer(sparse_file.get(), transfer, buf)) {
       DoomInternal(file_operations);
       *out_result = net::ERR_CACHE_READ_FAILURE;
       return;
     }
-
-    read_so_far += len_to_read;
-
-    ++it;
   }
-
-  // The length to read is limited to each sparse data which is far smaller than
-  // int max.
-  *out_result = base::checked_cast<int>(read_so_far);
+  *out_result = base::checked_cast<int>(plan.length);
 }
 
 void SimpleSynchronousEntry::WriteSparseData(const SparseRequest& in_entry_op,
@@ -910,144 +928,48 @@ void SimpleSynchronousEntry::WriteSparseData(const SparseRequest& in_entry_op,
   }
 
   uint64_t sparse_data_size = out_entry_stat->sparse_data_size();
-  uint64_t future_sparse_data_size;
-  if (!base::CheckAdd(sparse_data_size, buf_len)
-           .AssignIfValid(&future_sparse_data_size)) {
+  const auto action = entry_layout::sparse_write_action(
+      sparse_data_size, buf_len, max_sparse_data_size);
+  if (action == entry_layout::SparseWriteAction::Overflow) {
     DoomInternal(file_operations);
     *out_result = net::ERR_CACHE_WRITE_FAILURE;
     return;
   }
   // This is a pessimistic estimate; it assumes the entire buffer is going to
   // be appended as a new range, not written over existing ranges.
-  if (future_sparse_data_size > max_sparse_data_size) {
+  if (action == entry_layout::SparseWriteAction::Truncate) {
     DVLOG(1) << "Truncating sparse data file (" << sparse_data_size << " + "
              << buf_len << " > " << max_sparse_data_size << ")";
     TruncateSparseFile(sparse_file.get());
     out_entry_stat->set_sparse_data_size(0u);
   }
 
-  size_t written_so_far = 0;
-  size_t appended_so_far = 0;
-
-  auto it = sparse_ranges_.lower_bound(offset);
-
-  if (it != sparse_ranges_.begin()) {
-    --it;
-    SparseRange* found_range = &it->second;
-
-    CHECK(base::CheckAdd(found_range->offset, found_range->length).IsValid());
-    if (found_range->offset + found_range->length > offset) {
-      CHECK_LE(offset - found_range->offset,
-               std::numeric_limits<size_t>::max());
-      size_t offset_in_range =
-          static_cast<size_t>(offset - found_range->offset);
-      size_t range_len_after_offset = found_range->length - offset_in_range;
-
-      size_t len_to_write = std::min(buf_len, range_len_after_offset);
-      if (!WriteSparseRange(sparse_file.get(), found_range, offset_in_range,
-                            len_to_write, buf)) {
-        DoomInternal(file_operations);
-        *out_result = net::ERR_CACHE_WRITE_FAILURE;
-        return;
-      }
-      written_so_far += len_to_write;
-    }
-    ++it;
-  }
-
-  while (written_so_far < buf_len && it != sparse_ranges_.end() &&
-         it->second.offset < offset + buf_len) {
-    SparseRange* found_range = &it->second;
-    if (offset + written_so_far < found_range->offset) {
-      size_t len_to_append =
-          static_cast<size_t>(found_range->offset - (offset + written_so_far));
-      if (!AppendSparseRange(sparse_file.get(), offset + written_so_far,
-                             len_to_append, buf.subspan(written_so_far))) {
-        DoomInternal(file_operations);
-        *out_result = net::ERR_CACHE_WRITE_FAILURE;
-        return;
-      }
-
-      written_so_far += len_to_append;
-      appended_so_far += len_to_append;
-    }
-
-    size_t len_to_write =
-        std::min(buf_len - written_so_far, found_range->length);
-    if (!WriteSparseRange(sparse_file.get(), found_range, 0, len_to_write,
-                          buf.subspan(written_so_far))) {
+  auto& index = *sparse_state_->index;
+  const auto plan = index.plan_write(offset, buf_len);
+  for (const auto& transfer : plan.transfers) {
+    if (!WriteSparseTransfer(sparse_file.get(), index, transfer, buf)) {
       DoomInternal(file_operations);
       *out_result = net::ERR_CACHE_WRITE_FAILURE;
       return;
     }
-
-    written_so_far += len_to_write;
-    ++it;
   }
 
-  if (written_so_far < buf_len) {
-    size_t len_to_append = buf_len - written_so_far;
-    if (!AppendSparseRange(sparse_file.get(), offset + written_so_far,
-                           len_to_append, buf.subspan(written_so_far))) {
-      DoomInternal(file_operations);
-      *out_result = net::ERR_CACHE_WRITE_FAILURE;
-      return;
-    }
-    written_so_far += len_to_append;
-    appended_so_far += len_to_append;
-  }
-
-  CHECK_EQ(buf_len, written_so_far);
-
-  base::Time modification_time = Time::Now();
-  out_entry_stat->set_last_used(modification_time);
-  uint64_t old_sparse_data_size = out_entry_stat->sparse_data_size();
-  out_entry_stat->set_sparse_data_size(old_sparse_data_size + appended_so_far);
-
-  // The length to read is limited to each sparse data which is far smaller than
-  // int max.
-  *out_result = base::checked_cast<int>(written_so_far);
+  out_entry_stat->set_last_used(Time::Now());
+  out_entry_stat->set_sparse_data_size(out_entry_stat->sparse_data_size() +
+                                       plan.appended);
+  *out_result = base::checked_cast<int>(plan.length);
 }
 
 void SimpleSynchronousEntry::GetAvailableRange(const SparseRequest& in_entry_op,
                                                RangeResult* out_result) {
   DCHECK(initialized_);
-  uint64_t offset = in_entry_op.sparse_offset;
-  size_t len = in_entry_op.buf_len;
-
-  auto it = sparse_ranges_.lower_bound(offset);
-
-  uint64_t start = offset;
-  uint64_t avail_so_far = 0;
-
-  if (it != sparse_ranges_.end() && it->second.offset < offset + len) {
-    start = it->second.offset;
+  if (!sparse_state_) {
+    *out_result = RangeResult(in_entry_op.sparse_offset, 0);
+    return;
   }
-
-  if ((it == sparse_ranges_.end() || it->second.offset > offset) &&
-      it != sparse_ranges_.begin()) {
-    --it;
-    if (it->second.offset + it->second.length > offset) {
-      start = offset;
-      avail_so_far = (it->second.offset + it->second.length) - offset;
-    }
-    ++it;
-  }
-
-  while (start + avail_so_far < offset + len &&
-         it != sparse_ranges_.end() &&
-         it->second.offset == start + avail_so_far) {
-    avail_so_far += it->second.length;
-    ++it;
-  }
-
-  // `range_len` must fit in size_t since it's guaranteed to be same or smaller
-  // than `len - (start - offset)` where `len` is within size_t range and
-  // `start` is same or larger than `offset`.
-  size_t range_len = base::checked_cast<size_t>(
-      std::min(avail_so_far, len - (start - offset)));
-
-  *out_result = RangeResult(start, range_len);
+  const auto range = sparse_state_->index->available_range(
+      in_entry_op.sparse_offset, in_entry_op.buf_len);
+  *out_result = RangeResult(range.start, range.length);
 }
 
 int SimpleSynchronousEntry::CheckEOFRecord(
@@ -1068,8 +990,8 @@ int SimpleSynchronousEntry::CheckEOFRecord(
     DoomInternal(file_operations);
     return rv;
   }
-  if ((eof_record.flags & SimpleFileEOF::FLAG_HAS_CRC32) &&
-      eof_record.data_crc32 != expected_crc32) {
+  if (!entry_layout::eof_crc_matches(eof_record.flags, eof_record.data_crc32,
+                                     expected_crc32)) {
     DVLOG(1) << "EOF record had bad crc.";
     RecordCheckEOFResult(cache_type_, CHECK_EOF_RESULT_CRC_MISMATCH);
     DoomInternal(file_operations);
@@ -1091,15 +1013,13 @@ int SimpleSynchronousEntry::PreReadStreamPayload(
 
   int64_t stream_size = entry_stat.data_size(stream_index);
 
-  // The data must be on GrowableIOBuffer.
   // TODO(crbug.com/433856002): int32 max is too large for stream 0 where stream
   // 0 needs consecutive memory space. Set the proper size limitation.
-  if (stream_size + extra_size > std::numeric_limits<int>::max() ||
-      stream_size < 0 || extra_size < 0) {
+  int read_size = entry_layout::prefetch_read_size(stream_size, extra_size);
+  if (read_size < 0) {
     return net::ERR_INVALID_ARGUMENT;
   }
 
-  int read_size = static_cast<int>(stream_size + extra_size);
   out->data = base::MakeRefCounted<net::GrowableIOBuffer>();
   out->data->SetCapacity(read_size);
   int64_t file_offset =
@@ -1111,8 +1031,8 @@ int SimpleSynchronousEntry::PreReadStreamPayload(
 
   // Check the CRC32.
   uint32_t expected_crc32 = simple_util::Crc32(out->data->first(stream_size));
-  if ((eof_record.flags & SimpleFileEOF::FLAG_HAS_CRC32) &&
-      eof_record.data_crc32 != expected_crc32) {
+  if (!entry_layout::eof_crc_matches(eof_record.flags, eof_record.data_crc32,
+                                     expected_crc32)) {
     DVLOG(1) << "EOF record had bad crc.";
     RecordCheckEOFResult(cache_type_, CHECK_EOF_RESULT_CRC_MISMATCH);
     return net::ERR_CACHE_CHECKSUM_MISMATCH;
@@ -1139,8 +1059,9 @@ void SimpleSynchronousEntry::Close(
   for (auto& crc_record : *crc32s_to_write) {
     const int stream_index = crc_record.index;
     const int file_index = GetFileIndexFromStreamIndex(stream_index);
-    if (empty_file_omitted_[file_index])
+    if (empty_file_omitted_[file_index]) {
       continue;
+    }
 
     SimpleFileTracker::FileHandle file = file_tracker_->Acquire(
         file_operations.get(), this, SubFileForFileIndex(file_index));
@@ -1190,10 +1111,12 @@ void SimpleSynchronousEntry::Close(
             : 0;
     eof_record.final_magic_number = kSimpleFinalMagicNumber;
     eof_record.flags = 0;
-    if (crc_record.has_crc32)
+    if (crc_record.has_crc32) {
       eof_record.flags |= SimpleFileEOF::FLAG_HAS_CRC32;
-    if (stream_index == 0)
+    }
+    if (stream_index == 0) {
       eof_record.flags |= SimpleFileEOF::FLAG_HAS_KEY_SHA256;
+    }
     eof_record.data_crc32 = crc_record.data_crc32;
     int64_t eof_offset =
         entry_stat.GetEOFOffsetInFile(key.size(), stream_index);
@@ -1215,14 +1138,16 @@ void SimpleSynchronousEntry::Close(
     }
   }
   for (int i = 0; i < kSimpleEntryNormalFileCount; ++i) {
-    if (empty_file_omitted_[i])
+    if (empty_file_omitted_[i]) {
       continue;
+    }
 
     if (header_and_key_check_needed_[i]) {
       SimpleFileTracker::FileHandle file = file_tracker_->Acquire(
           file_operations.get(), this, SubFileForFileIndex(i));
-      if (!file.IsOK() || !CheckHeaderAndKey(file.get(), i))
+      if (!file.IsOK() || !CheckHeaderAndKey(file.get(), i)) {
         DoomInternal(file_operations.get());
+      }
     }
     CloseFile(file_operations.get(), i);
   }
@@ -1337,8 +1262,9 @@ bool SimpleSynchronousEntry::OpenFiles(BackendFileOperations* file_operations,
       RecordSyncOpenResult(cache_type_, OPEN_ENTRY_PLATFORM_FILE_ERROR);
       SIMPLE_CACHE_LOCAL(ENUMERATION, "SyncOpenPlatformFileError", cache_type_,
                          -error, -base::File::FILE_ERROR_MAX);
-      while (--i >= 0)
+      while (--i >= 0) {
         CloseFile(file_operations, i);
+      }
       return false;
     }
   }
@@ -1388,8 +1314,9 @@ bool SimpleSynchronousEntry::CreateFiles(BackendFileOperations* file_operations,
     if (!MaybeCreateFile(file_operations, i, FILE_NOT_REQUIRED, &error)) {
       SIMPLE_CACHE_LOCAL(ENUMERATION, "SyncCreatePlatformFileError",
                          cache_type_, -error, -base::File::FILE_ERROR_MAX);
-      while (--i >= 0)
+      while (--i >= 0) {
         CloseFile(file_operations, i);
+      }
       return false;
     }
   }
@@ -1398,8 +1325,9 @@ bool SimpleSynchronousEntry::CreateFiles(BackendFileOperations* file_operations,
 
   base::Time creation_time = Time::Now();
   out_entry_stat->set_last_used(creation_time);
-  for (int i = 0; i < kSimpleEntryNormalFileCount; ++i)
+  for (int i = 0; i < kSimpleEntryNormalFileCount; ++i) {
     out_entry_stat->set_data_size(i, 0);
+  }
 
   return true;
 }
@@ -1426,10 +1354,12 @@ void SimpleSynchronousEntry::CloseFiles() {
   }
   BackendFileOperations* file_operations = nullptr;
   ScopedFileOperationsBinding binding(this, &file_operations);
-  for (int i = 0; i < kSimpleEntryNormalFileCount; ++i)
+  for (int i = 0; i < kSimpleEntryNormalFileCount; ++i) {
     CloseFile(file_operations, i);
-  if (sparse_file_open())
+  }
+  if (sparse_file_open()) {
     CloseSparseFile(file_operations);
+  }
   have_open_files_ = false;
 }
 
@@ -1440,53 +1370,40 @@ bool SimpleSynchronousEntry::CheckHeaderAndKey(CacheFile* file,
   std::optional<size_t> maybe_bytes_read =
       file->Read(0, base::as_writable_byte_span(header_data));
 
-  if (maybe_bytes_read.value_or(0) < sizeof(SimpleFileHeader)) {
-    RecordSyncOpenResult(cache_type_, OPEN_ENTRY_CANT_READ_HEADER);
-    return false;
-  }
-
-  size_t bytes_read = *maybe_bytes_read;
-  // SAFETY: Above check ensured that we've read at least SimpleFileHeader
-  // bytes, and as its a base of an array it should also be aligned properly.
-  const SimpleFileHeader* header = UNSAFE_BUFFERS(
-      reinterpret_cast<const SimpleFileHeader*>(header_data.data()));
-
-  // This resize will not invalidate iterators since it does not enlarge the
-  // header_data.
+  const size_t bytes_read = maybe_bytes_read.value_or(0);
   DCHECK_LE(bytes_read, header_data.size());
   header_data.resize(bytes_read);
-
-  if (header->initial_magic_number != kSimpleInitialMagicNumber) {
-    RecordSyncOpenResult(cache_type_, OPEN_ENTRY_BAD_MAGIC_NUMBER);
-    return false;
+  const auto header_bytes = base::as_byte_span(header_data);
+  const auto header = entry_layout::parse_header(
+      rust::Slice<const uint8_t>(header_bytes), kSimpleInitialMagicNumber,
+      kSimpleEntryVersionOnDisk);
+  switch (header.status) {
+    case entry_layout::HeaderStatus::ShortRead:
+      RecordSyncOpenResult(cache_type_, OPEN_ENTRY_CANT_READ_HEADER);
+      return false;
+    case entry_layout::HeaderStatus::BadMagic:
+      RecordSyncOpenResult(cache_type_, OPEN_ENTRY_BAD_MAGIC_NUMBER);
+      return false;
+    case entry_layout::HeaderStatus::BadVersion:
+      RecordSyncOpenResult(cache_type_, OPEN_ENTRY_BAD_VERSION);
+      return false;
+    case entry_layout::HeaderStatus::Ok:
+      break;
   }
 
-  if (header->version != kSimpleEntryVersionOnDisk) {
-    RecordSyncOpenResult(cache_type_, OPEN_ENTRY_BAD_VERSION);
-    return false;
-  }
-
-  size_t expected_header_size = GetHeaderSize(header->key_length);
-  if (header_data.size() < expected_header_size) {
-    size_t old_size = header_data.size();
-    size_t bytes_to_read = expected_header_size - old_size;
-    // This resize will invalidate iterators, since it is enlarging header_data.
-    header_data.resize(expected_header_size);
-    if (!file->ReadAndCheck(old_size, base::as_writable_byte_span(header_data)
-                                          .subspan(old_size, bytes_to_read))) {
+  if (bytes_read < header.size_with_key) {
+    header_data.resize(header.size_with_key);
+    if (!file->ReadAndCheck(
+            bytes_read,
+            base::as_writable_byte_span(header_data).subspan(bytes_read))) {
       RecordSyncOpenResult(cache_type_, OPEN_ENTRY_CANT_READ_KEY);
       return false;
     }
-
-    // SAFETY: `header_data` has enough data and right alignment since the
-    // first read.
-    header = UNSAFE_BUFFERS(
-        reinterpret_cast<const SimpleFileHeader*>(header_data.data()));
   }
 
-  base::span key_span(base::as_byte_span(header_data)
-                          .subspan(sizeof(*header), header->key_length));
-  if (base::PersistentHash(key_span) != header->key_hash) {
+  auto key_span = base::as_byte_span(header_data)
+                      .subspan(sizeof(SimpleFileHeader), header.key_length);
+  if (base::PersistentHash(key_span) != header.key_hash) {
     RecordSyncOpenResult(cache_type_, OPEN_ENTRY_KEY_HASH_MISMATCH);
     return false;
   }
@@ -1515,8 +1432,9 @@ int SimpleSynchronousEntry::InitializeForOpen(
     return net::ERR_FAILED;
   }
   for (int i = 0; i < kSimpleEntryNormalFileCount; ++i) {
-    if (empty_file_omitted_[i])
+    if (empty_file_omitted_[i]) {
       continue;
+    }
 
     if (!key_.has_value()) {
       SimpleFileTracker::FileHandle file =
@@ -1548,7 +1466,8 @@ int SimpleSynchronousEntry::InitializeForOpen(
       }
     } else {
       out_entry_stat->set_data_size(
-          2, GetDataSizeFromFileSize(key_size, out_entry_stat->data_size(2)));
+          2,
+          entry_layout::stream_2_size(key_size, out_entry_stat->data_size(2)));
       const int64_t data_size_2 = out_entry_stat->data_size(2);
       int ret_value_stream_2 = net::OK;
       if (data_size_2 < 0) {
@@ -1603,8 +1522,9 @@ bool SimpleSynchronousEntry::InitializeCreatedFile(
     int file_index) {
   SimpleFileTracker::FileHandle file = file_tracker_->Acquire(
       file_operations, this, SubFileForFileIndex(file_index));
-  if (!file.IsOK())
+  if (!file.IsOK()) {
     return false;
+  }
   const std::string& key = *key_;
 
   SimpleFileHeader header;
@@ -1634,11 +1554,13 @@ int SimpleSynchronousEntry::InitializeForCreate(
     return net::ERR_FILE_EXISTS;
   }
   for (int i = 0; i < kSimpleEntryNormalFileCount; ++i) {
-    if (empty_file_omitted_[i])
+    if (empty_file_omitted_[i]) {
       continue;
+    }
 
-    if (!InitializeCreatedFile(file_operations, i))
+    if (!InitializeCreatedFile(file_operations, i)) {
       return net::ERR_FAILED;
+    }
   }
   initialized_ = true;
   return net::OK;
@@ -1681,69 +1603,50 @@ int SimpleSynchronousEntry::ReadAndValidateStream0AndMaybe1(
   uint32_t trailer_prefetch_size =
       GetSimpleCacheTrailerPrefetchSize(trailer_prefetch_size_, cache_type_);
 
-  OpenPrefetchMode prefetch_mode = OPEN_PREFETCH_NONE;
-  if (u_file_size <= full_prefetch_size ||
-      u_file_size <= trailer_prefetch_size) {
-    // Prefetch the entire file.
-    prefetch_mode = OPEN_PREFETCH_FULL;
-    RecordOpenPrefetchMode(cache_type_, prefetch_mode);
-    if (!prefetch_data.PrefetchFromFile(&file, 0, u_file_size)) {
-      return net::ERR_FAILED;
-    }
-  } else if (trailer_prefetch_size > 0) {
-    // Prefetch trailer data from the end of the file.
-    prefetch_mode = OPEN_PREFETCH_TRAILER;
-    RecordOpenPrefetchMode(cache_type_, prefetch_mode);
-    // `trailer_prefetch_size is in uint32_t range, so `length` is safe to cast
-    // to size_t.
-    size_t length = std::min<size_t>(
-        static_cast<uint64_t>(trailer_prefetch_size), u_file_size);
-    uint64_t offset = u_file_size - length;
-    if (!prefetch_data.PrefetchFromFile(&file, offset, length)) {
-      return net::ERR_FAILED;
-    }
-  } else {
-    // Do no prefetching.
-    RecordOpenPrefetchMode(cache_type_, prefetch_mode);
+  const auto prefetch = entry_layout::choose_prefetch(
+      u_file_size, full_prefetch_size, trailer_prefetch_size);
+  switch (prefetch.kind) {
+    case entry_layout::PrefetchKind::Full:
+      RecordOpenPrefetchMode(cache_type_, OPEN_PREFETCH_FULL);
+      break;
+    case entry_layout::PrefetchKind::Trailer:
+      RecordOpenPrefetchMode(cache_type_, OPEN_PREFETCH_TRAILER);
+      break;
+    case entry_layout::PrefetchKind::None:
+      RecordOpenPrefetchMode(cache_type_, OPEN_PREFETCH_NONE);
+      break;
+  }
+  if (prefetch.kind != entry_layout::PrefetchKind::None &&
+      !prefetch_data.PrefetchFromFile(&file, prefetch.offset,
+                                      prefetch.length)) {
+    return net::ERR_FAILED;
   }
 
   // Read stream 0 footer first --- it has size/feature info required to figure
   // out file 0's layout.
   SimpleFileEOF stream_0_eof;
-  int rv = GetEOFRecordData(
-      file.get(), &prefetch_data, /* file_index = */ 0,
-      /* file_offset = */ u_file_size - sizeof(SimpleFileEOF), &stream_0_eof);
+  int rv =
+      GetEOFRecordData(file.get(), &prefetch_data, /* file_index = */ 0,
+                       /* file_offset = */ prefetch.eof_offset, &stream_0_eof);
   if (rv != net::OK) {
     return rv;
   }
 
-  int32_t stream_0_size = static_cast<int32_t>(stream_0_eof.stream_size);
-  if (stream_0_size > file_size) {
-    return net::ERR_FAILED;
-  }
-  out_entry_stat->set_data_size(0, stream_0_size);
-
-  // Calculate size for stream 1, now we know stream 0's.
-  // See comments in simple_entry_format.h for background.
-  bool has_key_sha256 =
-      (stream_0_eof.flags & SimpleFileEOF::FLAG_HAS_KEY_SHA256) ==
-      SimpleFileEOF::FLAG_HAS_KEY_SHA256;
-  const int extra_post_stream_0_read =
-      has_key_sha256 ? sizeof(net::SHA256HashValue) : 0;
-
   const std::string& key = *key_;
-  int64_t stream1_size = file_size - 2 * sizeof(SimpleFileEOF) - stream_0_size -
-                         sizeof(SimpleFileHeader) - key.size() -
-                         extra_post_stream_0_read;
-  if (stream1_size < 0 || stream1_size > file_size) {
+  const auto layout = entry_layout::open_stream_layout(
+      file_size, key.size(), stream_0_eof.stream_size, stream_0_eof.flags);
+  if (!layout.stream_0_fits) {
     return net::ERR_FAILED;
   }
-
-  out_entry_stat->set_data_size(1, stream1_size);
+  out_entry_stat->set_data_size(0, stream_0_eof.stream_size);
+  if (layout.stream_1_size < 0) {
+    return net::ERR_FAILED;
+  }
+  out_entry_stat->set_data_size(1, layout.stream_1_size);
 
   // Put stream 0 data in memory --- plus maybe the sha256(key) footer.
   rv = PreReadStreamPayload(file.get(), &prefetch_data, /* stream_index = */ 0,
-                            extra_post_stream_0_read, *out_entry_stat,
+                            layout.stream_0_extra, *out_entry_stat,
                             stream_0_eof, &stream_prefetch_data[0]);
   if (rv != net::OK) {
     return rv;
@@ -1757,17 +1660,12 @@ int SimpleSynchronousEntry::ReadAndValidateStream0AndMaybe1(
 
   // If prefetch buffer is available, and we have sha256(key) (so we don't need
   // to look at the header), extract out stream 1 info as well.
-  int64_t stream_1_offset = out_entry_stat->GetOffsetInFile(
-      key.size(), /* offset= */ 0, /* stream_index = */ 1);
-  int64_t stream_1_read_size =
-      sizeof(SimpleFileEOF) + out_entry_stat->data_size(/* stream_index = */ 1);
-  if (has_key_sha256 &&
-      prefetch_data.HasData(stream_1_offset, stream_1_read_size)) {
+  const bool has_key_sha256 = layout.stream_0_extra != 0;
+  if (has_key_sha256 && prefetch_data.HasData(layout.stream_1_offset,
+                                              layout.stream_1_read_size)) {
     SimpleFileEOF stream_1_eof;
-    int64_t stream_1_eof_offset =
-        out_entry_stat->GetEOFOffsetInFile(key.size(), /* stream_index = */ 1);
     rv = GetEOFRecordData(file.get(), &prefetch_data, /* file_index = */ 0,
-                          stream_1_eof_offset, &stream_1_eof);
+                          layout.stream_1_eof_offset, &stream_1_eof);
     if (rv != net::OK) {
       return rv;
     }
@@ -1785,8 +1683,8 @@ int SimpleSynchronousEntry::ReadAndValidateStream0AndMaybe1(
   if (has_key_sha256) {
     auto hash_value = crypto::hash::Sha256(key);
     if (base::byte_span_from_ref(hash_value) !=
-        stream_prefetch_data[0].data->span().subspan(
-            static_cast<size_t>(stream_0_size), sizeof(hash_value))) {
+        stream_prefetch_data[0].data->span().subspan(stream_0_eof.stream_size,
+                                                     sizeof(hash_value))) {
       return net::ERR_FAILED;
     }
 
@@ -1810,10 +1708,12 @@ bool SimpleSynchronousEntry::ReadFromFileOrPrefetched(
     int64_t offset,
     size_t size,
     base::span<uint8_t> dest) {
-  if (offset < 0 || size < 0)
+  if (offset < 0 || size < 0) {
     return false;
-  if (size == 0)
+  }
+  if (size == 0) {
     return true;
+  }
 
   // First try to extract the desired range from the PrefetchData.
   if (file_index == 0 && prefetch_data &&
@@ -1838,15 +1738,19 @@ int SimpleSynchronousEntry::GetEOFRecordData(CacheFile* file,
     return net::ERR_CACHE_CHECKSUM_READ_FAILURE;
   }
 
-  if (eof_record->final_magic_number != kSimpleFinalMagicNumber) {
-    RecordCheckEOFResult(cache_type_, CHECK_EOF_RESULT_MAGIC_NUMBER_MISMATCH);
-    DVLOG(1) << "EOF record had bad magic number.";
-    return net::ERR_CACHE_CHECKSUM_READ_FAILURE;
+  switch (entry_layout::validate_eof(eof_record->final_magic_number,
+                                     kSimpleFinalMagicNumber,
+                                     eof_record->stream_size)) {
+    case entry_layout::EofStatus::BadMagic:
+      RecordCheckEOFResult(cache_type_, CHECK_EOF_RESULT_MAGIC_NUMBER_MISMATCH);
+      DVLOG(1) << "EOF record had bad magic number.";
+      return net::ERR_CACHE_CHECKSUM_READ_FAILURE;
+    case entry_layout::EofStatus::BadSize:
+      return net::ERR_FAILED;
+    case entry_layout::EofStatus::Ok:
+      return net::OK;
   }
-
-  if (!base::IsValueInRangeForNumericType<int32_t>(eof_record->stream_size))
-    return net::ERR_FAILED;
-  return net::OK;
+  NOTREACHED();
 }
 
 // static
@@ -1890,8 +1794,9 @@ bool SimpleSynchronousEntry::TruncateFilesForEntryHash(
   for (int i = 0; i < kSimpleEntryNormalFileCount; ++i) {
     FilePath filename_to_truncate =
         path.AppendASCII(GetFilenameFromEntryFileKeyAndFileIndex(file_key, i));
-    if (!TruncatePath(filename_to_truncate, file_operations))
+    if (!TruncatePath(filename_to_truncate, file_operations)) {
       result = false;
+    }
   }
   FilePath to_delete =
       path.AppendASCII(GetSparseFilenameFromEntryFileKey(file_key));
@@ -1907,11 +1812,12 @@ FilePath SimpleSynchronousEntry::GetFilenameFromFileIndex(
 
 base::FilePath SimpleSynchronousEntry::GetFilenameForSubfile(
     SimpleFileTracker::SubFile sub_file) const {
-  if (sub_file == SimpleFileTracker::SubFile::FILE_SPARSE)
+  if (sub_file == SimpleFileTracker::SubFile::FILE_SPARSE) {
     return path_.AppendASCII(
         GetSparseFilenameFromEntryFileKey(entry_file_key_));
-  else
+  } else {
     return GetFilenameFromFileIndex(FileIndexForSubFile(sub_file));
+  }
 }
 
 bool SimpleSynchronousEntry::OpenSparseFileIfExists(
@@ -1930,8 +1836,9 @@ bool SimpleSynchronousEntry::OpenSparseFileIfExists(
     return sparse_file->error_details() == base::File::FILE_ERROR_NOT_FOUND;
   }
 
-  if (!ScanSparseFile(sparse_file.get(), out_sparse_data_size))
+  if (!ScanSparseFile(sparse_file.get(), out_sparse_data_size)) {
     return false;
+  }
 
   file_tracker_->Register(this, SimpleFileTracker::SubFile::FILE_SPARSE,
                           std::move(sparse_file));
@@ -1949,10 +1856,12 @@ bool SimpleSynchronousEntry::CreateSparseFile(
               base::File::FLAG_WRITE | base::File::FLAG_WIN_SHARE_DELETE;
   std::unique_ptr<CacheFile> sparse_file =
       file_operations->OpenFile(filename, flags);
-  if (!sparse_file->IsValid())
+  if (!sparse_file->IsValid()) {
     return false;
-  if (!InitializeSparseFile(sparse_file.get()))
+  }
+  if (!InitializeSparseFile(sparse_file.get())) {
     return false;
+  }
   file_tracker_->Register(this, SimpleFileTracker::SubFile::FILE_SPARSE,
                           std::move(sparse_file));
   sparse_file_open_ = true;
@@ -1979,8 +1888,7 @@ bool SimpleSynchronousEntry::TruncateSparseFile(CacheFile* sparse_file) {
     return false;
   }
 
-  sparse_ranges_.clear();
-  sparse_tail_offset_ = header_and_key_length;
+  sparse_state_->index->reset(header_and_key_length);
 
   return true;
 }
@@ -2003,16 +1911,13 @@ bool SimpleSynchronousEntry::InitializeSparseFile(CacheFile* sparse_file) {
     return false;
   }
 
-  sparse_ranges_.clear();
-  sparse_tail_offset_ = sizeof(header) + key.size();
+  sparse_state_ = std::make_unique<SparseState>(GetHeaderSize(key.size()));
 
   return true;
 }
 
 bool SimpleSynchronousEntry::ScanSparseFile(CacheFile* sparse_file,
                                             uint64_t* out_sparse_data_size) {
-  uint64_t sparse_data_size = 0;
-
   SimpleFileHeader header;
   if (!sparse_file->ReadAndCheck(0, base::byte_span_from_ref(header))) {
     DLOG(WARNING) << "Could not read header from sparse file.";
@@ -2044,163 +1949,36 @@ bool SimpleSynchronousEntry::ScanSparseFile(CacheFile* sparse_file,
     return false;
   }
 
-  sparse_ranges_.clear();
-
-  uint64_t range_header_offset = sizeof(header) + key_->size();
-  while (true) {
+  auto state = std::make_unique<SparseState>(GetHeaderSize(key_->size()));
+  for (;;) {
     SimpleFileSparseRangeHeader range_header;
-    std::optional<size_t> range_header_read_result = sparse_file->Read(
-        range_header_offset, base::byte_span_from_ref(range_header));
-    if (range_header_read_result.has_value() &&
-        *range_header_read_result == 0) {
+    auto bytes_read = sparse_file->Read(state->index->tail(),
+                                        base::byte_span_from_ref(range_header));
+    if (bytes_read.has_value() && *bytes_read == 0) {
       break;
     }
-    if (range_header_read_result.value_or(0) != sizeof(range_header)) {
+    if (bytes_read.value_or(0) != sizeof(range_header)) {
       DLOG(WARNING) << "Could not read sparse range header.";
       return false;
     }
-
-    if (range_header.sparse_range_magic_number !=
-        kSimpleSparseRangeMagicNumber) {
-      DLOG(WARNING) << "Invalid sparse range header magic number.";
-      return false;
-    }
-
-    if (range_header.length > std::numeric_limits<size_t>::max()) {
-      DLOG(WARNING) << "Too long sparse range length.";
-      return false;
-    }
-
-    if (!base::CheckAdd(range_header.offset, range_header.length).IsValid()) {
-      DLOG(WARNING) << "Too large sparse range tail.";
-      return false;
-    }
-
-    SparseRange range;
-    range.offset = range_header.offset;
-    range.length = static_cast<size_t>(range_header.length);
-    range.data_crc32 = range_header.data_crc32;
-    range.file_offset = range_header_offset + sizeof(range_header);
-    sparse_ranges_.emplace(range.offset, range);
-
-    range_header_offset += sizeof(range_header) + range.length;
-
-    sparse_data_size += range.length;
-  }
-
-  *out_sparse_data_size = sparse_data_size;
-  sparse_tail_offset_ = range_header_offset;
-
-  return true;
-}
-
-bool SimpleSynchronousEntry::ReadSparseRange(CacheFile* sparse_file,
-                                             const SparseRange* range,
-                                             size_t offset_in_range,
-                                             size_t len,
-                                             base::span<uint8_t> buf) {
-  CHECK(range);
-  CHECK_LE(offset_in_range, range->length);
-  CHECK_LE(offset_in_range + len, range->length);
-
-  bool bytes_read_ok =
-      sparse_file->ReadAndCheck(range->file_offset + offset_in_range,
-                                buf.first(base::checked_cast<size_t>(len)));
-  if (!bytes_read_ok) {
-    DLOG(WARNING) << "Could not read sparse range.";
-    return false;
-  }
-
-  // If we read the whole range and we have a crc32, check it.
-  if (offset_in_range == 0 && len == range->length && range->data_crc32 != 0) {
-    if (simple_util::Crc32(buf.first(len)) != range->data_crc32) {
-      DLOG(WARNING) << "Sparse range crc32 mismatch.";
-      return false;
+    switch (state->index->scan_range(
+        range_header.sparse_range_magic_number, kSimpleSparseRangeMagicNumber,
+        range_header.offset, range_header.length, range_header.data_crc32)) {
+      case entry_layout::ScanResult::Ok:
+        break;
+      case entry_layout::ScanResult::BadMagic:
+        DLOG(WARNING) << "Invalid sparse range header magic number.";
+        return false;
+      case entry_layout::ScanResult::LengthOverflow:
+        DLOG(WARNING) << "Too long sparse range length.";
+        return false;
+      case entry_layout::ScanResult::EndOverflow:
+        DLOG(WARNING) << "Too large sparse range tail.";
+        return false;
     }
   }
-  // TODO(morlovich): Incremental crc32 calculation?
-
-  return true;
-}
-
-bool SimpleSynchronousEntry::WriteSparseRange(CacheFile* sparse_file,
-                                              SparseRange* range,
-                                              size_t offset_in_range,
-                                              size_t len,
-                                              base::span<const uint8_t> buf) {
-  CHECK(range);
-  CHECK_LE(offset_in_range, range->length);
-  CHECK_LE(offset_in_range + len, range->length);
-
-  uint32_t new_crc32 = 0;
-  if (offset_in_range == 0 && len == range->length) {
-    new_crc32 = simple_util::Crc32(buf.first(len));
-  }
-
-  if (new_crc32 != range->data_crc32) {
-    range->data_crc32 = new_crc32;
-
-    SimpleFileSparseRangeHeader header;
-    header.sparse_range_magic_number = kSimpleSparseRangeMagicNumber;
-    header.offset = range->offset;
-    header.length = range->length;
-    header.data_crc32 = range->data_crc32;
-
-    bool bytes_written_ok = sparse_file->WriteAndCheck(
-        range->file_offset - sizeof(header), base::byte_span_from_ref(header));
-    if (!bytes_written_ok) {
-      DLOG(WARNING) << "Could not rewrite sparse range header.";
-      return false;
-    }
-  }
-
-  bool bytes_written_ok = sparse_file->WriteAndCheck(
-      range->file_offset + offset_in_range, buf.first(len));
-  if (!bytes_written_ok) {
-    DLOG(WARNING) << "Could not write sparse range.";
-    return false;
-  }
-
-  return true;
-}
-
-bool SimpleSynchronousEntry::AppendSparseRange(CacheFile* sparse_file,
-                                               uint64_t offset,
-                                               size_t len,
-                                               base::span<const uint8_t> buf) {
-  DCHECK_NE(len, 0u);
-
-  uint32_t data_crc32 = simple_util::Crc32(buf.first(len));
-
-  SimpleFileSparseRangeHeader header;
-  header.sparse_range_magic_number = kSimpleSparseRangeMagicNumber;
-  header.offset = offset;
-  header.length = len;
-  header.data_crc32 = data_crc32;
-
-  std::optional<size_t> bytes_written =
-      sparse_file->Write(sparse_tail_offset_, base::byte_span_from_ref(header));
-  if (!bytes_written.has_value()) {
-    DLOG(WARNING) << "Could not append sparse range header.";
-    return false;
-  }
-  sparse_tail_offset_ += *bytes_written;
-
-  bytes_written = sparse_file->Write(sparse_tail_offset_, buf.first(len));
-  if (!bytes_written.has_value()) {
-    DLOG(WARNING) << "Could not append sparse range data.";
-    return false;
-  }
-  uint64_t data_file_offset = sparse_tail_offset_;
-  sparse_tail_offset_ += *bytes_written;
-
-  SparseRange range;
-  range.offset = offset;
-  range.length = len;
-  range.data_crc32 = data_crc32;
-  range.file_offset = data_file_offset;
-  sparse_ranges_.emplace(offset, range);
-
+  *out_sparse_data_size = state->index->scanned_data_size();
+  sparse_state_ = std::move(state);
   return true;
 }
 

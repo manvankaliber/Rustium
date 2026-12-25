@@ -12,6 +12,7 @@
 #include "base/byte_size.h"
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "base/feature_list.h"
 #include "base/files/file_util.h"
 #include "base/format_macros.h"
@@ -27,9 +28,8 @@
 #include "base/metrics/histogram_macros.h"
 #include "base/metrics/histogram_macros_local.h"
 #include "base/numerics/safe_conversions.h"
-#include "base/strings/strcat.h"
-#include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
+#include "base/strings/string_view_util.h"
 #include "base/strings/stringprintf.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/task/thread_pool.h"
@@ -50,6 +50,7 @@
 #include "net/base/upload_data_stream.h"
 #include "net/disk_cache/disk_cache.h"
 #include "net/disk_cache/simple/simple_version_upgrade.h"
+#include "net/http/cache_entries.rs.h"
 #include "net/http/http_cache_transaction.h"
 #include "net/http/http_cache_writers.h"
 #include "net/http/http_network_layer.h"
@@ -77,6 +78,13 @@ const base::FeatureParam<bool>
         &kHttpCacheInitializeDiskCacheBackendEarly, "check_disk", false};
 
 namespace {
+
+namespace policy = cache_entries;
+
+rust::Slice<const uint8_t> KeyBytes(std::string_view value) {
+  return base::SpanToRustSlice(base::as_byte_span(value));
+}
+
 // True if any HTTP cache has been initialized.
 bool g_init_cache = false;
 
@@ -111,11 +119,6 @@ enum class LogicalInvalidationMatchResult {
 // LINT.ThenChange(//tools/metrics/histograms/metadata/net/enums.xml:NetHttpCacheLogicalInvalidationMatchResult)
 
 }  // namespace
-
-const char HttpCache::kDoubleKeyPrefix[] = "_dk_";
-const char HttpCache::kDoubleKeySeparator[] = " ";
-const char HttpCache::kSubframeDocumentResourcePrefix[] = "s_";
-const char HttpCache::kCrossSiteMainFrameNavigationPrefix[] = "cn_";
 
 HttpCache::DefaultBackend::DefaultBackend(
     CacheType type,
@@ -159,7 +162,6 @@ disk_cache::BackendResult HttpCache::DefaultBackend::CreateBackend(
       reset_handling, net_log, cache_encryption_delegate_, std::move(callback));
 }
 
-
 std::optional<CacheType> HttpCache::BackendFactory::GetCacheType() const {
   return std::nullopt;
 }
@@ -201,19 +203,19 @@ void HttpCache::DefaultBackend::HasExistingFileToLoad(
       base::BindOnce(
           [](std::unique_ptr<disk_cache::BackendFileOperations> ops,
              base::FilePath path) {
-// On platforms other than Android, GrantSandboxAccessOnThreadPool()
-// is called when the browser process creates a NetworkContext, and that
-// function explicitly ensures the/ cache directory is created.
-// Thus we need to check if cache files actually exist.
+            // On platforms other than Android, GrantSandboxAccessOnThreadPool()
+            // is called when the browser process creates a NetworkContext, and
+            // that function explicitly ensures the/ cache directory is created.
+            // Thus we need to check if cache files actually exist.
             if (!ops->PathExists(path)) {
               return false;
             }
             auto enumerator = ops->EnumerateFiles(path);
             return enumerator && enumerator->Next().has_value();
 
-// For Android, we don't create the directory so checking
-// the directory is enough and we should minimize file operations
-// as much as possible during browser startup.
+            // For Android, we don't create the directory so checking
+            // the directory is enough and we should minimize file operations
+            // as much as possible during browser startup.
           },
           std::move(file_ops), path_),
       std::move(callback));
@@ -387,22 +389,13 @@ bool HttpCache::ActiveEntry::CanTransactionWriteResponseHeaders(
     return true;
   }
 
-  if (transaction != headers_transaction_) {
-    return false;
-  }
-
-  if (!(transaction->mode() & Transaction::WRITE)) {
-    return false;
-  }
-
-  // If its not a match then check if it is the transaction responsible for
-  // writing the response body.
-  if (!is_match) {
-    return (!writers_ || writers_->IsEmpty()) && done_headers_queue_.empty() &&
-           readers_.empty();
-  }
-
-  return true;
+  const bool owns_writable_headers = transaction == headers_transaction_ &&
+                                     (transaction->mode() & Transaction::WRITE);
+  const bool has_body_writers =
+      owns_writable_headers && !is_match && writers_ && !writers_->IsEmpty();
+  return policy::can_write_response_headers(
+      owns_writable_headers, is_match, has_body_writers,
+      !done_headers_queue_.empty(), !readers_.empty());
 }
 
 const scoped_refptr<base::SingleThreadTaskRunner>&
@@ -753,40 +746,9 @@ HttpCache::SetHttpNetworkTransactionFactoryForTesting(
 // static
 std::string_view HttpCache::GetResourceURLFromHttpCacheKey(
     const std::string_view key) {
-  // The key format is:
-  // credential_key/post_key/[isolation_key]url
-
-  size_t pos = 0;
-  // Consume credential_key/
-  pos = key.find('/', pos);
-  if (pos == std::string_view::npos) {
-    return {};
-  }
-  // Consume post_key/
-  pos = key.find('/', pos + 1);
-  if (pos == std::string_view::npos) {
-    return {};
-  }
-  pos += 1;
-
-  // Consume [isolation_key].
-  // Search the key to see whether it begins with |kDoubleKeyPrefix|. If so,
-  // then the entry was double-keyed.
-  if (pos == key.find(kDoubleKeyPrefix, pos)) {
-    // Find the rightmost occurrence of |kDoubleKeySeparator|, as when both
-    // the top-frame origin and the initiator are added to the key, there will
-    // be two occurrences of |kDoubleKeySeparator|.  When the cache entry is
-    // originally written to disk, GenerateCacheKey method calls
-    // HttpUtil::SpecForRequest method, which has a DCHECK to ensure that
-    // the original resource url is valid, and hence will not contain the
-    // unescaped whitespace of |kDoubleKeySeparator|.
-    pos = key.rfind(kDoubleKeySeparator);
-    if (pos == std::string_view::npos) {
-      return {};
-    }
-    pos += strlen(kDoubleKeySeparator);
-  }
-  return key.substr(pos);
+  const size_t offset = policy::resource_url_offset(KeyBytes(key));
+  return offset == std::string_view::npos ? std::string_view()
+                                          : key.substr(offset);
 }
 
 // static
@@ -803,64 +765,33 @@ std::optional<std::string> HttpCache::GenerateCacheKey(
     bool is_shared_resource,
     std::optional<url::Origin> initiator,
     bool include_url) {
-  std::string isolation_key;
-  if (IsSplitCacheEnabled()) {
-    // Requests with a transient NetworkIsolationKey should not be cached when
-    // network state partitioning is enabled. Transient keys have no persistent
-    // string representation, and caching them could cause cross-site leaks.
-    if (network_isolation_key.IsTransient()) {
-      return std::nullopt;
-    }
-
-    if (!is_shared_resource) {
-      // Prepend the key with |kDoubleKeyPrefix| = "_dk_" to mark it as
-      // double-keyed (and makes it an invalid url so that it doesn't get
-      // confused with a single-keyed entry). Separate the origin and url
-      // with invalid whitespace character |kDoubleKeySeparator|.
-      const std::string_view subframe_prefix =
-          is_subframe_document_resource ? kSubframeDocumentResourcePrefix : "";
-
-      const bool is_cross_site_main_frame_navigation =
-          is_mainframe_navigation && initiator.has_value() &&
-          !net::SchemefulSite::IsSameSite(*initiator, url::Origin::Create(url));
-      const std::string_view cross_site_prefix =
-          is_cross_site_main_frame_navigation
-              ? kCrossSiteMainFrameNavigationPrefix
-              : "";
-
-      isolation_key = base::StrCat({
-          kDoubleKeyPrefix,
-          subframe_prefix,
-          cross_site_prefix,
-          *network_isolation_key.ToCacheKeyString(),
-          include_url ? kDoubleKeySeparator : "",
-      });
-    }
+  const bool split_cache = IsSplitCacheEnabled();
+  // Keep the transient-key check ahead of the shared-resource exception.
+  if (split_cache && network_isolation_key.IsTransient()) {
+    return std::nullopt;
   }
 
-  // The first character of the key may vary depending on whether or not sending
-  // credentials is permitted for this request. This only happens if the
-  // SplitCacheByIncludeCredentials feature is enabled.
-  const std::string_view credential_prefix =
-      (base::FeatureList::IsEnabled(
-           features::kSplitCacheByIncludeCredentials) &&
-       (load_flags & LOAD_DO_NOT_SAVE_COOKIES))
-          ? "0/"
-          : "1/";
+  const bool partitioned = split_cache && !is_shared_resource;
+  bool cross_site_main_frame_navigation = false;
+  std::string isolation_key;
+  if (partitioned) {
+    cross_site_main_frame_navigation =
+        is_mainframe_navigation && initiator.has_value() &&
+        !net::SchemefulSite::IsSameSite(*initiator, url::Origin::Create(url));
+    isolation_key = *network_isolation_key.ToCacheKeyString();
+  }
 
-  // The key format is:
-  // credential_key/upload_data_identifier/[isolation_key]url
+  const bool omit_credentials =
+      base::FeatureList::IsEnabled(features::kSplitCacheByIncludeCredentials) &&
+      (load_flags & LOAD_DO_NOT_SAVE_COOKIES);
+  const std::string url_spec = include_url ? HttpUtil::SpecForRequest(url) : "";
 
-  // Strip out the reference, username, and password sections of the URL and
-  // concatenate with the credential_key, the post_key, and the network
-  // isolation key if we are splitting the cache.
-  return base::StrCat({
-      credential_prefix,
-      base::NumberToString(upload_data_identifier.value_or(0)),
-      "/",
-      isolation_key,
-      include_url ? HttpUtil::SpecForRequest(url) : "",
-  });
+  const auto key =
+      policy::encode_key({omit_credentials, upload_data_identifier.value_or(0),
+                          partitioned, is_subframe_document_resource,
+                          cross_site_main_frame_navigation, include_url},
+                         KeyBytes(isolation_key), KeyBytes(url_spec));
+  return std::string(base::as_string_view(base::span(key.data(), key.size())));
 }
 
 // static
@@ -941,7 +872,7 @@ int HttpCache::CreateBackend(CompletionOnceCallback callback) {
 
   const bool callback_is_null = callback.is_null();
   std::unique_ptr<WorkItem> item = std::make_unique<WorkItem>(
-      WI_CREATE_BACKEND, nullptr, std::move(callback));
+      WorkItemOperation::CreateBackend, nullptr, std::move(callback));
 
   // This is the only operation that we can do that is not related to any given
   // entry, so we use an empty key for it.
@@ -984,7 +915,7 @@ int HttpCache::GetBackendForTransaction(Transaction* transaction) {
   }
 
   std::unique_ptr<WorkItem> item = std::make_unique<WorkItem>(
-      WI_CREATE_BACKEND, transaction, CompletionOnceCallback());
+      WorkItemOperation::CreateBackend, transaction, CompletionOnceCallback());
   PendingOp* pending_op = GetPendingOp(std::string());
   DCHECK(pending_op->writer);
   pending_op->pending_queue.push_back(std::move(item));
@@ -1030,8 +961,8 @@ int HttpCache::DoomEntry(const std::string& key, Transaction* transaction) {
 int HttpCache::AsyncDoomEntry(const std::string& key,
                               Transaction* transaction) {
   PendingOp* pending_op = GetPendingOp(key);
-  int rv =
-      CreateAndSetWorkItem(nullptr, transaction, WI_DOOM_ENTRY, pending_op);
+  int rv = CreateAndSetWorkItem(nullptr, transaction, WorkItemOperation::Doom,
+                                pending_op);
   if (rv != OK) {
     return rv;
   }
@@ -1167,8 +1098,8 @@ int HttpCache::OpenOrCreateEntry(const std::string& key,
   DCHECK(!HasActiveEntry(key));
 
   PendingOp* pending_op = GetPendingOp(key);
-  int rv = CreateAndSetWorkItem(entry, transaction, WI_OPEN_OR_CREATE_ENTRY,
-                                pending_op);
+  int rv = CreateAndSetWorkItem(entry, transaction,
+                                WorkItemOperation::OpenOrCreate, pending_op);
   if (rv != OK) {
     return rv;
   }
@@ -1195,7 +1126,8 @@ int HttpCache::OpenEntry(const std::string& key,
   DCHECK(!HasActiveEntry(key));
 
   PendingOp* pending_op = GetPendingOp(key);
-  int rv = CreateAndSetWorkItem(entry, transaction, WI_OPEN_ENTRY, pending_op);
+  int rv = CreateAndSetWorkItem(entry, transaction, WorkItemOperation::Open,
+                                pending_op);
   if (rv != OK) {
     return rv;
   }
@@ -1224,8 +1156,8 @@ int HttpCache::CreateEntry(const std::string& key,
   }
 
   PendingOp* pending_op = GetPendingOp(key);
-  int rv =
-      CreateAndSetWorkItem(entry, transaction, WI_CREATE_ENTRY, pending_op);
+  int rv = CreateAndSetWorkItem(entry, transaction, WorkItemOperation::Create,
+                                pending_op);
   if (rv != OK) {
     return rv;
   }
@@ -1278,8 +1210,9 @@ int HttpCache::DoneWithResponseHeaders(scoped_refptr<ActiveEntry>& entry,
   // through done_headers_queue for performance benefit. (Also, in case of
   // writer transaction, the consumer sometimes depend on synchronous behaviour
   // e.g. while computing raw headers size. (crbug.com/711766))
-  if ((transaction->mode() & Transaction::WRITE) && !entry->HasWriters() &&
-      entry->readers().empty()) {
+  if (policy::can_start_body_writer(transaction->mode() & Transaction::WRITE,
+                                    entry->HasWriters(),
+                                    !entry->readers().empty())) {
     entry->AddTransactionToWriters(
         transaction, CanTransactionJoinExistingWriters(transaction));
     ProcessQueuedTransactions(entry);
@@ -1502,39 +1435,27 @@ void HttpCache::ProcessDoneHeadersQueue(scoped_refptr<ActiveEntry> entry) {
 
   ParallelWritingPattern parallel_writing_pattern =
       CanTransactionJoinExistingWriters(transaction);
-  if (entry->IsWritingInProgress()) {
-    if (parallel_writing_pattern != PARALLEL_WRITING_JOIN ||
-        !entry->writers()->CanJoin()) {
-      // TODO(shivanisha): Returning from here instead of checking the next
-      // transaction in the queue because the FIFO order is maintained
-      // throughout, until it becomes a reader or writer. May be at this point
-      // the ordering is not important but that would be optimizing a rare
-      // scenario where write mode transactions are insterspersed with read-only
-      // transactions.
+  const bool writing = entry->IsWritingInProgress();
+  const bool can_join = writing &&
+                        parallel_writing_pattern == PARALLEL_WRITING_JOIN &&
+                        entry->writers()->CanJoin();
+  const bool write_mode =
+      !writing && (transaction->mode() & Transaction::WRITE);
+  switch (policy::body_queue_action(writing, can_join, write_mode,
+                                    write_mode && transaction->partial(),
+                                    !entry->readers().empty())) {
+    case policy::BodyQueueAction::Wait:
       return;
-    }
-    entry->AddTransactionToWriters(transaction, parallel_writing_pattern);
-  } else {  // no writing in progress
-    if (transaction->mode() & Transaction::WRITE) {
-      if (transaction->partial()) {
-        if (entry->readers().empty()) {
-          entry->AddTransactionToWriters(transaction, parallel_writing_pattern);
-        } else {
-          return;
-        }
-      } else {
-        // Add the transaction to readers since the response body should have
-        // already been written. (If it was the first writer about to start
-        // writing to the cache, it would have been added to writers in
-        // DoneWithResponseHeaders, thus no writers here signify the response
-        // was completely written).
-        transaction->WriteModeTransactionAboutToBecomeReader();
-        auto return_val = entry->readers().insert(transaction);
-        DCHECK(return_val.second);
-      }
-    } else {  // mode READ
-      auto return_val = entry->readers().insert(transaction);
-      DCHECK(return_val.second);
+    case policy::BodyQueueAction::Write:
+      entry->AddTransactionToWriters(transaction, parallel_writing_pattern);
+      break;
+    case policy::BodyQueueAction::ConvertToReader:
+      transaction->WriteModeTransactionAboutToBecomeReader();
+      [[fallthrough]];
+    case policy::BodyQueueAction::Read: {
+      auto result = entry->readers().insert(transaction);
+      DCHECK(result.second);
+      break;
     }
   }
 
@@ -1645,27 +1566,20 @@ void HttpCache::OnProcessQueuedTransactions(scoped_refptr<ActiveEntry> entry) {
   // Note that this function should only invoke one transaction's IO callback
   // since its possible for IO callbacks' consumers to destroy the cache/entry.
 
-  if (entry->done_headers_queue().empty() &&
-      entry->add_to_entry_queue().empty()) {
-    return;
-  }
-
-  // To maintain FIFO order of transactions, done_headers_queue should be
-  // checked for processing before add_to_entry_queue.
-
-  // If another transaction is writing the response, let validated transactions
-  // wait till the response is complete. If the response is not yet started, the
-  // done_headers_queue transaction should start writing it.
-  if (!entry->done_headers_queue().empty()) {
-    ParallelWritingPattern unused_reason;
-    if (!entry->writers() || entry->writers()->CanAddWriters(&unused_reason)) {
+  const bool has_done_headers = !entry->done_headers_queue().empty();
+  ParallelWritingPattern unused_reason;
+  const bool can_add_writers = !has_done_headers || !entry->writers() ||
+                               entry->writers()->CanAddWriters(&unused_reason);
+  switch (policy::queue_phase(has_done_headers, can_add_writers,
+                              !entry->add_to_entry_queue().empty())) {
+    case policy::QueuePhase::DoneHeaders:
       ProcessDoneHeadersQueue(entry);
       return;
-    }
-  }
-
-  if (!entry->add_to_entry_queue().empty()) {
-    ProcessAddToEntryQueue(std::move(entry));
+    case policy::QueuePhase::AddToEntry:
+      ProcessAddToEntryQueue(std::move(entry));
+      return;
+    case policy::QueuePhase::Idle:
+      return;
   }
 }
 
@@ -1673,7 +1587,7 @@ void HttpCache::OnIOComplete(int result, PendingOp* pending_op) {
   WorkItemOperation op = pending_op->writer->operation();
 
   // Completing the creation of the backend is simpler than the other cases.
-  if (op == WI_CREATE_BACKEND) {
+  if (op == WorkItemOperation::CreateBackend) {
     return OnBackendCreated(result, pending_op);
   }
 
@@ -1682,31 +1596,33 @@ void HttpCache::OnIOComplete(int result, PendingOp* pending_op) {
 
   scoped_refptr<ActiveEntry> entry;
   std::string key;
-  if (result == OK) {
-    if (op == WI_DOOM_ENTRY) {
-      // Anything after a Doom has to be restarted.
-      try_restart_requests = true;
-    } else if (item->IsValid()) {
-      DCHECK(pending_op->entry);
-      key = pending_op->entry->GetKey();
-      entry = ActivateEntry(pending_op->entry, pending_op->entry_opened);
-      if (!entry) {
-        // Entry was invalidated.
-        result = ERR_CACHE_RACE;
-        try_restart_requests = true;
-        pending_op->entry.ExtractAsDangling()->Close();
-        pending_op->entry = nullptr;
-      }
-    } else {
-      // The writer transaction is gone.
-      if (!pending_op->entry_opened) {
-        pending_op->entry->Doom();
-      }
-
+  auto action = policy::entry_completion(
+      op, result == OK,
+      result == OK && op != WorkItemOperation::Doom && item->IsValid(),
+      pending_op->entry_opened);
+  if (action == policy::EntryCompletion::Activate) {
+    DCHECK(pending_op->entry);
+    key = pending_op->entry->GetKey();
+    entry = ActivateEntry(pending_op->entry, pending_op->entry_opened);
+    if (!entry) {
+      result = ERR_CACHE_RACE;
+      action = policy::EntryCompletion::Discard;
+    }
+  }
+  switch (action) {
+    case policy::EntryCompletion::Forward:
+    case policy::EntryCompletion::Activate:
+      break;
+    case policy::EntryCompletion::DoomAndDiscard:
+      pending_op->entry->Doom();
+      [[fallthrough]];
+    case policy::EntryCompletion::Discard:
       pending_op->entry.ExtractAsDangling()->Close();
       pending_op->entry = nullptr;
+      [[fallthrough]];
+    case policy::EntryCompletion::Restart:
       try_restart_requests = true;
-    }
+      break;
   }
 
   // We are about to notify a bunch of transactions, and they may decide to
@@ -1729,54 +1645,23 @@ void HttpCache::OnIOComplete(int result, PendingOp* pending_op) {
     item = std::move(pending_items.front());
     pending_items.pop_front();
 
-    if (item->operation() == WI_DOOM_ENTRY) {
-      // A queued doom request is always a race.
-      try_restart_requests = true;
-    } else if (result == OK) {
+    const WorkItemOperation queued_op = item->operation();
+    if (queued_op != WorkItemOperation::Doom && result == OK) {
       entry = GetActiveEntry(key);
-      if (!entry) {
-        try_restart_requests = true;
-      }
     }
 
-    if (try_restart_requests) {
-      item->NotifyTransaction(ERR_CACHE_RACE, nullptr);
-      continue;
-    }
-    // At this point item->operation() is anything except Doom.
-    if (item->operation() == WI_CREATE_ENTRY) {
-      if (result == OK) {
-        // Successful OpenOrCreate, Open, or Create followed by a Create.
+    switch (policy::queued_entry_completion(op, queued_op, result == OK,
+                                            !!entry, try_restart_requests)) {
+      case policy::QueuedEntryCompletion::Restart:
+        try_restart_requests = true;
+        item->NotifyTransaction(ERR_CACHE_RACE, nullptr);
+        break;
+      case policy::QueuedEntryCompletion::CreateConflict:
         item->NotifyTransaction(ERR_CACHE_CREATE_FAILURE, nullptr);
-      } else {
-        if (op != WI_CREATE_ENTRY && op != WI_OPEN_OR_CREATE_ENTRY) {
-          // Failed Open or Doom followed by a Create.
-          item->NotifyTransaction(ERR_CACHE_RACE, nullptr);
-          try_restart_requests = true;
-        } else {
-          item->NotifyTransaction(result, entry);
-        }
-      }
-    }
-    // item->operation() is OpenOrCreate or Open
-    else if (item->operation() == WI_OPEN_OR_CREATE_ENTRY) {
-      if ((op == WI_OPEN_ENTRY || op == WI_CREATE_ENTRY) && result != OK) {
-        // Failed Open or Create followed by an OpenOrCreate.
-        item->NotifyTransaction(ERR_CACHE_RACE, nullptr);
-        try_restart_requests = true;
-      } else {
+        break;
+      case policy::QueuedEntryCompletion::Forward:
         item->NotifyTransaction(result, entry);
-      }
-    }
-    // item->operation() is Open.
-    else {
-      if (op == WI_CREATE_ENTRY && result != OK) {
-        // Failed Create followed by an Open.
-        item->NotifyTransaction(ERR_CACHE_RACE, nullptr);
-        try_restart_requests = true;
-      } else {
-        item->NotifyTransaction(result, entry);
-      }
+        break;
     }
   }
 }
@@ -1837,7 +1722,7 @@ void HttpCache::OnBackendCreated(int result, PendingOp* pending_op) {
   TRACE_EVENT("net", "HttpCache::OnBackendCreated");
   std::unique_ptr<WorkItem> item = std::move(pending_op->writer);
   WorkItemOperation op = item->operation();
-  DCHECK_EQ(WI_CREATE_BACKEND, op);
+  DCHECK_EQ(WorkItemOperation::CreateBackend, op);
 
   if (backend_factory_.get()) {
     // We may end up calling OnBackendCreated multiple times if we have pending
@@ -1856,7 +1741,7 @@ void HttpCache::OnBackendCreated(int result, PendingOp* pending_op) {
     std::unique_ptr<WorkItem> pending_item =
         std::move(pending_op->pending_queue.front());
     pending_op->pending_queue.pop_front();
-    DCHECK_EQ(WI_CREATE_BACKEND, pending_item->operation());
+    DCHECK_EQ(WorkItemOperation::CreateBackend, pending_item->operation());
 
     // We want to process a single callback at a time, because the cache may
     // go away from the callback.

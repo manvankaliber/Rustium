@@ -6,21 +6,21 @@
 
 #include <stdint.h>
 
-#include <algorithm>
 #include <array>
 #include <memory>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "base/check_op.h"
 #include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "base/functional/bind.h"
 #include "base/memory/ptr_util.h"
 #include "base/memory/ref_counted.h"
 #include "base/notreached.h"
 #include "base/numerics/checked_math.h"
 #include "net/base/io_buffer.h"
+#include "net/filter/content_decoder.rs.h"
 #include "net/filter/source_stream_type.h"
 #include "third_party/zlib/zlib.h"
 
@@ -31,19 +31,12 @@ namespace {
 const char kDeflate[] = "DEFLATE";
 const char kGzip[] = "GZIP";
 
-// For deflate streams, if more than this many bytes have been received without
-// an error and without adding a Zlib header, assume the original stream had a
-// Zlib header. In practice, don't need nearly this much data, but since the
-// detection logic is a heuristic, best to be safe. Data is freed once it's been
-// determined whether the stream has a zlib header or not, so larger values
-// shouldn't affect memory usage, in practice.
-const int kMaxZlibHeaderSniffBytes = 1000;
-
 }  // namespace
 
 GzipSourceStream::~GzipSourceStream() {
-  if (zlib_stream_)
+  if (zlib_stream_) {
     inflateEnd(zlib_stream_.get());
+  }
 }
 
 std::unique_ptr<GzipSourceStream> GzipSourceStream::Create(
@@ -53,14 +46,17 @@ std::unique_ptr<GzipSourceStream> GzipSourceStream::Create(
   auto source =
       base::WrapUnique(new GzipSourceStream(std::move(upstream), type));
 
-  if (!source->Init())
+  if (!source->Init()) {
     return nullptr;
+  }
   return source;
 }
 
 GzipSourceStream::GzipSourceStream(std::unique_ptr<SourceStream> upstream,
                                    SourceStreamType type)
-    : FilterSourceStream(type, std::move(upstream)) {}
+    : FilterSourceStream(type, std::move(upstream)),
+      decoder_(
+          content_decoder::new_decoder(type == SourceStreamType::kDeflate)) {}
 
 bool GzipSourceStream::Init() {
   zlib_stream_ = std::make_unique<z_stream>();
@@ -94,165 +90,60 @@ base::expected<size_t, Error> GzipSourceStream::FilterData(
     size_t input_buffer_size,
     size_t* consumed_bytes,
     bool upstream_end_reached) {
+  using content_decoder::Action;
   *consumed_bytes = 0;
+  auto input = input_buffer->first(input_buffer_size);
+  size_t produced = 0;
+  while (!input.empty() && produced < output_buffer_size) {
+    const auto step = decoder_->prepare(base::SpanToRustSlice(input));
+    if (step.action == Action::Invalid) {
+      return base::unexpected(ERR_CONTENT_DECODING_FAILED);
+    }
+    if (step.action == Action::Skip) {
+      input = input.subspan(step.consumed);
+      continue;
+    }
 
-  // Span that tracks the portion of `input_buffer` that has not yet been
-  // process. The data isn't const because the zlib API doesn't use consts for
-  // input, but it should not be modified in practice.
-  base::span<uint8_t> input_data = input_buffer->first(input_buffer_size);
-
-  size_t bytes_out = 0;
-  bool state_compressed_entered = false;
-  while (!input_data.empty() && bytes_out < output_buffer_size) {
-    InputState state = input_state_;
-    switch (state) {
-      case STATE_START: {
-        if (type() == SourceStreamType::kDeflate) {
-          input_state_ = STATE_SNIFFING_DEFLATE_HEADER;
-          break;
-        }
-        DCHECK(!input_data.empty());
-        input_state_ = STATE_GZIP_HEADER;
-        break;
+    const bool replay = step.action == Action::Replay;
+    // inflate never writes its input. The prefix borrow ends before Rust
+    // advances or frees it. A replay consumes no bytes from the current input.
+    size_t available;
+    if (replay) {
+      const auto bytes = decoder_->replay_bytes();
+      zlib_stream_->next_in = const_cast<Bytef*>(bytes.data());
+      available = bytes.size();
+    } else {
+      zlib_stream_->next_in = input.data();
+      available = input.size();
+    }
+    zlib_stream_->avail_in = available;
+    zlib_stream_->next_out = reinterpret_cast<Bytef*>(output_buffer->data());
+    zlib_stream_->avail_out = output_buffer_size;
+    const int result = inflate(zlib_stream_.get(), Z_NO_FLUSH);
+    zlib_stream_->next_in = nullptr;
+    if (result != Z_OK && result != Z_STREAM_END) {
+      if (!decoder_->retry_raw() || !InsertZlibHeader()) {
+        return base::unexpected(ERR_CONTENT_DECODING_FAILED);
       }
-      case STATE_GZIP_HEADER: {
-        DCHECK_NE(SourceStreamType::kDeflate, type());
-
-        const size_t kGzipFooterBytes = 8;
-        size_t header_end = 0u;
-        GZipHeader::Status status =
-            gzip_header_.ReadMore(input_data, header_end);
-        if (status == GZipHeader::INCOMPLETE_HEADER) {
-          input_data = input_data.subspan(input_data.size());
-        } else if (status == GZipHeader::COMPLETE_HEADER) {
-          // If there is a valid header, there should also be a valid footer.
-          gzip_footer_bytes_left_ = kGzipFooterBytes;
-          input_data = input_data.subspan(header_end);
-          input_state_ = STATE_COMPRESSED_BODY;
-        } else if (status == GZipHeader::INVALID_HEADER) {
-          return base::unexpected(ERR_CONTENT_DECODING_FAILED);
-        }
-        break;
-      }
-      case STATE_SNIFFING_DEFLATE_HEADER: {
-        DCHECK_EQ(SourceStreamType::kDeflate, type());
-
-        zlib_stream_.get()->next_in =
-            reinterpret_cast<Bytef*>(input_data.data());
-        zlib_stream_.get()->avail_in = input_data.size();
-        zlib_stream_.get()->next_out =
-            reinterpret_cast<Bytef*>(output_buffer->data());
-        zlib_stream_.get()->avail_out = output_buffer_size;
-
-        int ret = inflate(zlib_stream_.get(), Z_NO_FLUSH);
-
-        // On error, try adding a zlib header and replaying the response. Note
-        // that data just received doesn't have to be replayed, since it hasn't
-        // been removed from input_data yet, only data from previous FilterData
-        // calls needs to be replayed.
-        if (ret != Z_STREAM_END && ret != Z_OK) {
-          if (!InsertZlibHeader())
-            return base::unexpected(ERR_CONTENT_DECODING_FAILED);
-
-          input_state_ = STATE_REPLAY_DATA;
-          // |replay_state_| should still have its initial value.
-          DCHECK_EQ(STATE_COMPRESSED_BODY, replay_state_);
-          break;
-        }
-
-        size_t bytes_used = input_data.size() - zlib_stream_.get()->avail_in;
-        bytes_out = output_buffer_size - zlib_stream_.get()->avail_out;
-        // If any bytes are output, enough total bytes have been received, or at
-        // the end of the stream, assume the response had a valid Zlib header.
-        if (bytes_out > 0 ||
-            bytes_used + replay_data_.size() >= kMaxZlibHeaderSniffBytes ||
-            ret == Z_STREAM_END) {
-          replay_data_.clear();
-          if (ret == Z_STREAM_END) {
-            input_state_ = STATE_GZIP_FOOTER;
-          } else {
-            input_state_ = STATE_COMPRESSED_BODY;
-          }
-        } else {
-          replay_data_.insert(replay_data_.end(), input_data.begin(),
-                              input_data.begin() + bytes_used);
-        }
-
-        input_data = input_data.subspan(bytes_used);
-        break;
-      }
-      case STATE_REPLAY_DATA: {
-        DCHECK_EQ(SourceStreamType::kDeflate, type());
-
-        if (replay_data_.empty()) {
-          input_state_ = replay_state_;
-          break;
-        }
-
-        // Call FilterData recursively, after updating |input_state_|, with
-        // |replay_data_|. This recursive call makes handling data from
-        // |replay_data_| and |input_buffer| much simpler than the alternative
-        // operations, though it's not pretty.
-        input_state_ = replay_state_;
-        size_t bytes_used;
-        scoped_refptr<IOBuffer> replay_buffer =
-            base::MakeRefCounted<WrappedIOBuffer>(replay_data_);
-        base::expected<size_t, Error> result =
-            FilterData(output_buffer, output_buffer_size, replay_buffer.get(),
-                       replay_data_.size(), &bytes_used, upstream_end_reached);
-        replay_data_.erase(replay_data_.begin(),
-                           replay_data_.begin() + bytes_used);
-        // Back up resulting state, and return state to STATE_REPLAY_DATA.
-        replay_state_ = input_state_;
-        input_state_ = STATE_REPLAY_DATA;
-
-        // Could continue consuming data in the success case, but simplest not
-        // to.
-        if (!result.has_value() || result.value() != 0)
-          return result;
-        break;
-      }
-      case STATE_COMPRESSED_BODY: {
-        DCHECK(!state_compressed_entered);
-
-        state_compressed_entered = true;
-        zlib_stream_.get()->next_in =
-            reinterpret_cast<Bytef*>(input_data.data());
-        zlib_stream_.get()->avail_in = input_data.size();
-        zlib_stream_.get()->next_out =
-            reinterpret_cast<Bytef*>(output_buffer->data());
-        zlib_stream_.get()->avail_out = output_buffer_size;
-
-        int ret = inflate(zlib_stream_.get(), Z_NO_FLUSH);
-        if (ret != Z_STREAM_END && ret != Z_OK)
-          return base::unexpected(ERR_CONTENT_DECODING_FAILED);
-
-        size_t bytes_used = input_data.size() - zlib_stream_.get()->avail_in;
-        bytes_out = output_buffer_size - zlib_stream_.get()->avail_out;
-        input_data = input_data.subspan(bytes_used);
-        if (ret == Z_STREAM_END)
-          input_state_ = STATE_GZIP_FOOTER;
-        // zlib has written as much data to |output_buffer| as it could.
-        // There might still be some unconsumed data in |input_buffer| if there
-        // is no space in |output_buffer|.
-        break;
-      }
-      case STATE_GZIP_FOOTER: {
-        size_t to_read = std::min(gzip_footer_bytes_left_, input_data.size());
-        gzip_footer_bytes_left_ -= to_read;
-        input_data = input_data.subspan(to_read);
-        if (gzip_footer_bytes_left_ == 0)
-          input_state_ = STATE_IGNORING_EXTRA_BYTES;
-        break;
-      }
-      case STATE_IGNORING_EXTRA_BYTES: {
-        input_data = input_data.subspan(input_data.size());
-        break;
-      }
+      continue;
+    }
+    const size_t used = available - zlib_stream_->avail_in;
+    produced = output_buffer_size - zlib_stream_->avail_out;
+    decoder_->inflated(base::SpanToRustSlice(input), used, produced,
+                       result == Z_STREAM_END);
+    if (!replay) {
+      input = input.subspan(used);
+    } else if (produced != 0) {
+      return produced;
+    }
+    // Never overwrite partial output. A completed stream may still consume
+    // its footer without producing additional bytes.
+    if (produced != 0 && result != Z_STREAM_END) {
+      break;
     }
   }
-  *consumed_bytes = input_buffer_size - input_data.size();
-  return bytes_out;
+  *consumed_bytes = input_buffer_size - input.size();
+  return produced;
 }
 
 bool GzipSourceStream::InsertZlibHeader() {

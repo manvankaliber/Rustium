@@ -6,8 +6,6 @@
 
 #include <stdint.h>
 
-#include <algorithm>
-#include <ostream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,9 +17,9 @@
 #include "base/functional/callback.h"
 #include "base/logging.h"
 #include "base/memory/scoped_refptr.h"
-#include "base/notreached.h"
 #include "net/base/io_buffer.h"
 #include "net/base/net_errors.h"
+#include "net/websockets/websocket_compression.rs.h"
 #include "net/websockets/websocket_deflate_parameters.h"
 #include "net/websockets/websocket_deflate_predictor.h"
 #include "net/websockets/websocket_deflater.h"
@@ -30,8 +28,51 @@
 #include "net/websockets/websocket_stream.h"
 
 namespace net {
-class NetLogWithSource;
+namespace {
 
+namespace compression = websocket_compression;
+using compression::InputAction;
+using compression::Prediction;
+using compression::ReadAction;
+using compression::WriteAction;
+
+static_assert(static_cast<int>(Prediction::Deflate) ==
+              WebSocketDeflatePredictor::DEFLATE);
+static_assert(static_cast<int>(Prediction::Original) ==
+              WebSocketDeflatePredictor::DO_NOT_DEFLATE);
+static_assert(static_cast<int>(Prediction::Trial) ==
+              WebSocketDeflatePredictor::TRY_DEFLATE);
+
+compression::Header Describe(const WebSocketFrameHeader& header) {
+  return {.payload_length = header.payload_length,
+          .opcode = header.opcode,
+          .final_bit = header.final,
+          .reserved1 = header.reserved1};
+}
+
+template <typename Codec>
+bool Feed(Codec& codec, const WebSocketFrame& frame, InputAction action) {
+  return (frame.payload.empty() || codec.AddBytes(frame.payload)) &&
+         (action != InputAction::Finish || codec.Finish());
+}
+
+std::unique_ptr<WebSocketFrame> MakeOutputFrame(
+    const WebSocketFrameHeader& source,
+    const compression::Header& header,
+    scoped_refptr<IOBufferWithSize> data,
+    std::vector<scoped_refptr<IOBufferWithSize>>& outputs) {
+  auto frame = std::make_unique<WebSocketFrame>(header.opcode);
+  frame->header.CopyFrom(source);
+  frame->header.opcode = header.opcode;
+  frame->header.final = header.final_bit;
+  frame->header.reserved1 = header.reserved1;
+  frame->header.payload_length = header.payload_length;
+  frame->payload = data->span();
+  outputs.push_back(std::move(data));
+  return frame;
+}
+
+}  // namespace
 
 WebSocketDeflateStream::WebSocketDeflateStream(
     std::unique_ptr<WebSocketStream> stream,
@@ -40,6 +81,8 @@ WebSocketDeflateStream::WebSocketDeflateStream(
     : stream_(std::move(stream)),
       deflater_(params.client_context_take_over_mode()),
       inflater_(kChunkSize, kChunkSize),
+      compression_(std::make_unique<compression::CompressionState>(
+          compression::new_compression_state(kChunkSize))),
       predictor_(std::move(predictor)) {
   DCHECK(stream_);
   DCHECK(params.IsValidAsResponse());
@@ -68,10 +111,12 @@ int WebSocketDeflateStream::WriteFrames(
     CompletionOnceCallback callback) {
   deflater_outputs_.clear();
   int result = Deflate(frames);
-  if (result != OK)
+  if (result != OK) {
     return result;
-  if (frames->empty())
+  }
+  if (frames->empty()) {
     return OK;
+  }
   return stream_->WriteFrames(frames, std::move(callback));
 }
 
@@ -103,172 +148,77 @@ void WebSocketDeflateStream::OnReadComplete(
   }
 
   int r = InflateAndReadIfNecessary(frames);
-  if (r != ERR_IO_PENDING)
+  if (r != ERR_IO_PENDING) {
     std::move(read_callback_).Run(r);
+  }
 }
 
 int WebSocketDeflateStream::Deflate(
     std::vector<std::unique_ptr<WebSocketFrame>>* frames) {
-  std::vector<std::unique_ptr<WebSocketFrame>> frames_to_write;
-  // Store frames of the currently processed message if writing_state_ equals to
-  // WRITING_POSSIBLY_COMPRESSED_MESSAGE.
-  std::vector<std::unique_ptr<WebSocketFrame>> frames_of_message;
+  std::vector<std::unique_ptr<WebSocketFrame>> output;
   for (size_t i = 0; i < frames->size(); ++i) {
-    DCHECK(!(*frames)[i]->header.reserved1);
-    if (!WebSocketFrameHeader::IsKnownDataOpCode((*frames)[i]->header.opcode)) {
-      frames_to_write.push_back(std::move((*frames)[i]));
+    auto& frame = (*frames)[i];
+    const auto header = Describe(frame->header);
+    const bool last = i + 1 == frames->size();
+    auto action = compression::write_input(*compression_, header, i, last,
+                                           Prediction::Unknown);
+    if (action == InputAction::Predict) {
+      const auto prediction =
+          static_cast<Prediction>(predictor_->Predict(*frames, i));
+      action =
+          compression::write_input(*compression_, header, i, last, prediction);
+    }
+    if (action == InputAction::ProtocolError) {
+      return ERR_WS_PROTOCOL_ERROR;
+    }
+    if (action == InputAction::Pass) {
+      output.push_back(std::move(frame));
       continue;
     }
-    if (writing_state_ == NOT_WRITING)
-      OnMessageStart(*frames, i);
-
-    std::unique_ptr<WebSocketFrame> frame(std::move((*frames)[i]));
     predictor_->RecordInputDataFrame(frame.get());
-
-    if (writing_state_ == WRITING_UNCOMPRESSED_MESSAGE) {
-      if (frame->header.final)
-        writing_state_ = NOT_WRITING;
+    if (action == InputAction::Original) {
       predictor_->RecordWrittenDataFrame(frame.get());
-      frames_to_write.push_back(std::move(frame));
-      current_writing_opcode_ = WebSocketFrameHeader::kOpCodeContinuation;
-    } else {
-      if (!frame->payload.empty() && !deflater_.AddBytes(frame->payload)) {
-        DVLOG(1) << "WebSocket protocol error. "
-                 << "deflater_.AddBytes() returns an error.";
-        return ERR_WS_PROTOCOL_ERROR;
-      }
-      if (frame->header.final && !deflater_.Finish()) {
-        DVLOG(1) << "WebSocket protocol error. "
-                 << "deflater_.Finish() returns an error.";
-        return ERR_WS_PROTOCOL_ERROR;
-      }
+      output.push_back(std::move(frame));
+      continue;
+    }
+    if (!Feed(deflater_, *frame, action)) {
+      return ERR_WS_PROTOCOL_ERROR;
+    }
 
-      if (writing_state_ == WRITING_COMPRESSED_MESSAGE) {
-        if (deflater_.CurrentOutputSize() >= kChunkSize ||
-            frame->header.final) {
-          int result = AppendCompressedFrame(frame->header, &frames_to_write);
-          if (result != OK)
-            return result;
-        }
-        if (frame->header.final)
-          writing_state_ = NOT_WRITING;
+    const auto step = compression::write_output(
+        *compression_, header.final_bit, i, deflater_.CurrentOutputSize());
+    if (step.action == WriteAction::Hold) {
+      continue;
+    }
+    if (step.action == WriteAction::Drop) {
+      frame.reset();
+      continue;
+    }
+    auto data =
+        deflater_.GetOutput(static_cast<size_t>(step.header.payload_length));
+    if (!data) {
+      return ERR_WS_PROTOCOL_ERROR;
+    }
+    if (step.action == WriteAction::Emit) {
+      auto compressed =
+          MakeOutputFrame((*frames)[step.first_frame]->header, step.header,
+                          std::move(data), deflater_outputs_);
+      predictor_->RecordWrittenDataFrame(compressed.get());
+      output.push_back(std::move(compressed));
+    }
+    // Original trial frames stayed in the input vector. Any intervening
+    // control frames have already been moved to the output.
+    for (size_t j = step.first_frame; j <= i; ++j) {
+      auto& original = (*frames)[j];
+      if (step.action == WriteAction::EmitOriginals && original) {
+        predictor_->RecordWrittenDataFrame(original.get());
+        output.push_back(std::move(original));
       } else {
-        DCHECK_EQ(WRITING_POSSIBLY_COMPRESSED_MESSAGE, writing_state_);
-        bool final = frame->header.final;
-        frames_of_message.push_back(std::move(frame));
-        if (final) {
-          int result = AppendPossiblyCompressedMessage(&frames_of_message,
-                                                       &frames_to_write);
-          if (result != OK)
-            return result;
-          frames_of_message.clear();
-          writing_state_ = NOT_WRITING;
-        }
+        original.reset();
       }
     }
   }
-  DCHECK_NE(WRITING_POSSIBLY_COMPRESSED_MESSAGE, writing_state_);
-  frames->swap(frames_to_write);
-  return OK;
-}
-
-void WebSocketDeflateStream::OnMessageStart(
-    const std::vector<std::unique_ptr<WebSocketFrame>>& frames,
-    size_t index) {
-  WebSocketFrame* frame = frames[index].get();
-  current_writing_opcode_ = frame->header.opcode;
-  DCHECK(current_writing_opcode_ == WebSocketFrameHeader::kOpCodeText ||
-         current_writing_opcode_ == WebSocketFrameHeader::kOpCodeBinary);
-  WebSocketDeflatePredictor::Result prediction =
-      predictor_->Predict(frames, index);
-
-  switch (prediction) {
-    case WebSocketDeflatePredictor::DEFLATE:
-      writing_state_ = WRITING_COMPRESSED_MESSAGE;
-      return;
-    case WebSocketDeflatePredictor::DO_NOT_DEFLATE:
-      writing_state_ = WRITING_UNCOMPRESSED_MESSAGE;
-      return;
-    case WebSocketDeflatePredictor::TRY_DEFLATE:
-      writing_state_ = WRITING_POSSIBLY_COMPRESSED_MESSAGE;
-      return;
-  }
-  NOTREACHED();
-}
-
-int WebSocketDeflateStream::AppendCompressedFrame(
-    const WebSocketFrameHeader& header,
-    std::vector<std::unique_ptr<WebSocketFrame>>* frames_to_write) {
-  const WebSocketFrameHeader::OpCode opcode = current_writing_opcode_;
-  scoped_refptr<IOBufferWithSize> compressed_payload =
-      deflater_.GetOutput(deflater_.CurrentOutputSize());
-  if (!compressed_payload.get()) {
-    DVLOG(1) << "WebSocket protocol error. "
-             << "deflater_.GetOutput() returns an error.";
-    return ERR_WS_PROTOCOL_ERROR;
-  }
-  deflater_outputs_.push_back(compressed_payload);
-  auto compressed = std::make_unique<WebSocketFrame>(opcode);
-  compressed->header.CopyFrom(header);
-  compressed->header.opcode = opcode;
-  compressed->header.final = header.final;
-  compressed->header.reserved1 =
-      (opcode != WebSocketFrameHeader::kOpCodeContinuation);
-  compressed->payload = compressed_payload->span();
-  compressed->header.payload_length = compressed_payload->size();
-
-  current_writing_opcode_ = WebSocketFrameHeader::kOpCodeContinuation;
-  predictor_->RecordWrittenDataFrame(compressed.get());
-  frames_to_write->push_back(std::move(compressed));
-  return OK;
-}
-
-int WebSocketDeflateStream::AppendPossiblyCompressedMessage(
-    std::vector<std::unique_ptr<WebSocketFrame>>* frames,
-    std::vector<std::unique_ptr<WebSocketFrame>>* frames_to_write) {
-  DCHECK(!frames->empty());
-
-  const WebSocketFrameHeader::OpCode opcode = current_writing_opcode_;
-  scoped_refptr<IOBufferWithSize> compressed_payload =
-      deflater_.GetOutput(deflater_.CurrentOutputSize());
-  if (!compressed_payload.get()) {
-    DVLOG(1) << "WebSocket protocol error. "
-             << "deflater_.GetOutput() returns an error.";
-    return ERR_WS_PROTOCOL_ERROR;
-  }
-  deflater_outputs_.push_back(compressed_payload);
-
-  uint64_t original_payload_length = 0;
-  for (size_t i = 0; i < frames->size(); ++i) {
-    WebSocketFrame* frame = (*frames)[i].get();
-    // Asserts checking that frames represent one whole data message.
-    DCHECK(WebSocketFrameHeader::IsKnownDataOpCode(frame->header.opcode));
-    DCHECK_EQ(i == 0,
-              WebSocketFrameHeader::kOpCodeContinuation !=
-              frame->header.opcode);
-    DCHECK_EQ(i == frames->size() - 1, frame->header.final);
-    original_payload_length += frame->header.payload_length;
-  }
-  if (original_payload_length <=
-      static_cast<uint64_t>(compressed_payload->size())) {
-    // Compression is not effective. Use the original frames.
-    for (auto& frame : *frames) {
-      predictor_->RecordWrittenDataFrame(frame.get());
-      frames_to_write->push_back(std::move(frame));
-    }
-    frames->clear();
-    return OK;
-  }
-  auto compressed = std::make_unique<WebSocketFrame>(opcode);
-  compressed->header.CopyFrom((*frames)[0]->header);
-  compressed->header.opcode = opcode;
-  compressed->header.final = true;
-  compressed->header.reserved1 = true;
-  compressed->payload = compressed_payload->span();
-  compressed->header.payload_length = compressed_payload->size();
-
-  predictor_->RecordWrittenDataFrame(compressed.get());
-  frames_to_write->push_back(std::move(compressed));
+  frames->swap(output);
   return OK;
 }
 
@@ -279,118 +229,64 @@ int WebSocketDeflateStream::Inflate(
   }
   frames->clear();
 
-  std::vector<std::unique_ptr<WebSocketFrame>> frames_to_output;
-  size_t total_inflated_bytes = 0;
+  size_t batch_bytes = 0;
   while (inflating_frame_ || !pending_input_frames_.empty()) {
-    std::unique_ptr<WebSocketFrame> frame;
-    if (inflating_frame_) {
-      // Resume emitting the output of a frame from a previous call. Its
-      // payload has already been passed to `inflater_`.
-      frame = std::move(inflating_frame_);
-      CHECK_EQ(reading_state_, READING_COMPRESSED_MESSAGE);
-    } else {
+    auto frame = std::move(inflating_frame_);
+    if (!frame) {
       frame = std::move(pending_input_frames_.front());
       pending_input_frames_.pop_front();
       DVLOG(3) << "Input frame: opcode=" << frame->header.opcode
                << " final=" << frame->header.final
                << " reserved1=" << frame->header.reserved1
                << " payload_length=" << frame->header.payload_length;
-
-      if (!WebSocketFrameHeader::IsKnownDataOpCode(frame->header.opcode)) {
-        frames_to_output.push_back(std::move(frame));
+      const auto action =
+          compression::read_input(*compression_, Describe(frame->header));
+      if (action == InputAction::Pass) {
+        frames->push_back(std::move(frame));
         continue;
       }
-
-      if (reading_state_ == NOT_READING) {
-        if (frame->header.reserved1) {
-          reading_state_ = READING_COMPRESSED_MESSAGE;
-        } else {
-          reading_state_ = READING_UNCOMPRESSED_MESSAGE;
-        }
-        current_reading_opcode_ = frame->header.opcode;
-      } else {
-        if (frame->header.reserved1) {
-          DVLOG(1) << "WebSocket protocol error. "
-                   << "Receiving a non-first frame with RSV1 flag set.";
-          return ERR_WS_PROTOCOL_ERROR;
-        }
-      }
-
-      if (reading_state_ == READING_UNCOMPRESSED_MESSAGE) {
-        if (frame->header.final) {
-          reading_state_ = NOT_READING;
-        }
-        current_reading_opcode_ = WebSocketFrameHeader::kOpCodeContinuation;
-        frames_to_output.push_back(std::move(frame));
-        continue;
-      }
-
-      CHECK_EQ(reading_state_, READING_COMPRESSED_MESSAGE);
-      if (!frame->payload.empty() && !inflater_.AddBytes(frame->payload)) {
+      if (action == InputAction::ProtocolError) {
         DVLOG(1) << "WebSocket protocol error. "
-                 << "inflater_.AddBytes() returns an error.";
+                 << "Receiving a non-first frame with RSV1 flag set.";
         return ERR_WS_PROTOCOL_ERROR;
       }
-      if (frame->header.final) {
-        if (!inflater_.Finish()) {
-          DVLOG(1) << "WebSocket protocol error. "
-                   << "inflater_.Finish() returns an error.";
-          return ERR_WS_PROTOCOL_ERROR;
-        }
+      if (!Feed(inflater_, *frame, action)) {
+        return ERR_WS_PROTOCOL_ERROR;
       }
     }
 
-    while (inflater_.CurrentOutputSize() >= kChunkSize || frame->header.final) {
-      size_t size = std::min(kChunkSize, inflater_.CurrentOutputSize());
-      auto inflated =
-          std::make_unique<WebSocketFrame>(WebSocketFrameHeader::kOpCodeText);
-      scoped_refptr<IOBufferWithSize> data = inflater_.GetOutput(size);
-      inflater_outputs_.push_back(data);
-      bool is_final = !inflater_.CurrentOutputSize() && frame->header.final;
-      if (!data.get()) {
-        DVLOG(1) << "WebSocket protocol error. "
-                 << "inflater_.GetOutput() returns an error.";
-        return ERR_WS_PROTOCOL_ERROR;
+    scoped_refptr<IOBufferWithSize> data;
+    for (;;) {
+      const auto step = compression::read_output(
+          *compression_, frame->header.final, inflater_.CurrentOutputSize(),
+          data != nullptr, data ? data->span().size() : 0, batch_bytes);
+      if (data) {
+        DVLOG(3) << "Inflated frame: opcode=" << step.header.opcode
+                 << " final=" << step.header.final_bit
+                 << " reserved1=" << step.header.reserved1
+                 << " payload_length=" << step.header.payload_length;
+        frames->push_back(MakeOutputFrame(frame->header, step.header,
+                                          std::move(data), inflater_outputs_));
       }
-      total_inflated_bytes += data->size();
-      inflated->header.CopyFrom(frame->header);
-      inflated->header.opcode = current_reading_opcode_;
-      inflated->header.final = is_final;
-      inflated->header.reserved1 = false;
-      inflated->payload = data->span();
-      inflated->header.payload_length = data->size();
-      DVLOG(3) << "Inflated frame: opcode=" << inflated->header.opcode
-               << " final=" << inflated->header.final
-               << " reserved1=" << inflated->header.reserved1
-               << " payload_length=" << inflated->header.payload_length;
-      frames_to_output.push_back(std::move(inflated));
-      current_reading_opcode_ = WebSocketFrameHeader::kOpCodeContinuation;
-      if (is_final) {
+      if (step.action == ReadAction::Advance) {
         break;
       }
-      if (total_inflated_bytes + inflater_.CurrentOutputSize() >=
-          2 * kChunkSize) {
-        // The output buffer is full again, so `inflater_` still holds choked
-        // input from this frame. Return what has been emitted so far; the
-        // next ReadFrames() call resumes here without reading from `stream_`.
-        // This bounds the inflated data held in memory per ReadFrames() call
-        // and lets the caller's backpressure engage.
+      if (step.action == ReadAction::Suspend) {
+        // The codec owns any unconsumed input. Keep the header for the next
+        // read, which resumes here before touching the underlying stream.
         frame->payload = base::span<const uint8_t>();
         inflating_frame_ = std::move(frame);
-        frames->swap(frames_to_output);
         return OK;
       }
-    }
-    if (frame->header.final) {
-      reading_state_ = NOT_READING;
-    }
-    if (total_inflated_bytes >= 2 * kChunkSize &&
-        !pending_input_frames_.empty()) {
-      frames->swap(frames_to_output);
-      return OK;
+      if (step.action == ReadAction::Return) {
+        return OK;
+      }
+      data = inflater_.GetOutput(step.drain_size);
+      if (!data) {
+        return ERR_WS_PROTOCOL_ERROR;
+      }
     }
   }
-  frames->swap(frames_to_output);
   return frames->empty() ? ERR_IO_PENDING : OK;
 }
 
@@ -408,8 +304,9 @@ int WebSocketDeflateStream::InflateAndReadIfNecessary(
         frames,
         base::BindOnce(&WebSocketDeflateStream::OnReadComplete,
                        base::Unretained(this), base::Unretained(frames)));
-    if (result < 0)
+    if (result < 0) {
       break;
+    }
     CHECK_EQ(OK, result);
     CHECK(!frames->empty());
 

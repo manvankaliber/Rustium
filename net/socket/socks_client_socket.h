@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #include <memory>
-#include <vector>
+#include <optional>
 
 #include "base/gtest_prod_util.h"
 #include "base/memory/raw_ptr.h"
@@ -26,8 +26,15 @@
 #include "net/log/net_log_with_source.h"
 #include "net/socket/stream_socket.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace socks_handshake {
+struct Handshake;
+}  // namespace socks_handshake
+
+class IOBufferWithSize;
 
 // The SOCKS client socket implementation
 class NET_EXPORT_PRIVATE SOCKSClientSocket : public StreamSocket {
@@ -90,44 +97,26 @@ class NET_EXPORT_PRIVATE SOCKSClientSocket : public StreamSocket {
   FRIEND_TEST_ALL_PREFIXES(SOCKSClientSocketTest, SOCKS4AFailedDNS);
   FRIEND_TEST_ALL_PREFIXES(SOCKSClientSocketTest, SOCKS4AIfDomainInIPv6);
 
-  enum State {
-    STATE_RESOLVE_HOST,
-    STATE_RESOLVE_HOST_COMPLETE,
-    STATE_HANDSHAKE_WRITE,
-    STATE_HANDSHAKE_WRITE_COMPLETE,
-    STATE_HANDSHAKE_READ,
-    STATE_HANDSHAKE_READ_COMPLETE,
-    STATE_NONE,
-  };
-
   void DoCallback(int result);
   void OnIOComplete(int result);
   void OnReadWriteComplete(CompletionOnceCallback callback, int result);
 
-  int DoLoop(int last_io_result);
+  int DriveHandshake();
+  int DoHandshakeIO(bool read);
+  void CompleteHandshakeIO(int result);
+  void ResetHandshake();
   int DoResolveHost();
-  int DoResolveHostComplete(int result);
-  int DoHandshakeRead();
-  int DoHandshakeReadComplete(int result);
-  int DoHandshakeWrite();
-  int DoHandshakeWriteComplete(int result);
-
-  std::vector<uint8_t> BuildHandshakeWriteBuffer() const;
+  void CompleteResolveHost(int result);
 
   // Stores the underlying socket.
   std::unique_ptr<StreamSocket> transport_socket_;
 
-  State next_state_ = STATE_NONE;
-
   // Stores the callbacks to the layer above, called on completing Connect().
   CompletionOnceCallback user_callback_;
 
-  // This IOBuffer is used by the class to write the SOCKS client handshake.
-  scoped_refptr<DrainableIOBuffer> handshake_write_buf_;
-
-  // This IOBuffer is used by the class to read the SOCKS handshake data. This
-  // will be sized to exactly match the size of the expected handshake.
-  scoped_refptr<GrowableIOBuffer> handshake_read_buf_;
+  std::optional<rust::Box<socks_handshake::Handshake>> handshake_;
+  // Owns the bytes passed to the transport across asynchronous I/O.
+  scoped_refptr<IOBufferWithSize> handshake_buf_;
 
   // This becomes true when the SOCKS handshake has completed and the
   // overlying connection is free to communicate.

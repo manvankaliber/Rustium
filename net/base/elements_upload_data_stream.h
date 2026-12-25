@@ -42,6 +42,8 @@ class NET_EXPORT ElementsUploadDataStream : public UploadDataStream {
       std::unique_ptr<UploadElementReader> reader);
 
  private:
+  struct RustState;
+
   // UploadDataStream implementation.
   bool IsInMemory() const override;
   const std::vector<std::unique_ptr<UploadElementReader>>* GetElementReaders()
@@ -68,20 +70,13 @@ class NET_EXPORT ElementsUploadDataStream : public UploadDataStream {
   void OnReadElementCompleted(const scoped_refptr<DrainableIOBuffer>& buf,
                               int result);
 
-  // Processes result of UploadElementReader::Read(). If |result| indicates
-  // success, updates |buf|'s offset. Otherwise, sets |read_failed_| to true.
+  // Applies completed bytes to the buffer and records failures in the state.
   void ProcessReadResult(const scoped_refptr<DrainableIOBuffer>& buf,
                          int result);
 
   std::vector<std::unique_ptr<UploadElementReader>> element_readers_;
 
-  // Index of the current upload element (i.e. the element currently being
-  // read). The index is used as a cursor to iterate over elements in
-  // |upload_data_|.
-  size_t element_index_ = 0;
-
-  // Set to actual error if read fails, otherwise set to net::OK.
-  int read_error_ = OK;
+  std::unique_ptr<RustState> state_;
 
   base::WeakPtrFactory<ElementsUploadDataStream> weak_ptr_factory_{this};
 };

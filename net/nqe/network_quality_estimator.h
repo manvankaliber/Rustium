@@ -111,9 +111,8 @@ class NET_EXPORT_PRIVATE NetworkQualityEstimator
   // `params` contains the
   // configuration parameters relevant to network quality estimator. The caller
   // must guarantee that `net_log` outlives `this`.
-  NetworkQualityEstimator(
-      std::unique_ptr<NetworkQualityEstimatorParams> params,
-      NetLog* net_log);
+  NetworkQualityEstimator(std::unique_ptr<NetworkQualityEstimatorParams> params,
+                          NetLog* net_log);
 
   NetworkQualityEstimator(const NetworkQualityEstimator&) = delete;
   NetworkQualityEstimator& operator=(const NetworkQualityEstimator&) = delete;
@@ -258,7 +257,6 @@ class NET_EXPORT_PRIVATE NetworkQualityEstimator
                      nqe::internal::CachedNetworkQuality> read_prefs);
 
   const NetworkQualityEstimatorParams* params() { return params_.get(); }
-
 
   // Forces the effective connection type to be recomputed as `type`. Once
   // called, effective connection type would always be computed as `type`.
@@ -525,6 +523,12 @@ class NET_EXPORT_PRIVATE NetworkQualityEstimator
       const base::TimeDelta transport_rtt,
       const base::TimeDelta end_to_end_rtt) const;
 
+  // Reads recent RTT and falls back to observations of any age.
+  void GetRecentRTTWithFallback(nqe::internal::ObservationCategory category,
+                                base::TimeTicks start_time,
+                                base::TimeDelta* rtt,
+                                size_t* observation_count) const;
+
   // Returns true if the cached network quality estimate was successfully read.
   bool ReadCachedNetworkQualityEstimate();
 
@@ -540,22 +544,9 @@ class NET_EXPORT_PRIVATE NetworkQualityEstimator
   void ContinueGatherEstimatesForNextConnectionType(
       const nqe::internal::NetworkID& network_id);
 
-  // Updates the value of `cached_estimate_applied_` if `observation` is
-  // computed from a cached estimate. `buffer` is the observation buffer to
-  // which the cached estimate is being added to.
-  void MaybeUpdateCachedEstimateApplied(const Observation& observation,
-                                        ObservationBuffer* buffer);
-
-  // Returns true if `observation` should be added to the observation buffer.
-  bool ShouldAddObservation(const Observation& observation) const;
-
   // Returns true if the socket watcher can run the callback to notify the RTT
   // observations.
   bool ShouldSocketWatcherNotifyRTT(base::TimeTicks now);
-
-  // When RTT counts are low, it may be impossible to predict accurate ECT. In
-  // that case, we just give the highest value.
-  void AdjustHttpRttBasedOnRTTCounts(base::TimeDelta* http_rtt) const;
 
   // Clamps the throughput estimate based on the current effective connection
   // type.
@@ -655,7 +646,6 @@ class NET_EXPORT_PRIVATE NetworkQualityEstimator
   base::TimeTicks last_socket_watcher_rtt_notification_;
 
   std::optional<base::TimeTicks> last_signal_strength_check_timestamp_;
-
 
   bool force_report_wifi_as_slow_2g_for_testing_ = false;
 

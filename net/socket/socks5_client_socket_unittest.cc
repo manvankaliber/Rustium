@@ -10,7 +10,10 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include "base/containers/span.h"
 #include "base/memory/ptr_util.h"
@@ -21,6 +24,7 @@
 #include "net/base/address_list.h"
 #include "net/base/test_completion_callback.h"
 #include "net/base/winsock_init.h"
+#include "net/log/net_log_entry.h"
 #include "net/log/net_log_event_type.h"
 #include "net/log/test_net_log.h"
 #include "net/log/test_net_log_util.h"
@@ -229,6 +233,91 @@ TEST_F(SOCKS5ClientSocketTest, LargeHostNameFails) {
   TestCompletionCallback callback;
   int rv = user_sock_->Connect(callback.callback());
   EXPECT_THAT(rv, IsError(ERR_SOCKS_CONNECTION_FAILED));
+}
+
+TEST_F(SOCKS5ClientSocketTest, MalformedRepliesLogOffendingByte) {
+  using namespace std::string_view_literals;
+
+  const struct {
+    std::string_view greeting;
+    std::string_view reply_prefix;
+    NetLogEventType event;
+    std::string_view param;
+    int value;
+  } kCases[] = {
+      {"\x04\xff"sv, {}, NetLogEventType::SOCKS_UNEXPECTED_VERSION,
+       "version", 4},
+      {"\x05\xff"sv, {}, NetLogEventType::SOCKS_UNEXPECTED_AUTH, "method", 255},
+      {kSOCKS5GreetResponse, "\x05\x02\x01\xff\x00"sv,
+       NetLogEventType::SOCKS_UNEXPECTED_VERSION, "version", 5},
+      {kSOCKS5GreetResponse, "\x05\x02\x00\xff\x00"sv,
+       NetLogEventType::SOCKS_SERVER_ERROR, "error_code", 2},
+      {kSOCKS5GreetResponse, "\x05\x00\x00\xff\x00"sv,
+       NetLogEventType::SOCKS_UNKNOWN_ADDRESS_TYPE, "address_type", 255},
+  };
+
+  for (const auto& test : kCases) {
+    SCOPED_TRACE(test.param);
+    const MockWrite writes[] = {MockWrite(SYNCHRONOUS, kSOCKS5GreetRequest),
+                               MockWrite(SYNCHRONOUS, kSOCKS5OkRequest)};
+    std::vector<MockRead> reads = {MockRead(SYNCHRONOUS, test.greeting)};
+    const bool expect_connect_request = !test.reply_prefix.empty();
+    if (expect_connect_request) {
+      reads.emplace_back(SYNCHRONOUS, test.reply_prefix);
+    }
+    reads.emplace_back(SYNCHRONOUS, ERR_UNEXPECTED);
+
+    net_log_observer_.Clear();
+    user_sock_ = BuildMockSocket(
+        reads, base::span(writes).first(expect_connect_request ? 2u : 1u),
+        kSOCKS5TestHost, kSOCKS5TestPort, NetLog::Get());
+
+    EXPECT_THAT(user_sock_->Connect(callback_.callback()),
+                IsError(ERR_SOCKS_CONNECTION_FAILED));
+    EXPECT_FALSE(user_sock_->IsConnected());
+    EXPECT_FALSE(data_->AllReadDataConsumed());
+    EXPECT_TRUE(data_->AllWriteDataConsumed());
+
+    const auto events = net_log_observer_.GetEntriesWithType(test.event);
+    ASSERT_EQ(1u, events.size());
+    EXPECT_EQ(test.value, GetIntegerValueFromParams(events[0], test.param));
+    tcp_sock_ = nullptr;
+    user_sock_.reset();
+  }
+}
+
+TEST_F(SOCKS5ClientSocketTest, ReplyLeavesTunnelPayloadUnread) {
+  using namespace std::string_view_literals;
+
+  // The proxy bound endpoint can be IPv4, IPv6, or a domain name.
+  const std::string_view kReplies[] = {
+      kSOCKS5OkResponse,
+      "\x05\x00\x00\x04"
+      "\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"
+      "\x00\x50"sv,
+      "\x05\x00\x00\x03\x03"
+      "abc\x00\x50"sv,
+  };
+
+  constexpr std::string_view kPayload = "tunnel payload";
+  for (const auto reply : kReplies) {
+    std::string reply_and_payload(reply);
+    reply_and_payload.append(kPayload);
+    const MockWrite writes[] = {MockWrite(SYNCHRONOUS, kSOCKS5GreetRequest),
+                               MockWrite(SYNCHRONOUS, kSOCKS5OkRequest)};
+    const MockRead reads[] = {MockRead(SYNCHRONOUS, kSOCKS5GreetResponse),
+                             MockRead(SYNCHRONOUS, reply_and_payload)};
+    user_sock_ = BuildMockSocket(reads, writes, kSOCKS5TestHost,
+                                 kSOCKS5TestPort, nullptr);
+
+    ASSERT_THAT(user_sock_->Connect(callback_.callback()), IsOk());
+    auto buffer = base::MakeRefCounted<IOBufferWithSize>(kPayload.size());
+    ASSERT_EQ(buffer->size(), user_sock_->Read(buffer.get(), buffer->size(),
+                                              callback_.callback()));
+    EXPECT_EQ(kPayload, base::as_string_view(buffer->span()));
+    tcp_sock_ = nullptr;
+    user_sock_.reset();
+  }
 }
 
 TEST_F(SOCKS5ClientSocketTest, PartialReadWrites) {

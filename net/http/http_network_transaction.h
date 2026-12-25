@@ -52,6 +52,10 @@ class ProxyInfo;
 class SSLPrivateKey;
 struct HttpRequestInfo;
 
+namespace transaction_policy {
+enum class RetryReason : uint8_t;
+}  // namespace transaction_policy
+
 class NET_EXPORT_PRIVATE HttpNetworkTransaction
     : public HttpTransaction,
       public HttpStreamRequest::Delegate {
@@ -305,44 +309,15 @@ class NET_EXPORT_PRIVATE HttpNetworkTransaction
   // ever seen the request.
   bool HasReceivedResponse() const;
 
-  // Called when the socket is unexpectedly closed.  Returns true if the request
-  // should be resent in case of a socket reuse/close race.
-  bool ShouldResendRequest() const;
-
-  // Returns true if there have already been |kMaxRetryAttempts| retries for
-  // HTTP2 or QUIC network errors, and no further retries should be attempted.
-  bool HasExceededMaxRetries() const;
-
   // Increments the number of restarts and returns true if the restart may
   // proceed.
   bool CheckMaxRestarts();
 
-  // These values are persisted to logs. Entries should not be renumbered and
-  // numeric values should never be reused.
-  enum class RetryReason {
-    kHttpRequestTimeout = 0,
-    kHttpMisdirectedRequest = 1,
-    kHttp11Required = 2,
-    kSslClientAuthSignatureFailed = 3,
-    kConnectionReset = 4,
-    kConnectionClosed = 5,
-    kConnectionAborted = 6,
-    kSocketNotConnected = 7,
-    kEmptyResponse = 8,
-    kEarlyDataRejected = 9,
-    kWrongVersionOnEarlyData = 10,
-    kHttp2PingFailed = 11,
-    kHttp2ServerRefusedStream = 12,
-    // Entries 13, 14, 15 are removed.
-    kQuicHandshakeFailed = 16,
-    kQuicGoawayRequestCanBeRetried = 17,
-    kQuicProtocolError = 18,
-    kMaxValue = kQuicProtocolError,
-  };
-  static std::optional<RetryReason> GetRetryReasonForIOError(int error);
+  using RetryReason = transaction_policy::RetryReason;
 
-  // Resets the connection and the request headers for resend.  Called when
-  // ShouldResendRequest() is true.
+  int RetryAfterConnectionError(int error, RetryReason retry_reason);
+
+  // Resets the connection and the request headers for resend.
   void ResetConnectionAndRequestForResend(RetryReason retry_reason);
 
   // Sets up the state machine to restart the transaction with auth.
@@ -584,8 +559,7 @@ class NET_EXPORT_PRIVATE HttpNetworkTransaction
   // Number of retries made for connection errors on reused sockets like
   // ERR_CONNECTION_RESET, ERR_CONNECTION_CLOSED, ERR_CONNECTION_ABORTED,
   // ERR_SOCKET_NOT_CONNECTED and ERR_EMPTY_RESPONSE.
-  // If this count reaches kMaxRetryAttemptsOnConnectionErrors, we crash via
-  // NOTREACHED() as it indicates a potential infinite retry loop.
+  // The retry policy bounds this count to prevent infinite retry loops.
   size_t retry_attempts_on_connection_errors_ = 0;
 
   // The initial connection error encountered by this transaction. Stored on the

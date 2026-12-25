@@ -8,7 +8,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "net/base/net_export.h"
 #include "net/server/web_socket.h"
@@ -65,13 +64,11 @@ class NET_EXPORT WebSocketEncoder final {
                    std::unique_ptr<WebSocketDeflater> deflater,
                    std::unique_ptr<WebSocketInflater> inflater);
 
-  std::vector<std::string> continuation_message_frames_;
-  bool is_current_message_compressed_ = false;
-
   bool Inflate(std::string* message);
   bool Deflate(std::string_view message, std::string* output);
 
-  Type type_;
+  struct Decoder;
+  std::unique_ptr<Decoder> decoder_;
   std::unique_ptr<WebSocketDeflater> deflater_;
   std::unique_ptr<WebSocketInflater> inflater_;
 };

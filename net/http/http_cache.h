@@ -14,6 +14,8 @@
 #ifndef NET_HTTP_HTTP_CACHE_H_
 #define NET_HTTP_HTTP_CACHE_H_
 
+#include <stdint.h>
+
 #include <list>
 #include <map>
 #include <memory>
@@ -75,6 +77,10 @@ class NetworkIsolationKey;
 class NoVarySearchCacheStorageFileOperations;
 struct HttpRequestInfo;
 
+namespace cache_entries {
+enum class WorkItemOperation : uint8_t;
+}  // namespace cache_entries
+
 class NET_EXPORT HttpCache : public HttpTransactionFactory {
  public:
   // The cache mode of operation.
@@ -117,7 +123,6 @@ class NET_EXPORT HttpCache : public HttpTransactionFactory {
         NetLog* net_log,
         base::OnceCallback<void(disk_cache::BackendResult)> callback) = 0;
 
-
     virtual std::optional<CacheType> GetCacheType() const;
 
     // Returns true via `callback` if existing cache files are found, indicating
@@ -156,7 +161,6 @@ class NET_EXPORT HttpCache : public HttpTransactionFactory {
     disk_cache::BackendResult CreateBackend(
         NetLog* net_log,
         base::OnceCallback<void(disk_cache::BackendResult)> callback) override;
-
 
     std::optional<CacheType> GetCacheType() const override;
     void HasExistingFileToLoad(
@@ -333,8 +337,9 @@ class NET_EXPORT HttpCache : public HttpTransactionFactory {
   }
 
   // Orchestrator for invalidation checks. This provides a fast-path bailout
-  // when no filters are active, decodes the URL from the cache key exactly once,
-  // and iterates over all active filters to see if any match the given entry.
+  // when no filters are active, decodes the URL from the cache key exactly
+  // once, and iterates over all active filters to see if any match the given
+  // entry.
   bool IsInvalidated(disk_cache::Entry* entry);
 
   // Updates the cache quota (max bytes) that backends should use.
@@ -436,13 +441,7 @@ class NET_EXPORT HttpCache : public HttpTransactionFactory {
   // Types --------------------------------------------------------------------
 
   // The type of operation represented by a work item.
-  enum WorkItemOperation {
-    WI_CREATE_BACKEND,
-    WI_OPEN_OR_CREATE_ENTRY,
-    WI_OPEN_ENTRY,
-    WI_CREATE_ENTRY,
-    WI_DOOM_ENTRY
-  };
+  using WorkItemOperation = cache_entries::WorkItemOperation;
 
   // Disk cache entry data indices.
   enum {
@@ -885,12 +884,6 @@ class NET_EXPORT HttpCache : public HttpTransactionFactory {
       NoVarySearchCacheStorage::LoadResult result);
 
   // Constants ----------------------------------------------------------------
-
-  // Used when generating and accessing keys if cache is split.
-  static const char kDoubleKeyPrefix[];
-  static const char kDoubleKeySeparator[];
-  static const char kSubframeDocumentResourcePrefix[];
-  static const char kCrossSiteMainFrameNavigationPrefix[];
 
   // Used for single-keyed entries if the cache is split.
   static const char kSingleKeyPrefix[];

@@ -5,7 +5,6 @@
 #ifndef NET_SOCKET_WEBSOCKET_TRANSPORT_CLIENT_SOCKET_POOL_H_
 #define NET_SOCKET_WEBSOCKET_TRANSPORT_CLIENT_SOCKET_POOL_H_
 
-#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -21,6 +20,7 @@
 #include "net/log/net_log_with_source.h"
 #include "net/socket/client_socket_pool.h"
 #include "net/socket/connect_job.h"
+#include "net/socket/native_owner_adapter.h"
 #include "net/socket/ssl_client_socket.h"
 
 namespace net {
@@ -159,7 +159,6 @@ class NET_EXPORT_PRIVATE WebSocketTransportClientSocketPool
         CompletionOnceCallback callback,
         const ProxyAuthCallback& proxy_auth_callback,
         const NetLogWithSource& net_log);
-    StalledRequest(StalledRequest&& other);
     ~StalledRequest();
 
     const GroupId group_id;
@@ -175,12 +174,10 @@ class NET_EXPORT_PRIVATE WebSocketTransportClientSocketPool
   typedef std::map<const ClientSocketHandle*,
                    std::unique_ptr<ConnectJobDelegate>>
       PendingConnectsMap;
-  // This is a list so that we can remove requests from the middle, and also
-  // so that iterators are not invalidated unless the corresponding request is
-  // removed.
-  typedef std::list<StalledRequest> StalledRequestQueue;
-  typedef std::map<const ClientSocketHandle*, StalledRequestQueue::iterator>
-      StalledRequestMap;
+  using StalledRequestQueue = RetainedRequestOwners<StalledRequest>;
+  // Index requests by handle for cancellation. The Rust queue owns FIFO order.
+  using StalledRequestMap =
+      std::map<const ClientSocketHandle*, StalledRequestQueue::Token>;
 
   // Tries to hand out the socket connected by |job|. |result| must be (async)
   // result of TransportConnectJob::Connect(). Returns true iff it has handed
@@ -204,6 +201,7 @@ class NET_EXPORT_PRIVATE WebSocketTransportClientSocketPool
   bool DeleteJob(ClientSocketHandle* handle);
   const ConnectJob* LookupConnectJob(const ClientSocketHandle* handle) const;
   void ActivateStalledRequest();
+  std::unique_ptr<StalledRequest> PopStalledRequest();
   bool DeleteStalledRequest(ClientSocketHandle* handle);
 
   std::set<ClientSocketHandleID> pending_callbacks_;

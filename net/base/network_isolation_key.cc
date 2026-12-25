@@ -4,18 +4,19 @@
 
 #include "net/base/network_isolation_key.h"
 
-#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 
 #include "base/check.h"
+#include "base/containers/span_rust.h"
 #include "base/no_destructor.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/strcat.h"
-#include "base/strings/string_number_conversions.h"
 #include "base/unguessable_token.h"
 #include "net/base/features.h"
 #include "net/base/network_isolation_partition.h"
+#include "net/base/network_isolation_policy.rs.h"
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "schemeful_site.h"
 #include "url/gurl.h"
@@ -24,15 +25,7 @@
 
 namespace net {
 
-namespace {
-
-std::string GetNetworkIsolationPartitionStringForCacheKey(
-    NetworkIsolationPartition network_isolation_partition) {
-  return base::NumberToString(
-      base::strict_cast<int32_t>(network_isolation_partition));
-}
-
-}  // namespace
+static_assert(static_cast<int32_t>(NetworkIsolationPartition::kGeneral) == 0);
 
 NetworkIsolationKey::NetworkIsolationKey(
     const SchemefulSite& top_frame_site,
@@ -102,17 +95,17 @@ NetworkIsolationKey NetworkIsolationKey::CreateWithNewFrameSite(
 }
 
 std::optional<std::string> NetworkIsolationKey::ToCacheKeyString() const {
-  if (IsTransient())
+  if (IsTransient()) {
     return std::nullopt;
+  }
 
-  std::string network_isolation_partition_string =
-      GetNetworkIsolationPartition() == NetworkIsolationPartition::kGeneral
-          ? ""
-          : " " + GetNetworkIsolationPartitionStringForCacheKey(
-                      GetNetworkIsolationPartition());
-  return base::StrCat({GetTopFrameSite()->Serialize(), " ",
-                       GetFrameSite()->Serialize(),
-                       network_isolation_partition_string});
+  const std::string top_frame_site = GetTopFrameSite()->Serialize();
+  const std::string frame_site = GetFrameSite()->Serialize();
+  const auto key = network_isolation_policy::format_cache_key(
+      base::SpanToRustSlice(base::as_byte_span(top_frame_site)),
+      base::SpanToRustSlice(base::as_byte_span(frame_site)),
+      static_cast<int32_t>(GetNetworkIsolationPartition()));
+  return std::string(reinterpret_cast<const char*>(key.data()), key.size());
 }
 
 std::string NetworkIsolationKey::ToDebugString() const {
@@ -150,16 +143,9 @@ bool NetworkIsolationKey::IsEmpty() const {
 }
 
 bool NetworkIsolationKey::IsOpaque() const {
-  if (GetTopFrameSite()->opaque()) {
-    return true;
-  }
-  if (GetFrameSite()->opaque()) {
-    return true;
-  }
-  if (GetNonce().has_value()) {
-    return true;
-  }
-  return false;
+  return network_isolation_policy::key_is_opaque(GetTopFrameSite()->opaque(),
+                                                 GetFrameSite()->opaque(),
+                                                 GetNonce().has_value());
 }
 
 NET_EXPORT std::ostream& operator<<(std::ostream& os,
@@ -190,12 +176,9 @@ NetworkIsolationKey::Data::Data(
       frame_site_(std::move(frame_site)),
       nonce_(std::move(nonce)),
       network_isolation_partition_(network_isolation_partition) {
-  if (is_empty()) {
-    CHECK(!frame_site_.has_value());
-    CHECK(!nonce_.has_value());
-  } else {
-    CHECK(frame_site_.has_value());
-  }
+  CHECK(network_isolation_policy::valid_isolation_key(
+      top_frame_site_.has_value(), frame_site_.has_value(),
+      nonce_.has_value()));
 }
 
 NetworkIsolationKey::Data::~Data() = default;

@@ -6,7 +6,6 @@
 #define NET_WEBSOCKETS_WEBSOCKET_CHUNK_ASSEMBLER_H_
 
 #include <memory>
-#include <vector>
 
 #include "base/types/expected.h"
 #include "net/base/net_errors.h"
@@ -28,19 +27,8 @@ class NET_EXPORT WebSocketChunkAssembler final {
       std::unique_ptr<WebSocketFrameChunk> chunk);
 
  private:
-  // Enum representing the current state of frame chunk assembly.
-  enum class AssemblyState {
-    kMessageFinished,    // Frame assembly complete, ready for next frame.
-    kInitialFrame,       // Processing the first chunk of a frame.
-    kContinuationFrame,  // Processing subsequent chunks of a data frame.
-    kControlFrame        // Buffering chunks of a control frame.
-  };
-
-  // Current state of the assembler
-  AssemblyState state_ = AssemblyState::kMessageFinished;
-
-  std::unique_ptr<WebSocketFrameHeader> current_frame_header_;
-  std::vector<char> chunk_buffer_;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace net

@@ -9,18 +9,18 @@
 #include <utility>
 
 #include "base/check_op.h"
-#include "base/containers/fixed_flat_map.h"
+#include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "base/functional/bind.h"
 #include "base/notreached.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/strcat.h"
-#include "base/strings/string_util.h"
 #include "base/trace_event/trace_event.h"
 #include "net/base/io_buffer.h"
 #include "net/base/net_errors.h"
 #include "net/base/trace_constants.h"
 #include "net/filter/brotli_source_stream.h"
-#include "net/filter/filter_source_stream.h"
+#include "net/filter/content_decoder.rs.h"
 #include "net/filter/gzip_source_stream.h"
 #include "net/filter/source_stream.h"
 #include "net/filter/source_stream_type.h"
@@ -31,11 +31,12 @@ namespace net {
 
 namespace {
 
-constexpr char kDeflate[] = "deflate";
-constexpr char kGZip[] = "gzip";
-constexpr char kXGZip[] = "x-gzip";
-constexpr char kBrotli[] = "br";
-constexpr char kZstd[] = "zstd";
+static_assert(static_cast<int>(SourceStreamType::kBrotli) == 0);
+static_assert(static_cast<int>(SourceStreamType::kDeflate) == 1);
+static_assert(static_cast<int>(SourceStreamType::kGzip) == 2);
+static_assert(static_cast<int>(SourceStreamType::kZstd) == 3);
+static_assert(static_cast<int>(SourceStreamType::kUnknown) == 4);
+static_assert(static_cast<int>(SourceStreamType::kNone) == 5);
 
 const size_t kBufferSize = 32 * 1024;
 
@@ -71,15 +72,17 @@ int FilterSourceStream::Read(IOBuffer* read_buffer,
   output_buffer_size_ = base::checked_cast<size_t>(read_buffer_size);
   int rv = DoLoop(OK);
 
-  if (rv == ERR_IO_PENDING)
+  if (rv == ERR_IO_PENDING) {
     callback_ = std::move(callback);
+  }
   return rv;
 }
 
 std::string FilterSourceStream::Description() const {
   std::string next_type_string = upstream_->Description();
-  if (next_type_string.empty())
+  if (next_type_string.empty()) {
     return GetTypeAsString();
+  }
   return base::StrCat({next_type_string, ",", GetTypeAsString()});
 }
 
@@ -89,48 +92,24 @@ bool FilterSourceStream::MayHaveMoreBytes() const {
 
 SourceStreamType FilterSourceStream::ParseEncodingType(
     std::string_view encoding) {
-  std::string lower_encoding = base::ToLowerASCII(encoding);
-  static constexpr auto kEncodingMap =
-      base::MakeFixedFlatMap<std::string_view, SourceStreamType>({
-          {"", SourceStreamType::kNone},
-          {kBrotli, SourceStreamType::kBrotli},
-          {kDeflate, SourceStreamType::kDeflate},
-          {kGZip, SourceStreamType::kGzip},
-          {kXGZip, SourceStreamType::kGzip},
-          {kZstd, SourceStreamType::kZstd},
-      });
-  auto encoding_type = kEncodingMap.find(lower_encoding);
-  if (encoding_type == kEncodingMap.end()) {
-    return SourceStreamType::kUnknown;
-  }
-  return encoding_type->second;
+  return static_cast<SourceStreamType>(content_decoder::encoding_type(
+      base::SpanToRustSlice(base::as_byte_span(encoding))));
 }
 
 // static
-std::vector<SourceStreamType> FilterSourceStream::GetContentEncodingTypes(const HttpResponseHeaders& headers) {
+std::vector<SourceStreamType> FilterSourceStream::GetContentEncodingTypes(
+    const HttpResponseHeaders& headers) {
   std::vector<SourceStreamType> types;
   size_t iter = 0;
   while (std::optional<std::string_view> type =
              headers.EnumerateHeader(&iter, "Content-Encoding")) {
-    SourceStreamType source_type = FilterSourceStream::ParseEncodingType(*type);
-    switch (source_type) {
-      case SourceStreamType::kBrotli:
-      case SourceStreamType::kDeflate:
-      case SourceStreamType::kGzip:
-      case SourceStreamType::kZstd:
-        types.push_back(source_type);
-        break;
-      case SourceStreamType::kNone:
-        // Identity encoding type. Returns an empty vector to pass through raw
-        // response body.
-        return std::vector<SourceStreamType>();
-      case SourceStreamType::kUnknown:
-        // Unknown encoding type. Returns an empty vector to pass through raw
-        // response body.
-        // Request will not be canceled; though
-        // it is expected that user will see malformed / garbage response.
-        return std::vector<SourceStreamType>();
+    const auto source_type = ParseEncodingType(*type);
+    if (source_type == SourceStreamType::kNone ||
+        source_type == SourceStreamType::kUnknown) {
+      // Preserve the entire raw response for identity or unknown encodings.
+      return {};
     }
+    types.push_back(source_type);
   }
   return types;
 }
@@ -215,8 +194,9 @@ int FilterSourceStream::DoReadDataComplete(int result) {
         base::MakeRefCounted<DrainableIOBuffer>(input_buffer_, result);
     next_state_ = STATE_FILTER_DATA;
   }
-  if (result <= OK)
+  if (result <= OK) {
     upstream_end_reached_ = true;
+  }
   return result;
 }
 
@@ -243,19 +223,22 @@ int FilterSourceStream::DoFilterData() {
     DCHECK_LE(consumed_bytes, base::checked_cast<size_t>(bytes_remaining));
   }
   // FilterData() is not allowed to return ERR_IO_PENDING.
-  if (!bytes_output.has_value())
+  if (!bytes_output.has_value()) {
     DCHECK_NE(ERR_IO_PENDING, bytes_output.error());
+  }
 
-  if (consumed_bytes > 0)
+  if (consumed_bytes > 0) {
     drainable_input_buffer_->DidConsume(consumed_bytes);
+  }
 
   // Received data or encountered an error.
   if (!bytes_output.has_value()) {
     CHECK_LT(bytes_output.error(), 0);
     return bytes_output.error();
   }
-  if (bytes_output.value() != 0)
+  if (bytes_output.value() != 0) {
     return base::checked_cast<int>(bytes_output.value());
+  }
 
   // If no data is returned, continue reading if |this| needs more input.
   if (NeedMoreData()) {
@@ -269,8 +252,9 @@ void FilterSourceStream::OnIOComplete(int result) {
   DCHECK_EQ(STATE_READ_DATA_COMPLETE, next_state_);
 
   int rv = DoLoop(result);
-  if (rv == ERR_IO_PENDING)
+  if (rv == ERR_IO_PENDING) {
     return;
+  }
 
   output_buffer_ = nullptr;
   output_buffer_size_ = 0;

@@ -4,52 +4,15 @@
 
 #include "net/url_request/redirect_info.h"
 
-#include <string_view>
-
-#include "base/containers/adapters.h"
-#include "base/containers/fixed_flat_map.h"
-#include "base/strings/string_split.h"
-#include "base/strings/string_util.h"
+#include "base/containers/span_rust.h"
+#include "net/url_request/redirect_policy.rs.h"
 #include "net/url_request/url_request_job.h"
 
 namespace net {
 
-namespace {
-
-std::string ComputeMethodForRedirect(const std::string& method,
-                                     int http_status_code) {
-  // For 303 redirects, all request methods except HEAD are converted to GET,
-  // as per the latest httpbis draft.  The draft also allows POST requests to
-  // be converted to GETs when following 301/302 redirects, for historical
-  // reasons. Most major browsers do this and so shall we.  Both RFC 2616 and
-  // the httpbis draft say to prompt the user to confirm the generation of new
-  // requests, other than GET and HEAD requests, but IE omits these prompts and
-  // so shall we.
-  // See: https://tools.ietf.org/html/rfc7231#section-6.4
-  if ((http_status_code == 303 && method != "HEAD") ||
-      ((http_status_code == 301 || http_status_code == 302) &&
-       method == "POST")) {
-    return "GET";
-  }
-  return method;
-}
-
-// A redirect response can contain a Referrer-Policy header
-// (https://w3c.github.io/webappsec-referrer-policy/). This function checks for
-// a Referrer-Policy header, and parses it if present. Returns the referrer
-// policy that should be used for the request.
-ReferrerPolicy ProcessReferrerPolicyHeaderOnRedirect(
-    ReferrerPolicy original_referrer_policy,
-    const std::optional<std::string>& referrer_policy_header) {
-  if (referrer_policy_header) {
-    return ReferrerPolicyFromHeader(referrer_policy_header.value())
-        .value_or(original_referrer_policy);
-  }
-
-  return original_referrer_policy;
-}
-
-}  // namespace
+static_assert(static_cast<int>(
+                  RedirectInfo::FirstPartyURLPolicy::UPDATE_URL_ON_REDIRECT) ==
+              1);
 
 RedirectInfo::RedirectInfo() = default;
 
@@ -82,13 +45,17 @@ RedirectInfo RedirectInfo::ComputeRedirectInfo(
   // The headers and request body are updated later using
   // RedirectUtil::UpdateHttpRequest for requests whose method
   // changed to GET.
+  const auto transition = redirect_policy::redirect_transition(
+      base::SpanToRustSlice(base::as_byte_span(original_method)),
+      http_status_code, original_url.is_valid(), original_url.has_ref(),
+      new_location.has_ref(), copy_fragment,
+      static_cast<int>(original_first_party_url_policy));
   redirect_info.new_method =
-      ComputeMethodForRedirect(original_method, http_status_code);
+      transition.rewrite_method_to_get ? "GET" : original_method;
 
   // Move the reference fragment of the old location to the new one if the
   // new one has none. This duplicates mozilla's behavior.
-  if (original_url.is_valid() && original_url.has_ref() &&
-      !new_location.has_ref() && copy_fragment) {
+  if (transition.copy_fragment) {
     GURL::Replacements replacements;
     // Reference the |ref| directly out of the original URL to avoid a
     // malloc.
@@ -103,8 +70,7 @@ RedirectInfo RedirectInfo::ComputeRedirectInfo(
       is_signed_exchange_fallback_redirect;
 
   // Update the first-party URL if appropriate.
-  if (original_first_party_url_policy ==
-      FirstPartyURLPolicy::UPDATE_URL_ON_REDIRECT) {
+  if (transition.update_site_for_cookies) {
     redirect_info.new_site_for_cookies =
         SiteForCookies::FromUrl(redirect_info.new_url);
   } else {
@@ -113,8 +79,11 @@ RedirectInfo RedirectInfo::ComputeRedirectInfo(
 
   // See 4.4. HTTP-redirect fetch
   // (https://fetch.spec.whatwg.org/#http-redirect-fetch), step 19.
-  redirect_info.new_referrer_policy = ProcessReferrerPolicyHeaderOnRedirect(
-      original_referrer_policy, referrer_policy_header);
+  redirect_info.new_referrer_policy =
+      (referrer_policy_header
+           ? ReferrerPolicyFromHeader(*referrer_policy_header)
+           : std::nullopt)
+          .value_or(original_referrer_policy);
 
   // Alter the referrer if redirecting cross-origin (especially HTTP->HTTPS).
   redirect_info.new_referrer =

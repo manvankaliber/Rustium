@@ -7,7 +7,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <vector>
 
 #include "base/containers/circular_deque.h"
 #include "base/containers/span.h"
@@ -26,11 +25,16 @@
 #include "net/socket/read_multiple_emulator.h"
 #include "net/socket/socket_tag.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
 
 class IOBuffer;
 class IPEndPoint;
+
+namespace delayed_datagram_socket {
+struct Pipeline;
+}  // namespace delayed_datagram_socket
 
 // A DatagramClientSocket wrapper that introduces socket-level network delay.
 // Wraps an existing DatagramClientSocket and adds configurable latency and
@@ -185,23 +189,6 @@ class NET_EXPORT DelayedDatagramSocket : public DatagramClientSocket {
   void UnregisterQuicConnectionClosePayload() override;
 
  private:
-  struct QueuedPacket {
-    QueuedPacket(std::vector<uint8_t> data,
-                 base::TimeTicks ready_at,
-                 DscpAndEcn tos);
-    QueuedPacket(QueuedPacket&&);
-    QueuedPacket& operator=(QueuedPacket&&);
-    ~QueuedPacket();
-
-    std::vector<uint8_t> data;
-    base::TimeTicks ready_at;
-    // ECN/TOS bits read from the inner socket for this specific packet,
-    // snapshotted at arrival time. Returned by GetLastTos() when this
-    // packet is delivered so QUIC's ECN/CC sees this packet's mark, not
-    // a later read-ahead packet's.
-    DscpAndEcn tos;
-  };
-
   // Constructed on Write().
   struct PendingSend {
     PendingSend();
@@ -212,13 +199,6 @@ class NET_EXPORT DelayedDatagramSocket : public DatagramClientSocket {
     scoped_refptr<IOBuffer> data;
     int data_len = 0;
     MutableNetworkTrafficAnnotationTag annotation;
-    // When this packet is scheduled to leave the inner socket. Only valid
-    // once the packet has been granted. Grant status is tracked by
-    // `next_send_to_grant_` (which counts the granted front-most packets),
-    // NOT by a sentinel value of this field - do not reintroduce a
-    // `send_at == base::TimeTicks()` "ungranted" check.
-    base::TimeTicks send_at;
-
     // Sender-side metadata snapshotted at Write() time so each packet
     // hits the wire with the state the application had configured when it
     // issued the write - not whatever state happens to be current when
@@ -236,11 +216,6 @@ class NET_EXPORT DelayedDatagramSocket : public DatagramClientSocket {
     SocketTag socket_tag;
   };
 
-  // Half the configured RTT, used as one-way propagation delay.
-  base::TimeDelta HalfRtt() const;
-
-  // Async-connect completion trampoline: records `connected_` on an OK
-  // result, then runs the consumer's callback.
   void OnConnectComplete(CompletionOnceCallback callback, int result);
 
   // ---- Read pipeline ----
@@ -253,19 +228,10 @@ class NET_EXPORT DelayedDatagramSocket : public DatagramClientSocket {
   // Async-completion entry for an inner Read. Processes the result and
   // re-enters the pump.
   void OnInnerReadComplete(int result);
-  // The non-looping body of an inner-Read completion: pushes the result
-  // through the throttle queue (or directly to `receive_queue_` when no
-  // throttle is configured) and wakes any pending consumer. Does NOT
-  // restart the pump itself; callers of this helper are responsible for
-  // re-entering `EnsureInnerReadInFlight()` afterward if more reads
-  // should be issued.
   void ProcessInnerReadResult(int result)
       VALID_CONTEXT_REQUIRED(sequence_checker_);
-  // Fires when the shared download throttle admits a previously-received
-  // packet's bytes; finalizes the packet's `ready_at` (admission time +
-  // half-RTT) and pushes it onto `receive_queue_`. Owns the packet data
-  // and TOS snapshot across the async hop.
-  void OnDownloadThrottleGranted(std::vector<uint8_t> data, DscpAndEcn tos);
+  void OnDownloadThrottleGranted();
+  void ArmDeliverTimer(int64_t delay_us);
   void TryDeliverNextPacket();
   void OnDeliverTimer();
   // WeakPtr-bound trampoline that holds the caller's IOBuffer ref until
@@ -274,23 +240,19 @@ class NET_EXPORT DelayedDatagramSocket : public DatagramClientSocket {
   void DispatchPendingCompletion(scoped_refptr<IOBuffer> keep_alive,
                                  CompletionOnceCallback callback,
                                  int result);
-  // Copies the front of `receive_queue_` into `dest_buffer` (clamped to
-  // `dest_len`), pops the packet, and returns the byte count.
+  // Delivers or drops the front datagram, then resumes read-ahead.
   int CopyFrontPacketInto(IOBuffer* dest_buffer, int dest_len)
       VALID_CONTEXT_REQUIRED(sequence_checker_);
 
   // ---- Write pipeline ----
   void ScheduleNextWireSend() VALID_CONTEXT_REQUIRED(sequence_checker_);
-  // Fires when the shared upload throttle admits the front send_queue_
-  // packet's bytes; starts the half-RTT propagation timer, after which
-  // DrainOneWireSend submits the inner Write.
+  // Marks the next queued datagram granted and schedules its wire send.
   void OnUploadThrottleGranted();
   void OnSendTimer();
   void DrainOneWireSend() VALID_CONTEXT_REQUIRED(sequence_checker_);
   void OnInnerWireSendComplete(int result);
 
   const std::unique_ptr<DatagramClientSocket> wrapped_socket_;
-  const DelayedSocketConfig config_;
   // Shared bandwidth throttles, one per direction. Non-null iff the
   // corresponding throughput is finite (CHECKed in the constructor),
   // and may be shared with sibling DelayedStreamSocket /
@@ -298,18 +260,9 @@ class NET_EXPORT DelayedDatagramSocket : public DatagramClientSocket {
   const scoped_refptr<BandwidthThrottle> download_throttle_;
   const scoped_refptr<BandwidthThrottle> upload_throttle_;
 
-  // Read pipeline state.
-  const scoped_refptr<IOBuffer> inner_read_buffer_;
-  bool inner_read_pending_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
-  bool inner_read_closed_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
-  int inner_read_error_ GUARDED_BY_CONTEXT(sequence_checker_) = 0;
-  // One-shot recoverable inner-read error (e.g. ERR_MSG_TOO_BIG) awaiting
-  // delivery to the caller. Unlike `inner_read_closed_` this does not latch
-  // the socket closed: it pauses read-ahead until the caller consumes the
-  // error, then read-ahead resumes and re-reads the inner socket.
-  int recoverable_read_error_ GUARDED_BY_CONTEXT(sequence_checker_) = 0;
-  base::circular_deque<QueuedPacket> receive_queue_
+  rust::Box<delayed_datagram_socket::Pipeline> pipeline_
       GUARDED_BY_CONTEXT(sequence_checker_);
+  const scoped_refptr<IOBuffer> inner_read_buffer_;
 
   // Pending Read state. `pending_read_buffer_` holds the caller's IOBuffer
   // for the duration of ERR_IO_PENDING, satisfying the Socket buffer-
@@ -327,21 +280,6 @@ class NET_EXPORT DelayedDatagramSocket : public DatagramClientSocket {
   // charge the tokens for a packet we will never deliver.
   BandwidthThrottle::CancellationHandle download_throttle_request_
       GUARDED_BY_CONTEXT(sequence_checker_);
-  // True while a download-throttle RequestBytes() is queued and we are
-  // waiting for its grant. Gates `EnsureInnerReadInFlight()` so the
-  // read-ahead pipeline serializes through the throttle and never piles
-  // up multiple in-flight requests against the same shared link.
-  bool download_throttle_pending_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
-
-  // TOS of the packet most recently delivered to the consumer via Read().
-  // Returned by GetLastTos(); see QueuedPacket::tos for the rationale.
-  // Defaults to the wrapped socket's no-packet-yet value (ToS byte 0 ==
-  // {DSCP_DEFAULT, ECN_DEFAULT}), matching UDPSocketPosix/Win's GetLastTos()
-  // before any datagram is received. DSCP_NO_CHANGE / ECN_NO_CHANGE are
-  // setter-only sentinels and must never leak through this receive-side API.
-  DscpAndEcn last_delivered_tos_ GUARDED_BY_CONTEXT(sequence_checker_) = {
-      DSCP_DEFAULT, ECN_DEFAULT};
-
   // Per-socket sender-side state the application can set at any time. Each
   // Write() snapshots these into PendingSend so the eventual wire send uses
   // whatever was configured at the call site, not whatever state is current
@@ -362,26 +300,10 @@ class NET_EXPORT DelayedDatagramSocket : public DatagramClientSocket {
   bool current_msg_confirm_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
   SocketTag current_socket_tag_ GUARDED_BY_CONTEXT(sequence_checker_);
 
-  // Whether the wrapped socket is currently connected: set on a successful
-  // Connect*() and cleared by Close(). Shaped Write()s are rejected with
-  // ERR_SOCKET_NOT_CONNECTED when false, because a queued write's eventual
-  // inner-write failure would otherwise be silently dropped.
-  bool connected_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
-  // Fatal inner wire-write error observed after the wrapper's synchronous
-  // Write() success (see OnInnerWireSendComplete). Once set, the socket is
-  // dead (`connected_` is false) and the next Write() returns this error
-  // instead of the generic ERR_SOCKET_NOT_CONNECTED.
-  int latched_write_error_ GUARDED_BY_CONTEXT(sequence_checker_) = OK;
-
-  // Write pipeline state. `send_queue_` holds packets the caller has handed
-  // off; each is scheduled to actually leave the inner socket at its
-  // `send_at`. With a shared throttle, `send_at` is filled in by the
-  // throttle's grant callback; without one, it is computed at Write() time
-  // as `now + half-RTT`.
+  // Native payloads and metadata for Rust's scheduled datagrams, in FIFO order.
   base::circular_deque<PendingSend> send_queue_
       GUARDED_BY_CONTEXT(sequence_checker_);
   base::OneShotTimer send_timer_ GUARDED_BY_CONTEXT(sequence_checker_);
-  bool inner_write_pending_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
 
   // In-flight `upload_throttle_->RequestBytes()` requests, FIFO-ordered to
   // match `send_queue_`'s front-to-back order. We issue one request per
@@ -396,19 +318,6 @@ class NET_EXPORT DelayedDatagramSocket : public DatagramClientSocket {
   // to sibling sockets on the same throttle.
   base::circular_deque<BandwidthThrottle::CancellationHandle>
       pending_upload_throttle_requests_ GUARDED_BY_CONTEXT(sequence_checker_);
-
-  // Number of front-most `send_queue_` packets whose `send_at` has been
-  // set (either by the throttle's grant callback or, in the no-throttle
-  // path, at Write() time). Lets `OnUploadThrottleGranted` find the next
-  // ungranted packet in O(1) instead of scanning. Maintained by:
-  //   * Write() throttle path: no change (new packet pushed at
-  //     `next_send_to_grant_` is ungranted).
-  //   * Write() no-throttle path: ++ (new packet pushed granted).
-  //   * OnUploadThrottleGranted: assign send_at on the index it points
-  //     at, then ++.
-  //   * DrainOneWireSend (pop_front): -- (the popped packet was granted).
-  //   * Close: reset to 0 (queue cleared).
-  size_t next_send_to_grant_ GUARDED_BY_CONTEXT(sequence_checker_) = 0;
 
   // Emulates ReadMultiple() by delegating to Read(); see crbug.com/515333601.
   ReadMultipleEmulator read_multiple_emulator_

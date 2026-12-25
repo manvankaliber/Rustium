@@ -7,18 +7,13 @@
 
 #include <stddef.h>
 
-#include <concepts>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <utility>
-#include <vector>
 
-#include "base/containers/linked_list.h"
-#include "base/functional/function_ref.h"
 #include "base/memory/raw_ptr.h"
-#include "base/memory/stack_allocated.h"
 #include "base/memory/weak_ptr.h"
 #include "net/base/does_url_match_filter.h"
 #include "net/base/net_export.h"
@@ -26,6 +21,7 @@
 #include "net/http/http_no_vary_search_data.h"
 #include "net/http/http_request_info.h"
 #include "third_party/abseil-cpp/absl/container/node_hash_map.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 #include "url/gurl.h"
 
 namespace base {
@@ -33,6 +29,10 @@ class Time;
 }
 
 namespace net {
+
+namespace no_vary_search_cache {
+struct CachePolicy;
+}  // namespace no_vary_search_cache
 
 class HttpResponseHeaders;
 
@@ -137,7 +137,7 @@ class NET_EXPORT_PRIVATE NoVarySearchCache {
   // cache partition. If a result is returned, then `original_url` can be used
   // to find a disk cache entry. `erase_handle` can be used to remove the entry
   // from this cache if it was not in the disk cache. Not const because it
-  // updates the LRU linked list to mark the entry as recently used.
+  // marks the matching entry and its partition as recently used.
   std::optional<LookupResult> Lookup(const HttpRequestInfo& request);
   std::optional<LookupResult> Lookup(const HttpRequestInfo& request,
                                      bool& out_base_url_matched);
@@ -146,7 +146,7 @@ class NET_EXPORT_PRIVATE NoVarySearchCache {
   // found in `headers`. On insertion, will remove any existing matching entry
   // with the same No-Vary-Search header, as the older entry would never be
   // returned by Lookup() anyway. May evict the oldest entry in the cache to
-  // avoid the size exceeding `max_size_`.
+  // avoid the size exceeding `max_size()`.
   void MaybeInsert(const HttpRequestInfo& request,
                    const HttpResponseHeaders& headers);
 
@@ -211,15 +211,15 @@ class NET_EXPORT_PRIVATE NoVarySearchCache {
 
   // Changes the maximum number of entries stored in the cache to the supplied
   // value, evicting entries if necessary to fit within the new limit. Optimized
-  // for the case when `max_size_` doesn't change.
+  // for the case when `max_size` doesn't change.
   void SetMaxSize(size_t max_size);
 
   // Returns the size (number of stored original query strings) of the cache.
-  size_t size() const { return size_; }
+  size_t size() const;
 
   // Return the maximum size for the cache. Attempting to add more than this
   // many entries will result in older entries being evicted.
-  size_t max_size() const { return max_size_; }
+  size_t max_size() const;
 
   // Returns true if the top-level map is empty. This should be equivalent to
   // size() == 0 in the absence of bugs.
@@ -262,37 +262,17 @@ class NET_EXPORT_PRIVATE NoVarySearchCache {
       absl::node_hash_map<HttpNoVarySearchData, Queries>;
   using BaseUrlToNVSDataMap =
       absl::node_hash_map<std::string, NVSDataToQueriesMap>;
-  struct Partition : public base::UnsafeLinkNode<Partition> {
-    Partition();
-    ~Partition();
-    Partition(const Partition&) = delete;
-    Partition& operator=(const Partition&) = delete;
-    Partition(Partition&&);
-    Partition& operator=(Partition&&) = delete;
-
-    void MoveToHead(base::UnsafeLinkedList<Partition>& linked_list);
-
-    // lru.tail() is the least-recently-used Query.
-    base::UnsafeLinkedList<Query> lru;
+  struct Partition {
     BaseUrlToNVSDataMap base_url_map;
-    size_t size = 0u;
   };
   friend struct PickleTraits<NoVarySearchCache::Partition>;
 
   using CachePartitionKeyToPartitionMap =
       absl::node_hash_map<std::string, Partition>;
 
-  // Erases entries from the cache if `size_ > max_size_`, if
-  // `partitions_.size() > max_partitions_`, or if `current_partition` exceeds
-  // `max_partition_size_`.
-  void EvictIfOverfull(Partition* current_partition = nullptr);
-
-  // Erases `query_string` from the cache.
-  void EraseQuery(Query* query_string);
-
-  // Recalculates `max_partition_size_` and `max_partitions_` from feature
-  // parameters and clamps them against `max_size_`.
-  void UpdateLimits();
+  // Erases the native entry after Rust has removed it from the policy.
+  void EraseQuery(Query* query);
+  void EraseQueries(const rust::Vec<size_t>& entries);
 
   // Inserts `query` or marks it as used in the cache, evicting an older entry
   // if necessary to make space. `journal` is notified if set.
@@ -313,25 +293,6 @@ class NET_EXPORT_PRIVATE NoVarySearchCache {
                                  base::Time update_time,
                                  Journal* journal);
 
-  // Scans all the Query objects in `data_map` to find ones in the range
-  // [delete_begin, delete_end) and appends them to `matches`. `data_map` is
-  // mutable to reflect that it is returning mutable pointers to Query objects
-  // that it owns. The returned Query objects are mutable so the caller can
-  // erase them.
-  static void FindQuerysInTimeRange(NVSDataToQueriesMap& data_map,
-                                    base::Time delete_begin,
-                                    base::Time delete_end,
-                                    std::vector<Query*>& matches);
-
-  // Find a Query matching the query part of `url` based on the rules in
-  // `nvs_data` if one exists, or returns nullptr.
-  static Query* FindQuery(CanonicalizedQueryToQueryMap& query_map,
-                          const GURL& url,
-                          const HttpNoVarySearchData& nvs_data);
-
-  // Calls f(query_string_ptr) for every Query in `queries`.
-  static void ForEachQuery(Queries& queries, base::FunctionRef<void(Query*)> f);
-
   // The main cache data structure. The key is the cache partition key as
   // generated by HttpCache::GenerateCachePartitionKeyForRequest(). The value is
   // a map with base URL stringified as keys. The value of that map is another
@@ -344,20 +305,7 @@ class NET_EXPORT_PRIVATE NoVarySearchCache {
   //       Canonicalized query (std::string) -> Query object
   CachePartitionKeyToPartitionMap partitions_;
 
-  // partition_lru_.tail() is the least-recently-used Partition.
-  base::UnsafeLinkedList<Partition> partition_lru_;
-
-  // The number of Query objects in the cache.
-  size_t size_ = 0u;
-
-  // Query objects will be evicted to avoid exceeding `max_size_`.
-  size_t max_size_;
-
-  // Maximum number of entries allowed in a single partition.
-  size_t max_partition_size_;
-
-  // Maximum number of partitions allowed in the cache.
-  size_t max_partitions_;
+  rust::Box<no_vary_search_cache::CachePolicy> policy_;
 
   // An object to be notified about changes to this cache.
   raw_ptr<Journal> journal_ = nullptr;

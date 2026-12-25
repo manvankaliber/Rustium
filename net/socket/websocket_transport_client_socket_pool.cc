@@ -4,8 +4,11 @@
 
 #include "net/socket/websocket_transport_client_socket_pool.h"
 
-#include <algorithm>
+#include <stdint.h>
 
+#include <vector>
+
+#include "base/check.h"
 #include "base/check_op.h"
 #include "base/compiler_specific.h"
 #include "base/functional/bind.h"
@@ -24,11 +27,18 @@
 #include "net/socket/client_socket_handle.h"
 #include "net/socket/connect_job.h"
 #include "net/socket/connect_job_factory.h"
+#include "net/socket/socket_pool_policy_ffi.h"
 #include "net/socket/stream_socket_handle.h"
 #include "net/socket/websocket_endpoint_lock_manager.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 
 namespace net {
+
+namespace {
+
+constexpr uint8_t kStalledQueuePriority = 0;
+
+}  // namespace
 
 WebSocketTransportClientSocketPool::WebSocketTransportClientSocketPool(
     size_t socket_soft_cap,
@@ -87,22 +97,23 @@ int WebSocketTransportClientSocketPool::RequestSocket(
   request_net_log.BeginEvent(NetLogEventType::SOCKET_POOL);
   UpdateExpandabilityBeforeAllocation();
 
-  if (Expandability() == SocketPoolExpandability::kCapped &&
-      respect_limits == ClientSocketPool::RespectLimits::ENABLED) {
+  // This pool has neither a per-group limit nor reusable idle sockets.
+  const auto admission = socket_pool_policy::rust_transport_admission(
+      respect_limits == RespectLimits::ENABLED, /*group_has_slot=*/true,
+      Expandability() == SocketPoolExpandability::kCapped, /*idle=*/0);
+  if (admission == socket_pool_policy::Admission::kWaitForPool) {
     request_net_log.AddEvent(NetLogEventType::SOCKET_POOL_STALLED_MAX_SOCKETS);
-    stalled_request_queue_.emplace_back(group_id, params, proxy_annotation_tag,
-                                        priority, handle, std::move(callback),
-                                        proxy_auth_callback, request_net_log);
-    auto iterator = stalled_request_queue_.end();
-    --iterator;
-    DCHECK_EQ(handle, iterator->handle);
-    // Because StalledRequestQueue is a std::list, its iterators are guaranteed
-    // to remain valid as long as the elements are not removed. As long as
-    // stalled_request_queue_ and stalled_request_map_ are updated in sync, it
-    // is safe to dereference an iterator in stalled_request_map_ to find the
-    // corresponding list element.
-    stalled_request_map_.insert(
-        StalledRequestMap::value_type(handle, iterator));
+    DCHECK_EQ(respect_limits, RespectLimits::ENABLED);
+    // A single queue priority and tail insertion preserve FIFO. Stalled
+    // requests have no jobs, and their original priorities stay in C++ for
+    // use when they start a job.
+    const auto reply = stalled_request_queue_.Insert(
+        std::make_unique<StalledRequest>(
+            group_id, params, proxy_annotation_tag, priority, handle,
+            std::move(callback), proxy_auth_callback, request_net_log),
+        kStalledQueuePriority, /*respect=*/true, /*assigned=*/0,
+        /*unassigned=*/0);
+    CHECK(stalled_request_map_.emplace(handle, reply.token).second);
     return ERR_IO_PENDING;
   }
 
@@ -147,11 +158,8 @@ int WebSocketTransportClientSocketPool::RequestSockets(
 void WebSocketTransportClientSocketPool::SetPriority(const GroupId& group_id,
                                                      ClientSocketHandle* handle,
                                                      RequestPriority priority) {
-  // Since sockets requested by RequestSocket are bound early and
-  // stalled_request_{queue,map} don't take priorities into account, there's
-  // nothing to do within the pool to change priority of the request.
-  // TODO(rdsmith, ricea): Make stalled_request_{queue,map} take priorities
-  // into account.
+  // Sockets are bound early, and stalled requests are queued in FIFO order.
+  // TODO(rdsmith, ricea): Take priority into account for stalled requests.
   // TODO(rdsmith, chlily): Investigate plumbing the reprioritization request to
   // the connect job.
 }
@@ -209,12 +217,16 @@ void WebSocketTransportClientSocketPool::FlushWithError(
         net_log_reason_utf8);
     it = pending_connects_.erase(it);
   }
-  for (auto& stalled_request : stalled_request_queue_) {
-    InvokeUserCallbackLater(stalled_request.handle,
-                            std::move(stalled_request.callback), error);
+  // Keep the native requests alive until all stalled completions are posted.
+  std::vector<std::unique_ptr<StalledRequest>> flushed_requests;
+  flushed_requests.reserve(stalled_request_queue_.size());
+  while (!stalled_request_queue_.empty()) {
+    auto request = PopStalledRequest();
+    InvokeUserCallbackLater(request->handle, std::move(request->callback),
+                            error);
+    flushed_requests.push_back(std::move(request));
   }
-  stalled_request_map_.clear();
-  stalled_request_queue_.clear();
+  flushed_requests.clear();
   flushing_ = false;
   ResetExpandability();
 }
@@ -440,28 +452,33 @@ void WebSocketTransportClientSocketPool::ActivateStalledRequest() {
   // Usually we will only be able to activate one stalled request at a time,
   // however if all the connects fail synchronously for some reason, we may be
   // able to clear the whole queue at once.
-  while (!stalled_request_queue_.empty() &&
-         Expandability() == SocketPoolExpandability::kUncapped) {
-    StalledRequest request = std::move(stalled_request_queue_.front());
-    stalled_request_queue_.pop_front();
-    stalled_request_map_.erase(request.handle);
-
-    auto split_callback = base::SplitOnceCallback(std::move(request.callback));
+  while (!stalled_request_queue_.empty()) {
+    const auto pressure = socket_pool_policy::rust_transport_pool_pressure(
+        Expandability() == SocketPoolExpandability::kCapped, /*idle=*/0);
+    if (pressure != socket_pool_policy::Admission::kConnect) {
+      break;
+    }
+    auto request = PopStalledRequest();
+    auto split_callback = base::SplitOnceCallback(std::move(request->callback));
 
     int rv = RequestSocket(
-        request.group_id, request.params, request.proxy_annotation_tag,
-        request.priority, SocketTag(),
-        // Stalled requests can't have |respect_limits|
-        // DISABLED.
-        RespectLimits::ENABLED, request.handle, std::move(split_callback.first),
-        request.proxy_auth_callback, request.net_log);
+        request->group_id, request->params, request->proxy_annotation_tag,
+        request->priority, SocketTag(), RespectLimits::ENABLED, request->handle,
+        std::move(split_callback.first), request->proxy_auth_callback,
+        request->net_log);
 
-    // ActivateStalledRequest() never returns synchronously, so it is never
-    // called re-entrantly.
-    if (rv != ERR_IO_PENDING)
-      InvokeUserCallbackLater(request.handle, std::move(split_callback.second),
+    if (rv != ERR_IO_PENDING) {
+      InvokeUserCallbackLater(request->handle, std::move(split_callback.second),
                               rv);
+    }
   }
+}
+
+std::unique_ptr<WebSocketTransportClientSocketPool::StalledRequest>
+WebSocketTransportClientSocketPool::PopStalledRequest() {
+  auto request = stalled_request_queue_.Remove(stalled_request_queue_.At(0));
+  CHECK_EQ(1u, stalled_request_map_.erase(request->handle.get()));
+  return request;
 }
 
 bool WebSocketTransportClientSocketPool::DeleteStalledRequest(
@@ -469,8 +486,10 @@ bool WebSocketTransportClientSocketPool::DeleteStalledRequest(
   auto it = stalled_request_map_.find(handle);
   if (it == stalled_request_map_.end())
     return false;
-  stalled_request_queue_.erase(it->second);
+  const auto token = it->second;
+  // Erase the handle index before destroying the native request.
   stalled_request_map_.erase(it);
+  stalled_request_queue_.Remove(token);
   return true;
 }
 
@@ -532,9 +551,6 @@ WebSocketTransportClientSocketPool::StalledRequest::StalledRequest(
       callback(std::move(callback)),
       proxy_auth_callback(proxy_auth_callback),
       net_log(net_log) {}
-
-WebSocketTransportClientSocketPool::StalledRequest::StalledRequest(
-    StalledRequest&& other) = default;
 
 WebSocketTransportClientSocketPool::StalledRequest::~StalledRequest() = default;
 

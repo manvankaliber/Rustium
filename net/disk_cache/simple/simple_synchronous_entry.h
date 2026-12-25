@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <array>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,7 +32,7 @@
 namespace net {
 class GrowableIOBuffer;
 class IOBuffer;
-}
+}  // namespace net
 
 FORWARD_DECLARE_TEST(DiskCacheBackendTest, SimpleCacheEnumerationLongKeys);
 
@@ -64,7 +63,7 @@ class NET_EXPORT_PRIVATE SimpleEntryStat {
                           int64_t offset,
                           int stream_index) const;
   int64_t GetEOFOffsetInFile(size_t key_length, int stream_index) const;
-  int64_t GetLastEOFOffsetInFile(size_t key_length, int file_index) const;
+  int64_t GetLastEOFOffsetInFile(size_t key_length, int stream_index) const;
   int64_t GetFileSize(size_t key_length, int file_index) const;
 
   base::Time last_used() const { return last_used_; }
@@ -319,23 +318,10 @@ class SimpleSynchronousEntry {
                            SimpleCacheEnumerationLongKeys);
   friend class SimpleFileTrackerTest;
   class PrefetchData;
+  class SparseState;
   class ScopedFileOperationsBinding;
 
-  enum FileRequired {
-    FILE_NOT_REQUIRED,
-    FILE_REQUIRED
-  };
-
-  struct SparseRange {
-    uint64_t offset;
-    size_t length;
-    uint32_t data_crc32;
-    int64_t file_offset;
-
-    bool operator<(const SparseRange& other) const {
-      return offset < other.offset;
-    }
-  };
+  enum FileRequired { FILE_NOT_REQUIRED, FILE_REQUIRED };
 
   // When opening an entry without knowing the key, the header must be read
   // without knowing the size of the key. This is how much to read initially, to
@@ -443,32 +429,10 @@ class SimpleSynchronousEntry {
   // Removes all but the header of the sparse file.
   bool TruncateSparseFile(CacheFile* sparse_file);
 
-  // Scans the existing ranges in the sparse file. Populates `sparse_ranges_`
+  // Scans the existing ranges in the sparse file. Populates the sparse index
   // and sets `*out_sparse_data_size` to the total size of all the ranges (not
   // including headers).
   bool ScanSparseFile(CacheFile* sparse_file, uint64_t* out_sparse_data_size);
-
-  // Reads from a single sparse range. If asked to read the entire range, also
-  // verifies the CRC32.
-  bool ReadSparseRange(CacheFile* sparse_file,
-                       const SparseRange* range,
-                       size_t offset_in_range,
-                       size_t len,
-                       base::span<uint8_t> buf);
-
-  // Writes to a single (existing) sparse range. If asked to write the entire
-  // range, also updates the CRC32; otherwise, invalidates it.
-  bool WriteSparseRange(CacheFile* sparse_file,
-                        SparseRange* range,
-                        size_t offset_in_range,
-                        size_t len,
-                        base::span<const uint8_t> buf);
-
-  // Appends a new sparse range to the sparse data file.
-  bool AppendSparseRange(CacheFile* sparse_file,
-                         uint64_t offset,
-                         size_t len,
-                         base::span<const uint8_t> buf);
 
   static int DeleteEntryFilesInternal(const base::FilePath& path,
                                       net::CacheType cache_type,
@@ -531,14 +495,8 @@ class SimpleSynchronousEntry {
   // was created to store it.
   std::array<bool, kSimpleEntryNormalFileCount> empty_file_omitted_;
 
-  typedef std::map<uint64_t, SparseRange> SparseRangeOffsetMap;
-  typedef SparseRangeOffsetMap::iterator SparseRangeIterator;
-  SparseRangeOffsetMap sparse_ranges_;
+  std::unique_ptr<SparseState> sparse_state_;
   bool sparse_file_open_ = false;
-
-  // Offset of the end of the sparse file (where the next sparse range will be
-  // written).
-  uint64_t sparse_tail_offset_;
 };
 
 }  // namespace disk_cache

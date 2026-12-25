@@ -1081,6 +1081,38 @@ TEST_P(WebSocketTransportClientSocketPoolTest, StalledSocketReleased) {
   EXPECT_TRUE(request(kMaxSockets)->handle()->socket());
 }
 
+TEST_P(WebSocketTransportClientSocketPoolTest,
+       StalledRequestsActivateInFifoOrderAfterCancellation) {
+  host_resolver_->set_synchronous_mode(true);
+  for (int i = 0; i < kMaxSockets; ++i) {
+    ASSERT_THAT(StartRequest(kDefaultPriority), IsOk());
+    WebSocketTransportClientSocketPool::UnlockEndpoint(
+        request(i)->handle(), &websocket_endpoint_lock_manager_);
+    RunUntilIdle();
+  }
+
+  ASSERT_THAT(StartRequest(LOWEST), IsError(ERR_IO_PENDING));
+  ASSERT_THAT(StartRequest(MEDIUM), IsError(ERR_IO_PENDING));
+  ASSERT_THAT(StartRequest(HIGHEST), IsError(ERR_IO_PENDING));
+  auto* first = request(kMaxSockets);
+  auto* canceled = request(kMaxSockets + 1);
+  auto* last = request(kMaxSockets + 2);
+  canceled->handle()->Reset();
+
+  ASSERT_TRUE(ReleaseOneConnection(ClientSocketPoolTest::NO_KEEP_ALIVE));
+  ASSERT_TRUE(first->have_result());
+  EXPECT_THAT(first->WaitForResult(), IsOk());
+  EXPECT_FALSE(last->have_result());
+  EXPECT_TRUE(pool_.IsStalled());
+
+  first->handle()->ResetAndCloseSocket();
+  RunUntilIdle();
+  ASSERT_TRUE(last->have_result());
+  EXPECT_THAT(last->WaitForResult(), IsOk());
+  EXPECT_FALSE(canceled->have_result());
+  EXPECT_FALSE(pool_.IsStalled());
+}
+
 TEST_P(WebSocketTransportClientSocketPoolTest, IsStalledTrueWhenStalled) {
   for (int i = 0; i < kMaxSockets + 1; ++i) {
     EXPECT_THAT(StartRequest(kDefaultPriority), IsError(ERR_IO_PENDING));
@@ -1128,11 +1160,22 @@ TEST_P(WebSocketTransportClientSocketPoolTest,
 
 TEST_P(WebSocketTransportClientSocketPoolTest,
        FlushWithErrorFlushesStalledConnections) {
-  for (int i = 0; i < kMaxSockets + 1; ++i) {
-    EXPECT_THAT(StartRequest(kDefaultPriority), IsError(ERR_IO_PENDING));
+  for (int i = 0; i < kMaxSockets; ++i) {
+    ASSERT_THAT(StartRequest(kDefaultPriority), IsError(ERR_IO_PENDING));
   }
+  ASSERT_THAT(StartRequest(LOWEST), IsError(ERR_IO_PENDING));
+  ASSERT_THAT(StartRequest(HIGHEST), IsError(ERR_IO_PENDING));
+
   pool_.FlushWithError(ERR_FAILED, "Very good reason");
+  EXPECT_FALSE(pool_.IsStalled());
+  RunUntilIdle();
+
+  ASSERT_TRUE(request(kMaxSockets)->have_result());
+  ASSERT_TRUE(request(kMaxSockets + 1)->have_result());
   EXPECT_THAT(request(kMaxSockets)->WaitForResult(), IsError(ERR_FAILED));
+  EXPECT_THAT(request(kMaxSockets + 1)->WaitForResult(), IsError(ERR_FAILED));
+  EXPECT_EQ(kMaxSockets + 1, GetOrderOfRequest(kMaxSockets + 1));
+  EXPECT_EQ(kMaxSockets + 2, GetOrderOfRequest(kMaxSockets + 2));
 }
 
 TEST_P(WebSocketTransportClientSocketPoolTest,

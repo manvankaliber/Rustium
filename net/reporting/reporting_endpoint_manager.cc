@@ -4,17 +4,12 @@
 
 #include "net/reporting/reporting_endpoint_manager.h"
 
-#include <map>
-#include <set>
-#include <string>
 #include <utility>
 #include <vector>
 
 #include "base/check.h"
 #include "base/containers/lru_cache.h"
 #include "base/memory/raw_ptr.h"
-#include "base/notreached.h"
-#include "base/rand_util.h"
 #include "base/time/tick_clock.h"
 #include "net/base/backoff_entry.h"
 #include "net/base/network_anonymization_key.h"
@@ -22,6 +17,7 @@
 #include "net/reporting/reporting_cache.h"
 #include "net/reporting/reporting_delegate.h"
 #include "net/reporting/reporting_endpoint.h"
+#include "net/reporting/reporting_endpoint_manager.rs.h"
 #include "net/reporting/reporting_policy.h"
 #include "net/reporting/reporting_target_type.h"
 #include "url/gurl.h"
@@ -63,14 +59,11 @@ class ReportingEndpointManagerImpl : public ReportingEndpointManager {
     std::vector<ReportingEndpoint> endpoints =
         cache_->GetCandidateEndpointsForDelivery(group_key);
 
-    // Highest-priority endpoint(s) that are not expired, failing, or
-    // forbidden for use by the ReportingDelegate.
-    std::vector<ReportingEndpoint> available_endpoints;
-    // Total weight of endpoints in |available_endpoints|.
-    int total_weight = 0;
-
-    for (const ReportingEndpoint& endpoint : endpoints) {
-      // Enterprise endpoints don't have an origin.
+    auto selection = reporting_endpoint_manager::new_selection();
+    for (size_t index = 0; index < endpoints.size(); ++index) {
+      const auto& endpoint = endpoints[index];
+      // The delegate sees the endpoint's configuring origin, which can differ
+      // from the report's origin. Enterprise endpoints have no origin.
       if (endpoint.group_key.target_type == ReportingTargetType::kDeveloper) {
         DCHECK(endpoint.group_key.origin.has_value());
         if (!delegate_->CanUseClient(endpoint.group_key.origin.value(),
@@ -79,53 +72,30 @@ class ReportingEndpointManagerImpl : public ReportingEndpointManager {
         }
       }
 
-      // If this client is lower priority than the ones we've found, skip it.
-      if (!available_endpoints.empty() &&
-          endpoint.info.priority > available_endpoints[0].info.priority) {
+      if (!selection->check_backoff(endpoint.info.priority)) {
         continue;
       }
 
-      // This brings each match to the front of the MRU cache, so if an entry
-      // frequently matches requests, it's more likely to stay in the cache.
-      auto endpoint_backoff_it = endpoint_backoff_.Get(EndpointBackoffKey(
+      // Get() promotes the entry in the MRU cache. Only eligible candidates
+      // should touch the cache, using the report group's NAK.
+      auto backoff = endpoint_backoff_.Get(EndpointBackoffKey(
           group_key.network_anonymization_key, endpoint.info.url));
-      if (endpoint_backoff_it != endpoint_backoff_.end() &&
-          endpoint_backoff_it->second->ShouldRejectRequest()) {
-        continue;
+      if (backoff == endpoint_backoff_.end() ||
+          !backoff->second->ShouldRejectRequest()) {
+        selection->add_candidate(index, endpoint.info.priority,
+                                 endpoint.info.weight);
       }
-
-      // If this client is higher priority than the ones we've found (or we
-      // haven't found any), forget about those ones and remember this one.
-      if (available_endpoints.empty() ||
-          endpoint.info.priority < available_endpoints[0].info.priority) {
-        available_endpoints.clear();
-        total_weight = 0;
-      }
-
-      available_endpoints.push_back(endpoint);
-      total_weight += endpoint.info.weight;
     }
 
-    if (available_endpoints.empty()) {
+    if (!selection->prepare_draw()) {
       return ReportingEndpoint();
     }
-
-    if (total_weight == 0) {
-      int random_index = rand_callback_.Run(0, available_endpoints.size() - 1);
-      return available_endpoints[random_index];
+    // The Rust sampler can request another draw when the combined weight
+    // exceeds the range of a single int draw.
+    while (!selection->accept_draw(
+        rand_callback_.Run(0, selection->draw_upper()))) {
     }
-
-    int random_index = rand_callback_.Run(0, total_weight - 1);
-    int weight_so_far = 0;
-    for (const auto& endpoint : available_endpoints) {
-      weight_so_far += endpoint.info.weight;
-      if (random_index < weight_so_far) {
-        return endpoint;
-      }
-    }
-
-    // TODO(juliatuttle): Can we reach this in some weird overflow case?
-    NOTREACHED();
+    return endpoints[selection->selected_index()];
   }
 
   void InformOfEndpointRequest(

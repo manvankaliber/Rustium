@@ -4,11 +4,13 @@
 
 #include "net/base/network_change_notifier.h"
 
-#include <limits>
-#include <optional>
+#include <array>
 #include <string>
 #include <utility>
+#include <vector>
 
+#include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "base/memory/ref_counted.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/metrics/histogram_macros.h"
@@ -16,13 +18,13 @@
 #include "base/notimplemented.h"
 #include "base/observer_list.h"
 #include "base/sequence_checker.h"
-#include "base/strings/string_util.h"
 #include "base/synchronization/lock.h"
 #include "base/threading/thread_checker.h"
 #include "base/timer/timer.h"
 #include "base/trace_event/trace_event.h"
 #include "build/build_config.h"
 #include "net/base/network_change_notifier_factory.h"
+#include "net/base/network_change_notifier_policy.rs.h"
 #include "net/base/network_interfaces.h"
 #include "net/base/url_util.h"
 #include "net/dns/dns_config.h"
@@ -43,6 +45,15 @@
 namespace net {
 
 namespace {
+
+// The Rust policy uses the published enum values also used by UMA and Java.
+static_assert(NetworkChangeNotifier::CONNECTION_UNKNOWN == 0);
+static_assert(NetworkChangeNotifier::CONNECTION_2G == 3);
+static_assert(NetworkChangeNotifier::CONNECTION_3G == 4);
+static_assert(NetworkChangeNotifier::CONNECTION_4G == 5);
+static_assert(NetworkChangeNotifier::CONNECTION_NONE == 6);
+static_assert(NetworkChangeNotifier::CONNECTION_5G == 8);
+static_assert(NetworkChangeNotifier::SUBTYPE_LAST == 32);
 
 // The process-wide singleton notifier.
 NetworkChangeNotifier* g_network_change_notifier = nullptr;
@@ -107,7 +118,16 @@ class NetworkChangeNotifier::NetworkChangeCalculator
       public IPAddressObserver {
  public:
   explicit NetworkChangeCalculator(const NetworkChangeCalculatorParams& params)
-      : params_(params) {
+      : policy_(network_change_notifier_policy::new_debounce({
+            .ip_address_offline_us =
+                params.ip_address_offline_delay_.InMicroseconds(),
+            .ip_address_online_us =
+                params.ip_address_online_delay_.InMicroseconds(),
+            .connection_type_offline_us =
+                params.connection_type_offline_delay_.InMicroseconds(),
+            .connection_type_online_us =
+                params.connection_type_online_delay_.InMicroseconds(),
+        })) {
     DCHECK(g_network_change_notifier);
     AddConnectionTypeObserver(this);
     AddConnectionCostObserver(this);
@@ -127,23 +147,15 @@ class NetworkChangeNotifier::NetworkChangeCalculator
   // NetworkChangeNotifier::IPAddressObserver implementation.
   void OnIPAddressChanged(IPAddressChangeType change_type) override {
     DCHECK(thread_checker_.CalledOnValidThread());
-    pending_connection_type_ = GetConnectionType();
-    base::TimeDelta delay = last_announced_connection_type_ == CONNECTION_NONE
-                                ? params_.ip_address_offline_delay_
-                                : params_.ip_address_online_delay_;
-    // Cancels any previous timer.
-    timer_.Start(FROM_HERE, delay, this, &NetworkChangeCalculator::Notify);
+    RestartTimer(network_change_notifier_policy::ChangeSource::IpAddress,
+                 GetConnectionType());
   }
 
   // NetworkChangeNotifier::ConnectionTypeObserver implementation.
   void OnConnectionTypeChanged(ConnectionType type) override {
     DCHECK(thread_checker_.CalledOnValidThread());
-    pending_connection_type_ = type;
-    base::TimeDelta delay = last_announced_connection_type_ == CONNECTION_NONE
-                                ? params_.connection_type_offline_delay_
-                                : params_.connection_type_online_delay_;
-    // Cancels any previous timer.
-    timer_.Start(FROM_HERE, delay, this, &NetworkChangeCalculator::Notify);
+    RestartTimer(network_change_notifier_policy::ChangeSource::ConnectionType,
+                 type);
   }
 
   // NetworkChangeNotifier::ConnectionCostObserver implementation.
@@ -153,38 +165,34 @@ class NetworkChangeNotifier::NetworkChangeCalculator
   }
 
  private:
+  void RestartTimer(network_change_notifier_policy::ChangeSource source,
+                    ConnectionType type) {
+    const base::TimeDelta delay =
+        base::Microseconds(policy_->on_change(source, type));
+    // Cancels any previous timer.
+    timer_.Start(FROM_HERE, delay, this, &NetworkChangeCalculator::Notify);
+  }
+
   void Notify() {
     DCHECK(thread_checker_.CalledOnValidThread());
-    // Don't bother signaling about dead connections.
-    if (have_announced_ &&
-        (last_announced_connection_type_ == CONNECTION_NONE) &&
-        (pending_connection_type_ == CONNECTION_NONE)) {
+    const auto pending = policy_->pending_notification();
+    if (!pending.should_notify) {
       return;
     }
 
-    UMA_HISTOGRAM_ENUMERATION("Net.NetworkChangeNotifier.NewConnectionType",
-                              pending_connection_type_, CONNECTION_LAST + 1);
+    UMA_HISTOGRAM_ENUMERATION(
+        "Net.NetworkChangeNotifier.NewConnectionType",
+        static_cast<ConnectionType>(pending.connection_type),
+        CONNECTION_LAST + 1);
 
-    have_announced_ = true;
-    last_announced_connection_type_ = pending_connection_type_;
-    // Immediately before sending out an online signal, send out an offline
-    // signal to perform any destructive actions before constructive actions.
-    if (pending_connection_type_ != CONNECTION_NONE) {
-      NetworkChangeNotifier::NotifyObserversOfNetworkChange(CONNECTION_NONE);
+    const auto sequence = policy_->announce();
+    for (int32_t type : base::span(sequence.types).first(sequence.size)) {
+      NetworkChangeNotifier::NotifyObserversOfNetworkChange(
+          static_cast<ConnectionType>(type));
     }
-    NetworkChangeNotifier::NotifyObserversOfNetworkChange(
-        pending_connection_type_);
   }
 
-  const NetworkChangeCalculatorParams params_;
-
-  // Indicates if NotifyObserversOfNetworkChange has been called yet.
-  bool have_announced_ = false;
-  // Last value passed to NotifyObserversOfNetworkChange.
-  ConnectionType last_announced_connection_type_ = CONNECTION_NONE;
-  // Value to pass to NotifyObserversOfNetworkChange when Notify is called.
-  ConnectionType pending_connection_type_ = CONNECTION_NONE;
-  // Used to delay notifications so duplicates can be combined.
+  rust::Box<network_change_notifier_policy::Debounce> policy_;
   base::OneShotTimer timer_;
 
   base::ThreadChecker thread_checker_;
@@ -347,75 +355,12 @@ void NetworkChangeNotifier::GetMaxBandwidthAndConnectionType(
 // static
 double NetworkChangeNotifier::GetMaxBandwidthMbpsForConnectionSubtype(
     ConnectionSubtype subtype) {
-  switch (subtype) {
-    case SUBTYPE_GSM:
-      return 0.01;
-    case SUBTYPE_IDEN:
-      return 0.064;
-    case SUBTYPE_CDMA:
-      return 0.115;
-    case SUBTYPE_1XRTT:
-      return 0.153;
-    case SUBTYPE_GPRS:
-      return 0.237;
-    case SUBTYPE_EDGE:
-      return 0.384;
-    case SUBTYPE_UMTS:
-      return 2.0;
-    case SUBTYPE_EVDO_REV_0:
-      return 2.46;
-    case SUBTYPE_EVDO_REV_A:
-      return 3.1;
-    case SUBTYPE_HSPA:
-      return 3.6;
-    case SUBTYPE_EVDO_REV_B:
-      return 14.7;
-    case SUBTYPE_HSDPA:
-      return 14.3;
-    case SUBTYPE_HSUPA:
-      return 14.4;
-    case SUBTYPE_EHRPD:
-      return 21.0;
-    case SUBTYPE_HSPAP:
-      return 42.0;
-    case SUBTYPE_LTE:
-      return 100.0;
-    case SUBTYPE_LTE_ADVANCED:
-      return 100.0;
-    case SUBTYPE_BLUETOOTH_1_2:
-      return 1.0;
-    case SUBTYPE_BLUETOOTH_2_1:
-      return 3.0;
-    case SUBTYPE_BLUETOOTH_3_0:
-      return 24.0;
-    case SUBTYPE_BLUETOOTH_4_0:
-      return 1.0;
-    case SUBTYPE_ETHERNET:
-      return 10.0;
-    case SUBTYPE_FAST_ETHERNET:
-      return 100.0;
-    case SUBTYPE_GIGABIT_ETHERNET:
-      return 1000.0;
-    case SUBTYPE_10_GIGABIT_ETHERNET:
-      return 10000.0;
-    case SUBTYPE_WIFI_B:
-      return 11.0;
-    case SUBTYPE_WIFI_G:
-      return 54.0;
-    case SUBTYPE_WIFI_N:
-      return 600.0;
-    case SUBTYPE_WIFI_AC:
-      return 1300.0;
-    case SUBTYPE_WIFI_AD:
-      return 7000.0;
-    case SUBTYPE_UNKNOWN:
-      return std::numeric_limits<double>::infinity();
-    case SUBTYPE_NONE:
-      return 0.0;
-    case SUBTYPE_OTHER:
-      return std::numeric_limits<double>::infinity();
+  const double bandwidth =
+      network_change_notifier_policy::max_bandwidth_mbps(subtype);
+  if (bandwidth < 0.0) {
+    NOTREACHED();
   }
-  NOTREACHED();
+  return bandwidth;
 }
 
 // static
@@ -529,23 +474,7 @@ bool NetworkChangeNotifier::IsOffline() {
 
 // static
 bool NetworkChangeNotifier::IsConnectionCellular(ConnectionType type) {
-  bool is_cellular = false;
-  switch (type) {
-    case CONNECTION_2G:
-    case CONNECTION_3G:
-    case CONNECTION_4G:
-    case CONNECTION_5G:
-      is_cellular = true;
-      break;
-    case CONNECTION_UNKNOWN:
-    case CONNECTION_ETHERNET:
-    case CONNECTION_WIFI:
-    case CONNECTION_NONE:
-    case CONNECTION_BLUETOOTH:
-      is_cellular = false;
-      break;
-  }
-  return is_cellular;
+  return network_change_notifier_policy::is_cellular(type);
 }
 
 // static
@@ -562,38 +491,25 @@ NetworkChangeNotifier::ConnectionTypeFromInterfaces() {
 NetworkChangeNotifier::ConnectionType
 NetworkChangeNotifier::ConnectionTypeFromInterfaceList(
     const NetworkInterfaceList& interfaces) {
-  bool first = true;
-  ConnectionType result = CONNECTION_NONE;
+  std::vector<network_change_notifier_policy::InterfaceInfo> inputs;
+  inputs.reserve(interfaces.size());
   for (const auto& network_interface : interfaces) {
-#if BUILDFLAG(IS_WIN)
-    if (network_interface.friendly_name ==
-        "Teredo Tunneling Pseudo-Interface") {
-      continue;
-    }
-#endif
+    inputs.push_back({
+        .connection_type = network_interface.type,
+        .friendly_name = base::SpanToRustSlice(
+            base::as_byte_span(network_interface.friendly_name)),
 #if BUILDFLAG(IS_APPLE)
-    // Ignore link-local addresses as they aren't globally routable.
-    // Mac assigns these to disconnected interfaces like tunnel interfaces
-    // ("utun"), airdrop interfaces ("awdl"), and ethernet ports ("en").
-    if (network_interface.address.IsLinkLocal()) {
-      continue;
-    }
+        .is_apple_link_local = network_interface.address.IsLinkLocal(),
+#else
+        .is_apple_link_local = false,
 #endif
-
-    // Remove VMware network interfaces as they're internal and should not be
-    // used to determine the network connection type.
-    if (base::ToLowerASCII(network_interface.friendly_name).find("vmnet") !=
-        std::string::npos) {
-      continue;
-    }
-    if (first) {
-      first = false;
-      result = network_interface.type;
-    } else if (result != network_interface.type) {
-      return CONNECTION_UNKNOWN;
-    }
+    });
   }
-  return result;
+  return static_cast<ConnectionType>(
+      network_change_notifier_policy::classify_interfaces(
+          rust::Slice<const network_change_notifier_policy::InterfaceInfo>(
+              inputs.data(), inputs.size()),
+          BUILDFLAG(IS_WIN)));
 }
 
 // static
@@ -920,9 +836,7 @@ void NetworkChangeNotifier::GetCurrentMaxBandwidthAndConnectionType(
   // platform.
   *connection_type = GetCurrentConnectionType();
   *max_bandwidth_mbps =
-      *connection_type == CONNECTION_NONE
-          ? GetMaxBandwidthMbpsForConnectionSubtype(SUBTYPE_NONE)
-          : GetMaxBandwidthMbpsForConnectionSubtype(SUBTYPE_UNKNOWN);
+      network_change_notifier_policy::default_bandwidth_mbps(*connection_type);
 }
 
 bool NetworkChangeNotifier::AreNetworkHandlesCurrentlySupported() const {

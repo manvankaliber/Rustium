@@ -25,6 +25,7 @@
 #include "net/third_party/quiche/src/quiche/quic/core/http/quic_header_list.h"
 #include "net/third_party/quiche/src/quiche/quic/core/http/spdy_utils.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_error_codes.h"
+#include "net/websockets/websocket_connection.rs.h"
 #include "net/websockets/websocket_quic_spdy_stream.h"
 
 namespace net {
@@ -152,17 +153,19 @@ int WebSocketSpdyStreamAdapter::Read(IOBuffer* buf,
   DCHECK(!read_length_);
   read_length_ = buf_len;
 
-  if (!read_data_.IsEmpty())
-    return CopySavedReadDataIntoBuffer();
-
-  if (!stream_ || end_stream_received_) {
-    read_buffer_ = nullptr;
-    read_length_ = 0u;
-    return stream_error_;
+  switch (websocket_connection::http2_read_action(
+      !read_data_.IsEmpty(), !!stream_, end_stream_received_)) {
+    case websocket_connection::Http2ReadAction::ReadBuffered:
+      return CopySavedReadDataIntoBuffer();
+    case websocket_connection::Http2ReadAction::ReturnError:
+      read_buffer_ = nullptr;
+      read_length_ = 0u;
+      return stream_error_;
+    case websocket_connection::Http2ReadAction::Wait:
+      read_callback_ = std::move(callback);
+      return ERR_IO_PENDING;
   }
-
-  read_callback_ = std::move(callback);
-  return ERR_IO_PENDING;
+  NOTREACHED();
 }
 
 int WebSocketSpdyStreamAdapter::Write(
@@ -178,7 +181,7 @@ int WebSocketSpdyStreamAdapter::Write(
   DCHECK(callback);
   DCHECK_LT(0, buf_len);
 
-  if (!stream_ || end_stream_sent_) {
+  if (!websocket_connection::http2_can_write(!!stream_, end_stream_sent_)) {
     return stream_error_;
   }
 
@@ -211,8 +214,9 @@ bool WebSocketSpdyStreamAdapter::is_initialized() const {
 // SpdyStream::Delegate methods.
 void WebSocketSpdyStreamAdapter::OnHeadersSent() {
   headers_sent_ = true;
-  if (delegate_)
+  if (delegate_) {
     delegate_->OnHeadersSent();
+  }
 }
 
 void WebSocketSpdyStreamAdapter::OnEarlyHintsReceived(
@@ -223,8 +227,9 @@ void WebSocketSpdyStreamAdapter::OnEarlyHintsReceived(
 
 void WebSocketSpdyStreamAdapter::OnHeadersReceived(
     const quiche::HttpHeaderBlock& response_headers) {
-  if (delegate_)
+  if (delegate_) {
     delegate_->OnHeadersReceived(response_headers);
+  }
 }
 
 void WebSocketSpdyStreamAdapter::OnDataReceived(
@@ -274,10 +279,7 @@ void WebSocketSpdyStreamAdapter::OnClose(int status) {
   CHECK_NE(ERR_IO_PENDING, status);
   CHECK_LE(status, 0);
 
-  if (status == OK) {
-    status = ERR_CONNECTION_CLOSED;
-  }
-
+  status = websocket_connection::http2_close_error(status);
   stream_error_ = status;
   stream_ = nullptr;
 
@@ -339,8 +341,9 @@ int WebSocketSpdyStreamAdapter::CopySavedReadDataIntoBuffer() {
 }
 
 void WebSocketSpdyStreamAdapter::CallDelegateOnClose() {
-  if (delegate_)
+  if (delegate_) {
     delegate_->OnClose(stream_error_);
+  }
 }
 
 WebSocketQuicStreamAdapter::WebSocketQuicStreamAdapter(

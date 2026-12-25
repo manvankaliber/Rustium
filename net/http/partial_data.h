@@ -5,16 +5,17 @@
 #ifndef NET_HTTP_PARTIAL_DATA_H_
 #define NET_HTTP_PARTIAL_DATA_H_
 
-#include <stdint.h>
-
 #include "base/memory/weak_ptr.h"
 #include "net/base/completion_once_callback.h"
 #include "net/disk_cache/disk_cache.h"
-#include "net/http/http_byte_range.h"
 #include "net/http/http_request_headers.h"
-
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace partial_data_policy {
+struct Policy;
+}  // namespace partial_data_policy
 
 class HttpResponseHeaders;
 class IOBuffer;
@@ -129,44 +130,17 @@ class PartialData {
   // update the internal state about the current range.
   void OnNetworkReadCompleted(int result);
 
-  bool initial_validation() const { return initial_validation_; }
+  bool initial_validation() const;
 
-  bool range_requested() const { return range_requested_; }
+  bool range_requested() const;
 
  private:
-  // Returns the length to use when scanning the cache.
-  int GetNextRangeLen();
-
   // Completion routine for our callback.
   void GetAvailableRangeCompleted(const disk_cache::RangeResult& result);
 
-  // The portion we're trying to get, either from cache or network.
-  int64_t current_range_start_ = 0;
-  int64_t current_range_end_ = 0;  // Inclusive.
-
-  // Next portion available in the cache --- this may be what's currently being
-  // read, or the next thing that will be read if the current network portion
-  // succeeds.
-  //
-  // |cached_start_| represents the beginning of the range, while
-  // |cached_min_len_| the data not yet read (possibly overestimated). It may
-  // also have an error code latched into it.
-  int64_t cached_start_ = 0;
-  int cached_min_len_ = 0;
-
-  // The size of the whole file.
-  int64_t resource_size_ = 0;
-  HttpByteRange user_byte_range_;  // The range requested by the user.
-  HttpByteRange byte_range_;       // Range requested by user potentially
-                                   // interpreted in context of stored length.
+  rust::Box<partial_data_policy::Policy> policy_;
   // The clean set of extra headers (no ranges).
   HttpRequestHeaders extra_headers_;
-  bool range_requested_ = false;  // ###
-  bool range_present_ = false;    // True if next range entry is already stored.
-  bool final_range_ = false;
-  bool sparse_entry_ = true;
-  bool truncated_ = false;           // We have an incomplete 200 stored.
-  bool initial_validation_ = false;  // Only used for truncated entries.
   CompletionOnceCallback callback_;
   base::WeakPtrFactory<PartialData> weak_factory_{this};
 };

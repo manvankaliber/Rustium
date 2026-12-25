@@ -5,50 +5,36 @@
 #include "net/socket/delayed_datagram_socket.h"
 
 #include <memory>
-#include <ranges>
 #include <utility>
-#include <vector>
 
+#include "base/check.h"
+#include "base/check_op.h"
+#include "base/containers/span_rust.h"
 #include "base/functional/bind.h"
-#include "base/notreached.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/thread_annotations.h"
 #include "base/time/time.h"
 #include "net/base/io_buffer.h"
 #include "net/base/net_errors.h"
+#include "net/socket/delayed_datagram_socket.rs.h"
 
 namespace net {
 
 namespace {
 
+using delayed_datagram_socket::ReadAction;
+using delayed_datagram_socket::ReceiveAction;
+using delayed_datagram_socket::WriteAction;
+
+int64_t NowMicros() {
+  return base::TimeTicks::Now().since_origin().InMicroseconds();
+}
+
 // Scratch buffer for inner UDP reads. Sized to comfortably hold a maximum
 // UDP datagram.
 constexpr int kInnerReadBufferSize = 64 * 1024;
 
-// Maximum number of packets we'll buffer ahead of the consumer. This is the
-// memory cap for read-ahead; in steady state it should rarely matter.
-constexpr size_t kMaxQueuedPackets = 64;
-
-// Cap on the send queue. A misbehaving sender (or a slow link) could
-// otherwise grow the queue without bound, since Write() always returns
-// synchronous success. When the queue is full the wrapper drops the packet
-// (still reporting the byte count) rather than fabricate a queue-overflow
-// error visible to QUIC; this matches UDP's normal loss model.
-constexpr size_t kMaxQueuedSendPackets = 1024;
-
 }  // namespace
-
-DelayedDatagramSocket::QueuedPacket::QueuedPacket(std::vector<uint8_t> data,
-                                                  base::TimeTicks ready_at,
-                                                  DscpAndEcn tos)
-    : data(std::move(data)), ready_at(ready_at), tos(tos) {}
-
-DelayedDatagramSocket::QueuedPacket::QueuedPacket(QueuedPacket&&) = default;
-
-DelayedDatagramSocket::QueuedPacket&
-DelayedDatagramSocket::QueuedPacket::operator=(QueuedPacket&&) = default;
-
-DelayedDatagramSocket::QueuedPacket::~QueuedPacket() = default;
 
 DelayedDatagramSocket::PendingSend::PendingSend() = default;
 DelayedDatagramSocket::PendingSend::PendingSend(PendingSend&&) = default;
@@ -62,9 +48,13 @@ DelayedDatagramSocket::DelayedDatagramSocket(
     scoped_refptr<BandwidthThrottle> download_throttle,
     scoped_refptr<BandwidthThrottle> upload_throttle)
     : wrapped_socket_(std::move(socket)),
-      config_(config),
       download_throttle_(std::move(download_throttle)),
       upload_throttle_(std::move(upload_throttle)),
+      pipeline_(delayed_datagram_socket::new_pipeline(
+          config.rtt.InMicroseconds(),
+          !!download_throttle_,
+          !!upload_throttle_,
+          {ERR_SOCKET_NOT_CONNECTED, ERR_MSG_TOO_BIG, ERR_NO_BUFFER_SPACE})),
       inner_read_buffer_(
           base::MakeRefCounted<IOBufferWithSize>(kInnerReadBufferSize)) {
   // Finite throughput requires a shared throttle; a null throttle implies
@@ -72,9 +62,9 @@ DelayedDatagramSocket::DelayedDatagramSocket(
   // invariant so the factory's per-profile throttle wiring is uniform
   // across TCP and UDP.
   CHECK(download_throttle_ ||
-        !config_.download_throughput_bytes_per_sec.has_value());
+        !config.download_throughput_bytes_per_sec.has_value());
   CHECK(upload_throttle_ ||
-        !config_.upload_throughput_bytes_per_sec.has_value());
+        !config.upload_throughput_bytes_per_sec.has_value());
 }
 
 DelayedDatagramSocket::~DelayedDatagramSocket() = default;
@@ -83,50 +73,42 @@ DelayedDatagramSocket::~DelayedDatagramSocket() = default;
 
 int DelayedDatagramSocket::Connect(const IPEndPoint& address) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  CHECK(!connected_);
+  CHECK(!pipeline_->connected());
   // UDP "connect" is a local operation; actual network latency is modeled by
   // packet Write()/Read() delays.
   int rv = wrapped_socket_->Connect(address);
-  if (rv == OK) {
-    connected_ = true;
-  }
+  pipeline_->did_connect(rv);
   return rv;
 }
 
 int DelayedDatagramSocket::ConnectUsingNetwork(handles::NetworkHandle network,
                                                const IPEndPoint& address) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  CHECK(!connected_);
+  CHECK(!pipeline_->connected());
   int rv = wrapped_socket_->ConnectUsingNetwork(network, address);
-  if (rv == OK) {
-    connected_ = true;
-  }
+  pipeline_->did_connect(rv);
   return rv;
 }
 
 int DelayedDatagramSocket::ConnectUsingDefaultNetwork(
     const IPEndPoint& address) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  CHECK(!connected_);
+  CHECK(!pipeline_->connected());
   int rv = wrapped_socket_->ConnectUsingDefaultNetwork(address);
-  if (rv == OK) {
-    connected_ = true;
-  }
+  pipeline_->did_connect(rv);
   return rv;
 }
 
 int DelayedDatagramSocket::ConnectAsync(const IPEndPoint& address,
                                         CompletionOnceCallback callback) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  CHECK(!connected_);
+  CHECK(!pipeline_->connected());
   int rv = wrapped_socket_->ConnectAsync(
       address, base::BindOnce(&DelayedDatagramSocket::OnConnectComplete,
                               weak_factory_.GetWeakPtr(), std::move(callback)));
   // A synchronous completion won't run OnConnectComplete, so record state
   // here.
-  if (rv == OK) {
-    connected_ = true;
-  }
+  pipeline_->did_connect(rv);
   return rv;
 }
 
@@ -135,14 +117,12 @@ int DelayedDatagramSocket::ConnectUsingNetworkAsync(
     const IPEndPoint& address,
     CompletionOnceCallback callback) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  CHECK(!connected_);
+  CHECK(!pipeline_->connected());
   int rv = wrapped_socket_->ConnectUsingNetworkAsync(
       network, address,
       base::BindOnce(&DelayedDatagramSocket::OnConnectComplete,
                      weak_factory_.GetWeakPtr(), std::move(callback)));
-  if (rv == OK) {
-    connected_ = true;
-  }
+  pipeline_->did_connect(rv);
   return rv;
 }
 
@@ -150,22 +130,18 @@ int DelayedDatagramSocket::ConnectUsingDefaultNetworkAsync(
     const IPEndPoint& address,
     CompletionOnceCallback callback) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  CHECK(!connected_);
+  CHECK(!pipeline_->connected());
   int rv = wrapped_socket_->ConnectUsingDefaultNetworkAsync(
       address, base::BindOnce(&DelayedDatagramSocket::OnConnectComplete,
                               weak_factory_.GetWeakPtr(), std::move(callback)));
-  if (rv == OK) {
-    connected_ = true;
-  }
+  pipeline_->did_connect(rv);
   return rv;
 }
 
 void DelayedDatagramSocket::OnConnectComplete(CompletionOnceCallback callback,
                                               int result) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (result == OK) {
-    connected_ = true;
-  }
+  pipeline_->did_connect(result);
   std::move(callback).Run(result);
 }
 
@@ -184,80 +160,39 @@ int DelayedDatagramSocket::Read(IOBuffer* buffer,
   // underlying read path. Note that after a fatal wire-write error this
   // deliberately discards any already-buffered received packets: the socket
   // is dead (see OnInnerWireSendComplete), so Reads fail from here on.
-  if (!connected_) {
+  if (!pipeline_->connected()) {
     return ERR_SOCKET_NOT_CONNECTED;
   }
 
-  // Unlike Write(), Read() has no zero-shaping fast passthrough even when
-  // `config_.rtt` is zero and there is no download throttle. All reads flow
-  // through the read-ahead pipeline so GetLastTos() can report the
-  // per-packet ToS snapshot (see QueuedPacket::tos) and burst timing stays
-  // uniform; a direct passthrough would bypass both.
-  //
-  // Drive the inner read-ahead loop so we keep draining packets from the
-  // kernel even while the caller is between Reads.
+  // All reads use read-ahead so each packet retains its own TOS snapshot.
   EnsureInnerReadInFlight();
-
-  const base::TimeTicks now = base::TimeTicks::Now();
-  if (!receive_queue_.empty() && now >= receive_queue_.front().ready_at) {
+  auto plan = pipeline_->plan_read(NowMicros(), /*consume_error=*/false);
+  if (plan.action == ReadAction::Copy) {
     return CopyFrontPacketInto(buffer, buffer_len);
   }
 
   pending_read_buffer_ = buffer;
   pending_read_buffer_len_ = buffer_len;
   pending_read_callback_ = std::move(callback);
-
-  if ((inner_read_closed_ || recoverable_read_error_) &&
-      receive_queue_.empty()) {
-    // Surface the inner error/EOF (or a one-shot recoverable error)
-    // asynchronously to honour the IO_PENDING contract: the callback -
-    // stashed in `pending_read_callback_` above and consumed by
-    // TryDeliverNextPacket - must fire after Read returns.
+  if (plan.action == ReadAction::Error) {
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE, base::BindOnce(&DelayedDatagramSocket::TryDeliverNextPacket,
                                   weak_factory_.GetWeakPtr()));
-    return ERR_IO_PENDING;
-  }
-
-  if (!receive_queue_.empty()) {
-    // Packet exists but isn't ready yet; the check above used the same
-    // `now`, so `ready_at - now` is strictly positive. Schedule delivery.
-    deliver_timer_.Start(FROM_HERE, receive_queue_.front().ready_at - now,
-                         base::BindOnce(&DelayedDatagramSocket::OnDeliverTimer,
-                                        weak_factory_.GetWeakPtr()));
+  } else if (plan.action == ReadAction::Timer) {
+    ArmDeliverTimer(plan.delay_us);
   }
   return ERR_IO_PENDING;
 }
 
 void DelayedDatagramSocket::EnsureInnerReadInFlight()
     VALID_CONTEXT_REQUIRED(sequence_checker_) {
-  // Iterative pump: process synchronous inner-Read completions inline
-  // rather than via tail-recursion. Bound by `kMaxQueuedPackets` (cap)
-  // and by the throttle's serialization (which sets
-  // `download_throttle_pending_` after each push), so this loop is
-  // self-bounded under load.
-  while (true) {
-    if (inner_read_pending_ || inner_read_closed_ || recoverable_read_error_) {
-      // A recoverable error is awaiting delivery to the caller; pause
-      // read-ahead until the caller consumes it (see ProcessInnerReadResult).
-      return;
-    }
-    if (download_throttle_pending_) {
-      // A throttle RequestBytes is in flight for the previous packet;
-      // serialize the read-ahead pipeline through the throttle so we
-      // don't pile up multiple unbounded requests on the shared link.
-      return;
-    }
-    if (receive_queue_.size() >= kMaxQueuedPackets) {
-      return;  // Backpressure - wait for consumer to drain.
-    }
-    inner_read_pending_ = true;
+  while (pipeline_->start_read()) {
     int rv = wrapped_socket_->Read(
         inner_read_buffer_.get(), kInnerReadBufferSize,
         base::BindOnce(&DelayedDatagramSocket::OnInnerReadComplete,
                        weak_factory_.GetWeakPtr()));
     if (rv == ERR_IO_PENDING) {
-      return;  // OnInnerReadComplete will resume the pump.
+      return;
     }
     ProcessInnerReadResult(rv);
   }
@@ -266,88 +201,49 @@ void DelayedDatagramSocket::EnsureInnerReadInFlight()
 void DelayedDatagramSocket::OnInnerReadComplete(int result) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   ProcessInnerReadResult(result);
-  // Resume the pump in case more inner Reads can be issued now (the
-  // previous one just freed `inner_read_pending_`). If the read completed
-  // with an error/close, ProcessInnerReadResult set `inner_read_closed_`
-  // and this call is an intentional no-op: the pump exits immediately on
-  // that guard. Do not add a defensive early-return here.
   EnsureInnerReadInFlight();
 }
 
 void DelayedDatagramSocket::ProcessInnerReadResult(int result)
     VALID_CONTEXT_REQUIRED(sequence_checker_) {
-  inner_read_pending_ = false;
-
-  if (result < 0) {
-    if (result == ERR_MSG_TOO_BIG) {
-      // The only recoverable per-datagram read error: the oversized datagram
-      // is dropped but the socket stays usable, so don't latch the pump
-      // closed. Surface it once, then pause read-ahead until the caller reads
-      // again (re-reading immediately could spin on a sticky error). Matches
-      // QUIC, which ignores ERR_MSG_TOO_BIG and keeps reading; all other
-      // negative results are terminal and fall through to the latch below.
-      recoverable_read_error_ = result;
-      if (receive_queue_.empty()) {
-        TryDeliverNextPacket();
-      }
+  base::span<const uint8_t> data;
+  DscpAndEcn tos = {DSCP_DEFAULT, ECN_DEFAULT};
+  if (result >= 0) {
+    data = inner_read_buffer_->span().first(static_cast<size_t>(result));
+    tos = wrapped_socket_->GetLastTos();
+  }
+  const bool measure_arrival =
+      result == 0 || (result > 0 && !download_throttle_);
+  auto action =
+      pipeline_->finish_read(measure_arrival ? NowMicros() : 0, result,
+                             base::SpanToRustSlice(data), {tos.dscp, tos.ecn});
+  switch (action) {
+    case ReceiveAction::Wait:
       return;
-    }
-    inner_read_closed_ = true;
-    inner_read_error_ = result;
-    // Wake any pending consumer to surface the error if the queue is empty.
-    if (receive_queue_.empty()) {
+    case ReceiveAction::Deliver:
       TryDeliverNextPacket();
-    }
-    return;
+      return;
+    case ReceiveAction::Throttle:
+      download_throttle_request_ = download_throttle_->RequestBytes(
+          result,
+          base::BindOnce(&DelayedDatagramSocket::OnDownloadThrottleGranted,
+                         weak_factory_.GetWeakPtr()));
+      return;
   }
-
-  // result >= 0 is a datagram (result == 0 is a valid empty UDP datagram).
-  auto inner_span =
-      inner_read_buffer_->span().first(static_cast<size_t>(result));
-  std::vector<uint8_t> data(std::from_range, inner_span);
-  // Snapshot the inner socket's TOS as observed for this packet so
-  // GetLastTos() can later report it independently of subsequent reads.
-  DscpAndEcn packet_tos = wrapped_socket_->GetLastTos();
-
-  // Shared-throttle path, but only for non-empty datagrams: RequestBytes()
-  // requires a positive count, and an empty datagram consumes no link
-  // capacity anyway, so bypass the throttle and enqueue it with propagation
-  // delay only.
-  if (download_throttle_ && result > 0) {
-    // Request `result` bytes from the throttle. The grant time is when the
-    // packet has "finished arriving" off the simulated bottleneck (sharing
-    // capacity with sibling sockets); we then add half-RTT for propagation
-    // in OnDownloadThrottleGranted. Setting `download_throttle_pending_` here
-    // also causes the EnsureInnerReadInFlight pump to exit on its next
-    // iteration, so the read-ahead loop serializes through the throttle.
-    download_throttle_pending_ = true;
-    download_throttle_request_ = download_throttle_->RequestBytes(
-        result, base::BindOnce(
-                    &DelayedDatagramSocket::OnDownloadThrottleGranted,
-                    weak_factory_.GetWeakPtr(), std::move(data), packet_tos));
-    return;
-  }
-
-  // No throttle (unlimited throughput, CHECKed in the constructor), or a
-  // zero-length datagram: the only delay is half-RTT for propagation. The
-  // EnsureInnerReadInFlight pump (our caller) will re-issue another inner
-  // Read on its next iteration if there's still capacity.
-  base::TimeTicks ready_at = base::TimeTicks::Now() + HalfRtt();
-  receive_queue_.emplace_back(std::move(data), ready_at, packet_tos);
-  TryDeliverNextPacket();
 }
 
-void DelayedDatagramSocket::OnDownloadThrottleGranted(std::vector<uint8_t> data,
-                                                      DscpAndEcn tos) {
+void DelayedDatagramSocket::OnDownloadThrottleGranted() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  download_throttle_pending_ = false;
-  // Throttle admitted the packet's bytes; the packet has finished arriving
-  // off the simulated bottleneck. Add half-RTT for propagation before it
-  // becomes available to the consumer.
-  base::TimeTicks ready_at = base::TimeTicks::Now() + HalfRtt();
-  receive_queue_.emplace_back(std::move(data), ready_at, tos);
+  pipeline_->grant_download(NowMicros());
   TryDeliverNextPacket();
   EnsureInnerReadInFlight();
+}
+
+void DelayedDatagramSocket::ArmDeliverTimer(int64_t delay_us) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  deliver_timer_.Start(FROM_HERE, base::Microseconds(delay_us),
+                       base::BindOnce(&DelayedDatagramSocket::OnDeliverTimer,
+                                      weak_factory_.GetWeakPtr()));
 }
 
 void DelayedDatagramSocket::TryDeliverNextPacket() {
@@ -355,68 +251,33 @@ void DelayedDatagramSocket::TryDeliverNextPacket() {
   if (!pending_read_callback_) {
     return;
   }
-
-  if (!receive_queue_.empty()) {
-    const QueuedPacket& front = receive_queue_.front();
-    base::TimeTicks now = base::TimeTicks::Now();
-    if (now < front.ready_at) {
-      // Not ready yet - schedule the timer.
-      if (!deliver_timer_.IsRunning()) {
-        deliver_timer_.Start(
-            FROM_HERE, front.ready_at - now,
-            base::BindOnce(&DelayedDatagramSocket::OnDeliverTimer,
-                           weak_factory_.GetWeakPtr()));
-      }
-      return;
+  auto plan = pipeline_->plan_read(NowMicros(), /*consume_error=*/true);
+  if (plan.action == ReadAction::Wait) {
+    return;
+  }
+  if (plan.action == ReadAction::Timer) {
+    if (!deliver_timer_.IsRunning()) {
+      ArmDeliverTimer(plan.delay_us);
     }
-    // Move the pending state out before CopyFrontPacketInto. That call
-    // triggers read-ahead from the inner socket, which can synchronously
-    // re-enter TryDeliverNextPacket via OnInnerReadComplete; clearing the
-    // pending state first ensures the re-entry sees no Read to fulfill and
-    // returns immediately.
+    return;
+  }
+
+  // Release pending state before copying, since draining a slot can trigger
+  // synchronous read-ahead and re-enter this method.
+  scoped_refptr<IOBuffer> dest_buffer = std::move(pending_read_buffer_);
+  const int dest_len = pending_read_buffer_len_;
+  pending_read_buffer_len_ = 0;
+  CompletionOnceCallback callback = std::move(pending_read_callback_);
+  int result = plan.error;
+  if (plan.action == ReadAction::Copy) {
     deliver_timer_.Stop();
-    scoped_refptr<IOBuffer> dest_buffer = std::move(pending_read_buffer_);
-    int dest_len = pending_read_buffer_len_;
-    pending_read_buffer_len_ = 0;
-    CompletionOnceCallback callback = std::move(pending_read_callback_);
-    int bytes = CopyFrontPacketInto(dest_buffer.get(), dest_len);
-    // Post the consumer's callback through the WeakPtr-bound trampoline so
-    // Close()/dtor cancels it (per the Socket contract) and so the IOBuffer
-    // ref stays alive until the callback fires.
-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE,
-        base::BindOnce(&DelayedDatagramSocket::DispatchPendingCompletion,
-                       weak_factory_.GetWeakPtr(), std::move(dest_buffer),
-                       std::move(callback), bytes));
-    return;
+    result = CopyFrontPacketInto(dest_buffer.get(), dest_len);
   }
-
-  if (inner_read_closed_) {
-    scoped_refptr<IOBuffer> dest_buffer = std::move(pending_read_buffer_);
-    pending_read_buffer_len_ = 0;
-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE,
-        base::BindOnce(&DelayedDatagramSocket::DispatchPendingCompletion,
-                       weak_factory_.GetWeakPtr(), std::move(dest_buffer),
-                       std::move(pending_read_callback_), inner_read_error_));
-    return;
-  }
-
-  if (recoverable_read_error_) {
-    // Surface the one-shot recoverable error and clear it. Read-ahead resumes
-    // on the caller's next Read() (the pump is no longer paused now that the
-    // error is cleared), so the inner socket is re-read rather than staying
-    // latched closed.
-    int error = recoverable_read_error_;
-    recoverable_read_error_ = 0;
-    scoped_refptr<IOBuffer> dest_buffer = std::move(pending_read_buffer_);
-    pending_read_buffer_len_ = 0;
-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE,
-        base::BindOnce(&DelayedDatagramSocket::DispatchPendingCompletion,
-                       weak_factory_.GetWeakPtr(), std::move(dest_buffer),
-                       std::move(pending_read_callback_), error));
-  }
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&DelayedDatagramSocket::DispatchPendingCompletion,
+                     weak_factory_.GetWeakPtr(), std::move(dest_buffer),
+                     std::move(callback), result));
 }
 
 void DelayedDatagramSocket::DispatchPendingCompletion(
@@ -437,25 +298,9 @@ void DelayedDatagramSocket::OnDeliverTimer() {
 int DelayedDatagramSocket::CopyFrontPacketInto(IOBuffer* dest_buffer,
                                                int dest_len)
     VALID_CONTEXT_REQUIRED(sequence_checker_) {
-  CHECK(!receive_queue_.empty());
   CHECK_GT(dest_len, 0);
-  QueuedPacket& front = receive_queue_.front();
-  // Record this packet's TOS so GetLastTos() returns it after delivery, even
-  // when the datagram is too big and gets dropped below.
-  last_delivered_tos_ = front.tos;
-  int result = static_cast<int>(front.data.size());
-  if (result > dest_len) {
-    // Datagram larger than the caller's buffer: return ERR_MSG_TOO_BIG and
-    // drop it, as real UDP does, rather than delivering a silently truncated
-    // packet.
-    result = ERR_MSG_TOO_BIG;
-  } else {
-    dest_buffer->span()
-        .first(front.data.size())
-        .copy_from(base::span(front.data));
-  }
-  receive_queue_.pop_front();
-  // We just freed a slot; keep the kernel pipeline primed.
+  auto dest = dest_buffer->span().first(static_cast<size_t>(dest_len));
+  int result = pipeline_->copy_packet({dest.data(), dest.size()});
   EnsureInnerReadInFlight();
   return result;
 }
@@ -467,7 +312,7 @@ base::expected<DatagramsMetadata, Error> DelayedDatagramSocket::ReadMultiple(
     base::OnceCallback<void(base::expected<DatagramsMetadata, Error>)>
         callback) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (!connected_) {
+  if (!pipeline_->connected()) {
     return base::unexpected(ERR_SOCKET_NOT_CONNECTED);
   }
   // Delegate to Read() via the emulator (crbug.com/515333601) so an active
@@ -493,40 +338,17 @@ int DelayedDatagramSocket::Write(
   // so the contract is uniform across the shaping and passthrough paths.
   CHECK(!callback.is_null());
 
-  // Reject writes on a socket that isn't connected before touching the inner
-  // socket. This covers both the passthrough path below (which would
-  // otherwise forward to an unopened OS socket) and the shaping path (whose
-  // queued write's eventual inner-write failure would be silently dropped
-  // after our synchronous success). If a previous queued write died with a
-  // fatal wire error, surface that error rather than the generic code.
-  if (!connected_) {
-    return latched_write_error_ != OK ? latched_write_error_
-                                      : ERR_SOCKET_NOT_CONNECTED;
-  }
-
-  // No-shaping passthrough: not in queue-shaping mode, so we forward the
-  // inner socket's contract verbatim - synchronous return or ERR_IO_PENDING
-  // followed by the caller's `callback`. The shaping path below intentionally
-  // *always* returns synchronously and discards `callback`; the two return
-  // disciplines are different on purpose.
-  //
-  // A null upload throttle is equivalent to "unlimited upload throughput"
-  // by the constructor invariant; combined with `latency == 0`, there is
-  // nothing to shape and we pass straight through.
-  if (!config_.rtt.is_positive() && !upload_throttle_) {
-    return wrapped_socket_->Write(buffer, buffer_len, std::move(callback),
-                                  traffic_annotation);
-  }
-
-  // If the send queue is saturated, drop the packet (reporting synchronous
-  // success) rather than grow it without bound. We must not pass the packet
-  // straight to the inner socket: that could start a second concurrent inner
-  // Write while a queued one is in flight, which datagram sockets disallow.
-  // Dropping matches UDP's normal loss model.
-  // TODO(crbug.com/496616821): count dropped vs. sent packets and record a
-  // drop-rate histogram once this wrapper is wired into production.
-  if (send_queue_.size() >= kMaxQueuedSendPackets) {
-    return buffer_len;
+  auto plan = pipeline_->plan_write();
+  switch (plan.action) {
+    case WriteAction::Error:
+      return plan.error;
+    case WriteAction::Passthrough:
+      return wrapped_socket_->Write(buffer, buffer_len, std::move(callback),
+                                    traffic_annotation);
+    case WriteAction::Drop:
+      return buffer_len;
+    case WriteAction::Queue:
+      break;
   }
 
   // Copy the bytes into an owned IOBuffer so the caller can release theirs
@@ -552,75 +374,39 @@ int DelayedDatagramSocket::Write(
   send.msg_confirm = current_msg_confirm_;
   send.socket_tag = current_socket_tag_;
 
+  // Queue every throttled packet immediately so that they compete for the
+  // shared link without waiting for older packets to finish propagating.
   if (upload_throttle_) {
-    // Issue the throttle request NOW (not lazily when this packet reaches
-    // the front of the queue): the throttle's FIFO queue is the
-    // bottleneck-link simulation, and packets queued back-to-back must
-    // arrive at the bottleneck simultaneously so their wire-times
-    // serialize at the link rate. Lazy/serialized issuance would instead
-    // pay a full half-RTT propagation delay between each pair of
-    // packets, collapsing throughput.
-    //
-    // `send.send_at` is left default-constructed here; the grant
-    // callback fills it in at the slot pointed to by
-    // `next_send_to_grant_`.
     pending_upload_throttle_requests_.push_back(upload_throttle_->RequestBytes(
         buffer_len,
         base::BindOnce(&DelayedDatagramSocket::OnUploadThrottleGranted,
                        weak_factory_.GetWeakPtr())));
-    send_queue_.push_back(std::move(send));
-  } else {
-    // No throttle → unlimited throughput (CHECKed in the constructor); each
-    // packet's only delay is half-RTT for propagation from its own Write()
-    // time. Push as already-granted to keep the invariant that
-    // `next_send_to_grant_` indexes the first ungranted packet.
-    send.send_at = base::TimeTicks::Now() + HalfRtt();
-    send_queue_.push_back(std::move(send));
-    ++next_send_to_grant_;
   }
-
-  if (!inner_write_pending_ && !send_timer_.IsRunning()) {
-    ScheduleNextWireSend();
-  }
+  pipeline_->queue_send(upload_throttle_ ? 0 : NowMicros());
+  send_queue_.push_back(std::move(send));
+  ScheduleNextWireSend();
   return buffer_len;
 }
 
 void DelayedDatagramSocket::ScheduleNextWireSend()
     VALID_CONTEXT_REQUIRED(sequence_checker_) {
-  if (send_queue_.empty() || inner_write_pending_ || send_timer_.IsRunning()) {
+  if (send_timer_.IsRunning()) {
     return;
   }
-  // The front packet's `send_at` is only valid once its throttle grant has
-  // fired. `next_send_to_grant_` counts the granted front-most packets, so a
-  // zero count means the front packet has not been granted yet; wait for the
-  // grant callback to set send_at (and bump the counter) and re-enter here.
-  if (next_send_to_grant_ == 0) {
+  const int64_t delay_us = pipeline_->next_send_delay(NowMicros());
+  if (delay_us < 0) {
     return;
   }
-  base::TimeTicks now = base::TimeTicks::Now();
-  base::TimeDelta wait = send_queue_.front().send_at - now;
-  if (wait.is_negative()) {
-    wait = base::TimeDelta();
-  }
-  send_timer_.Start(FROM_HERE, wait,
+  send_timer_.Start(FROM_HERE, base::Microseconds(delay_us),
                     base::BindOnce(&DelayedDatagramSocket::OnSendTimer,
                                    weak_factory_.GetWeakPtr()));
 }
 
 void DelayedDatagramSocket::OnUploadThrottleGranted() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  // Grants arrive FIFO from the throttle; the front handle in our deque
-  // is the one that just admitted. Pop it (the request is complete -
-  // dropping the handle is now a no-op).
   CHECK(!pending_upload_throttle_requests_.empty());
   pending_upload_throttle_requests_.pop_front();
-  // Fill in `send_at` on the next ungranted packet. `next_send_to_grant_`
-  // tracks that index exactly (see header comment), so the lookup is
-  // O(1): grants are FIFO, Write() submissions are FIFO, and the
-  // throttle preserves that ordering.
-  CHECK_LT(next_send_to_grant_, send_queue_.size());
-  send_queue_[next_send_to_grant_].send_at = base::TimeTicks::Now() + HalfRtt();
-  ++next_send_to_grant_;
+  pipeline_->grant_upload(NowMicros());
   ScheduleNextWireSend();
 }
 
@@ -631,17 +417,12 @@ void DelayedDatagramSocket::OnSendTimer() {
 
 void DelayedDatagramSocket::DrainOneWireSend()
     VALID_CONTEXT_REQUIRED(sequence_checker_) {
-  if (send_queue_.empty() || inner_write_pending_) {
+  if (!pipeline_->start_send()) {
     return;
   }
+  CHECK(!send_queue_.empty());
   PendingSend send = std::move(send_queue_.front());
   send_queue_.pop_front();
-  // The popped packet had its `send_at` set (ScheduleNextWireSend only
-  // schedules the timer when the front packet is granted), so decrement
-  // the counter to keep it pointing at the first ungranted packet in
-  // the new (post-pop) `send_queue_`.
-  CHECK_GT(next_send_to_grant_, 0u);
-  --next_send_to_grant_;
 
   // Restore the per-packet sender-side state snapshot taken at Write()
   // time so each packet hits the wire with the DSCP/ECN/msg_confirm/tag
@@ -665,7 +446,6 @@ void DelayedDatagramSocket::DrainOneWireSend()
   wrapped_socket_->SetMsgConfirm(send.msg_confirm);
   wrapped_socket_->ApplySocketTag(send.socket_tag);
 
-  inner_write_pending_ = true;
   // `send` (and with it our scoped_refptr) is destroyed at scope end even
   // when this write completes asynchronously; `wrapped_socket_` retains
   // `send.data` per the Socket contract (IOBuffers are reference-counted).
@@ -681,29 +461,14 @@ void DelayedDatagramSocket::DrainOneWireSend()
 
 void DelayedDatagramSocket::OnInnerWireSendComplete(int result) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  inner_write_pending_ = false;
-  if (result < 0 && result != ERR_MSG_TOO_BIG &&
-      result != ERR_NO_BUFFER_SPACE) {
-    // Fatal wire error (e.g. unreachable route). The application already saw
-    // a synchronous success from Write(), so latch the error and tear down:
-    // the next Write() surfaces it, letting consumers observe persistent
-    // failures instead of sending into a black hole. Cancelling the queued
-    // sends' outstanding throttle requests (by destroying their handles)
-    // also releases their tokens back to sibling sockets on the shared link.
-    connected_ = false;
-    latched_write_error_ = result;
+  if (!pipeline_->finish_send(result)) {
+    // Dropping outstanding handles returns link capacity to sibling sockets.
     send_timer_.Stop();
     send_queue_.clear();
     pending_upload_throttle_requests_.clear();
-    next_send_to_grant_ = 0;
     return;
   }
-  // Success, a per-packet error (ERR_MSG_TOO_BIG), or a transient one
-  // (ERR_NO_BUFFER_SPACE): drop the packet as ordinary UDP loss and continue
-  // draining the queue.
-  if (!send_queue_.empty()) {
-    ScheduleNextWireSend();
-  }
+  ScheduleNextWireSend();
 }
 
 // --- Passthrough: Socket ---
@@ -722,25 +487,13 @@ void DelayedDatagramSocket::Close() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   deliver_timer_.Stop();
   send_timer_.Stop();
-  receive_queue_.clear();
+  pipeline_->reset();
   send_queue_.clear();
   pending_read_buffer_ = nullptr;
   pending_read_buffer_len_ = 0;
   pending_read_callback_.Reset();
-  inner_read_pending_ = false;
-  inner_read_closed_ = false;
-  inner_read_error_ = 0;
-  inner_write_pending_ = false;
-  // Cancel any in-flight shared-throttle requests so a Close()-then-
-  // reuse cycle doesn't leave tokens charged against the shared link
-  // on behalf of a request whose completion we will never honour. Token
-  // cancellation releases them to sibling sockets on the same throttle.
   download_throttle_request_ = BandwidthThrottle::CancellationHandle();
-  download_throttle_pending_ = false;
-  recoverable_read_error_ = 0;
-  // Destroying the upload-request handles cancels their requests.
   pending_upload_throttle_requests_.clear();
-  next_send_to_grant_ = 0;
   // Reset per-socket sender-side state so any (currently unsupported)
   // post-Close reuse of this wrapper would not leak the previous
   // session's TOS/tag/msg_confirm settings into the next one.
@@ -749,12 +502,6 @@ void DelayedDatagramSocket::Close() {
   effective_ecn_ = ECN_DEFAULT;
   current_msg_confirm_ = false;
   current_socket_tag_ = SocketTag();
-  connected_ = false;
-  latched_write_error_ = OK;
-  // Reset to the wrapped socket's no-packet-yet default (ToS 0), not the
-  // setter-only NO_CHANGE sentinels, so a post-Close GetLastTos() matches
-  // real UDP semantics.
-  last_delivered_tos_ = {DSCP_DEFAULT, ECN_DEFAULT};
   weak_factory_.InvalidateWeakPtrs();
   wrapped_socket_->Close();
 }
@@ -793,10 +540,10 @@ int DelayedDatagramSocket::SetRecvTos() {
 
 int DelayedDatagramSocket::SetTos(DiffServCodePoint dscp, EcnCodePoint ecn) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (!connected_) {
+  if (!pipeline_->connected()) {
     return ERR_SOCKET_NOT_CONNECTED;
   }
-  if (!config_.rtt.is_positive() && !upload_throttle_) {
+  if (pipeline_->write_passthrough()) {
     // Unshaped passthrough: Writes go straight to the inner socket, so
     // forward the mutation and only record effective state it accepted.
     int rv = wrapped_socket_->SetTos(dscp, ecn);
@@ -832,7 +579,7 @@ void DelayedDatagramSocket::SetMsgConfirm(bool confirm) {
   // In shaping mode this is applied per packet by DrainOneWireSend from the
   // Write()-time snapshot; forwarding it now would instead mutate packets
   // already queued or in flight on the inner socket.
-  if (!config_.rtt.is_positive() && !upload_throttle_) {
+  if (pipeline_->write_passthrough()) {
     wrapped_socket_->SetMsgConfirm(confirm);
   }
 }
@@ -846,7 +593,9 @@ DscpAndEcn DelayedDatagramSocket::GetLastTos() const {
   // Return the TOS snapshotted for the *last packet delivered to the
   // consumer*, not the inner socket's current value (which would belong
   // to a read-ahead packet that hasn't been delivered yet).
-  return last_delivered_tos_;
+  auto tos = pipeline_->last_tos();
+  return {static_cast<DiffServCodePoint>(tos.dscp),
+          static_cast<EcnCodePoint>(tos.ecn)};
 }
 
 // --- Passthrough: DatagramClientSocket ---
@@ -861,7 +610,7 @@ void DelayedDatagramSocket::ApplySocketTag(const SocketTag& tag) {
   // See SetMsgConfirm(): in shaping mode the tag is applied per packet at
   // drain time, so it must not be forwarded while packets are queued or in
   // flight.
-  if (!config_.rtt.is_positive() && !upload_throttle_) {
+  if (pipeline_->write_passthrough()) {
     wrapped_socket_->ApplySocketTag(tag);
   }
 }
@@ -886,12 +635,6 @@ void DelayedDatagramSocket::RegisterQuicConnectionClosePayload(
 
 void DelayedDatagramSocket::UnregisterQuicConnectionClosePayload() {
   wrapped_socket_->UnregisterQuicConnectionClosePayload();
-}
-
-// --- Private ---
-
-base::TimeDelta DelayedDatagramSocket::HalfRtt() const {
-  return config_.rtt / 2;
 }
 
 }  // namespace net

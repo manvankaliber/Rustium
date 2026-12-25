@@ -24,6 +24,7 @@
 #include "net/base/privacy_mode.h"
 #include "net/base/upload_data_stream.h"
 #include "net/dns/public/secure_dns_policy.h"
+#include "net/http/factory_job_policy.rs.h"
 #include "net/http/http_network_session.h"
 #include "net/http/http_response_headers.h"
 #include "net/http/http_server_properties.h"
@@ -89,8 +90,10 @@ bool HttpStreamFactory::IsGetToProxy(const ProxyChain& proxy_chain,
                                      const GURL& origin_url) {
   // Sending proxied GET requests to the last proxy server in the chain is no
   // longer supported for QUIC.
-  return proxy_chain.is_get_to_proxy_allowed() &&
-         proxy_chain.Last().is_https() && origin_url.SchemeIs(url::kHttpScheme);
+  const bool allows_get = proxy_chain.is_get_to_proxy_allowed();
+  return factory_job_policy::get_to_https_proxy(
+      allows_get && proxy_chain.Last().is_https(),
+      origin_url.SchemeIs(url::kHttpScheme));
 }
 
 HttpStreamFactory::StreamRequestInfo::StreamRequestInfo() = default;
@@ -132,8 +135,9 @@ void HttpStreamFactory::ProcessAlternativeServices(
     const NetworkAnonymizationKey& network_anonymization_key,
     const HttpResponseHeaders* headers,
     const url::SchemeHostPort& http_server) {
-  if (!headers->HasHeader(kAlternativeServiceHeader))
+  if (!headers->HasHeader(kAlternativeServiceHeader)) {
     return;
+  }
 
   std::string alternative_service_str =
       headers->GetNormalizedHeader(kAlternativeServiceHeader)

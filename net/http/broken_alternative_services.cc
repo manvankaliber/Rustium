@@ -4,67 +4,29 @@
 
 #include "net/http/broken_alternative_services.h"
 
+#include <iterator>
 #include <ranges>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
+#include "base/check_op.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
-#include "base/memory/singleton.h"
 #include "base/time/tick_clock.h"
 #include "base/time/time.h"
 #include "net/base/features.h"
-#include "net/http/http_server_properties.h"
+#include "net/http/alternative_service_policy.rs.h"
 
 namespace net {
 
-namespace {
-
-// Default broken alternative services, which is used when
-// exponential_backoff_on_initial_delay is false.
-constexpr base::TimeDelta kDefaultBrokenAlternativeProtocolDelay =
-    base::Seconds(300);
-// Subsequent failures result in exponential (base 2) backoff.
-// Given the shortest broken delay is 1s, limit binary shift to limit delay to
-// approximately 2 days.
-const int kBrokenDelayMaxShift = 18;
-// Lower limit of broken alternative service delay.
-constexpr base::TimeDelta kMinBrokenAlternativeProtocolDelay = base::Seconds(1);
-
-base::TimeDelta ComputeBrokenAlternativeServiceExpirationDelay(
-    int broken_count,
-    base::TimeDelta initial_delay,
-    base::TimeDelta max_delay,
-    bool exponential_backoff_on_initial_delay) {
-  DCHECK_GE(broken_count, 0);
-
-  if (initial_delay < kMinBrokenAlternativeProtocolDelay) {
-    initial_delay = kMinBrokenAlternativeProtocolDelay;
-  }
-  if (initial_delay > kDefaultBrokenAlternativeProtocolDelay) {
-    initial_delay = kDefaultBrokenAlternativeProtocolDelay;
-  }
-  if (broken_count == 0) {
-    return initial_delay;
-  }
-  // Limit broken_count to avoid overflow.
-  if (broken_count > kBrokenDelayMaxShift) {
-    broken_count = kBrokenDelayMaxShift;
-  }
-  base::TimeDelta delay;
-  // If the initialDelay flag is on then the first codepath will
-  // always be taken as the other codepath will be deleted if the experiment is
-  // successful.
-  if (exponential_backoff_on_initial_delay ||
-      base::FeatureList::IsEnabled(
-          features::kInitialDelayForBrokenAlternativeService)) {
-    delay = initial_delay * (1 << broken_count);
-  } else {
-    delay = kDefaultBrokenAlternativeProtocolDelay * (1 << (broken_count - 1));
-  }
-  return std::min(delay, max_delay);
-}
-
-}  // namespace
+struct BrokenAlternativeServices::ExpirationIndex {
+  rust::Box<alternative_service_policy::ExpirationOrder> order =
+      alternative_service_policy::new_expiration_order();
+  // The last native list node at each expiration. The Rust order indexes
+  // distinct deadlines, and native list order breaks ties between services.
+  std::unordered_map<int64_t, BrokenAlternativeServiceList::iterator> tails;
+};
 
 BrokenAlternativeService::BrokenAlternativeService(
     const AlternativeService& alternative_service,
@@ -89,6 +51,7 @@ BrokenAlternativeServices::BrokenAlternativeServices(
     const base::TickClock* clock)
     : delegate_(delegate),
       clock_(clock),
+      expiration_index_(std::make_unique<ExpirationIndex>()),
       recently_broken_alternative_services_(
           max_recently_broken_alternative_service_entries),
       initial_delay_(
@@ -102,6 +65,8 @@ BrokenAlternativeServices::~BrokenAlternativeServices() = default;
 
 void BrokenAlternativeServices::Clear() {
   expiration_timer_.Stop();
+  expiration_index_->order->clear_expirations();
+  expiration_index_->tails.clear();
   broken_alternative_service_list_.clear();
   broken_alternative_service_map_.clear();
   recently_broken_alternative_services_.Clear();
@@ -138,16 +103,28 @@ void BrokenAlternativeServices::MarkBrokenImpl(
 
   auto it =
       recently_broken_alternative_services_.Get(broken_alternative_service);
-  int broken_count = 0;
-  if (it == recently_broken_alternative_services_.end()) {
-    recently_broken_alternative_services_.Put(broken_alternative_service, 1);
+  const bool was_recently_broken =
+      it != recently_broken_alternative_services_.end();
+  const int broken_count = was_recently_broken ? it->second : 0;
+  DCHECK_GE(broken_count, 0);
+  // Read the experiment only on the legacy retry path, where it can change
+  // the delay calculation.
+  const bool backoff_on_initial_delay =
+      exponential_backoff_on_initial_delay_ ||
+      (broken_count > 0 &&
+       base::FeatureList::IsEnabled(
+           features::kInitialDelayForBrokenAlternativeService));
+  const auto retry = alternative_service_policy::plan_broken_service_retry(
+      broken_count, initial_delay_.InMicroseconds(),
+      max_delay_.InMicroseconds(), backoff_on_initial_delay);
+  if (was_recently_broken) {
+    it->second = retry.next_broken_count;
   } else {
-    broken_count = it->second++;
+    recently_broken_alternative_services_.Put(broken_alternative_service,
+                                              retry.next_broken_count);
   }
-  base::TimeTicks expiration =
-      clock_->NowTicks() + ComputeBrokenAlternativeServiceExpirationDelay(
-                               broken_count, initial_delay_, max_delay_,
-                               exponential_backoff_on_initial_delay_);
+  const base::TimeTicks expiration =
+      clock_->NowTicks() + base::Microseconds(retry.delay_us);
   // Return if alternative service is already in expiration queue.
   BrokenAlternativeServiceList::iterator list_it;
   if (!AddToBrokenListAndMap(broken_alternative_service, expiration,
@@ -216,8 +193,7 @@ void BrokenAlternativeServices::Confirm(
   auto map_it =
       broken_alternative_service_map_.find(broken_alternative_service);
   if (map_it != broken_alternative_service_map_.end()) {
-    broken_alternative_service_list_.erase(map_it->second);
-    broken_alternative_service_map_.erase(map_it);
+    EraseBrokenListEntry(map_it);
   }
 
   auto it =
@@ -246,11 +222,6 @@ void BrokenAlternativeServices::SetBrokenAndRecentlyBrokenAlternativeServices(
         recently_broken_alternative_services) {
   DCHECK(broken_alternative_service_list);
   DCHECK(recently_broken_alternative_services);
-
-  base::TimeTicks next_expiration =
-      broken_alternative_service_list_.empty()
-          ? base::TimeTicks::Max()
-          : broken_alternative_service_list_.front().second;
 
   // Add |recently_broken_alternative_services| to
   // |recently_broken_alternative_services_|.
@@ -305,21 +276,31 @@ void BrokenAlternativeServices::SetBrokenAndRecentlyBrokenAlternativeServices(
     ++list_it;
   }
 
-  // Sort |broken_alternative_service_list_| by expiration time. This operation
-  // does not invalidate list iterators, so |broken_alternative_service_map_|
-  // does not need to be updated.
-  broken_alternative_service_list_.sort(
-      [](const std::pair<BrokenAlternativeService, base::TimeTicks>& lhs,
-         const std::pair<BrokenAlternativeService, base::TimeTicks>& rhs)
-          -> bool { return lhs.second < rhs.second; });
+  // Reorder the existing nodes, keeping the map's iterators and preserving
+  // the precedence of restored services over live services at equal times.
+  std::vector<BrokenAlternativeServiceList::iterator> entries;
+  std::vector<int64_t> expiration_times;
+  entries.reserve(broken_alternative_service_list_.size());
+  expiration_times.reserve(broken_alternative_service_list_.size());
+  for (auto entry = broken_alternative_service_list_.begin();
+       entry != broken_alternative_service_list_.end(); ++entry) {
+    entries.push_back(entry);
+    expiration_times.push_back(entry->second.since_origin().InMicroseconds());
+  }
+  const auto plan = expiration_index_->order->restore_expirations(
+      rust::Slice<const int64_t>(expiration_times));
+  expiration_index_->tails.clear();
+  for (size_t index : plan.order) {
+    auto entry = entries[index];
+    broken_alternative_service_list_.splice(
+        broken_alternative_service_list_.end(),
+        broken_alternative_service_list_, entry);
+    expiration_index_->tails.insert_or_assign(expiration_times[index], entry);
+  }
 
-  base::TimeTicks new_next_expiration =
-      broken_alternative_service_list_.empty()
-          ? base::TimeTicks::Max()
-          : broken_alternative_service_list_.front().second;
-
-  if (new_next_expiration != next_expiration)
+  if (plan.reschedule) {
     ScheduleBrokenAlternateProtocolMappingsExpiration();
+  }
 }
 
 void BrokenAlternativeServices::SetDelayParams(
@@ -359,59 +340,66 @@ bool BrokenAlternativeServices::AddToBrokenListAndMap(
     return false;
   }
 
-  // Iterate from end of |broken_alternative_service_list_| to find where to
-  // insert it to keep the list sorted by expiration time.
-  auto list_it = broken_alternative_service_list_.end();
-  while (list_it != broken_alternative_service_list_.begin()) {
-    --list_it;
-    if (list_it->second <= expiration) {
-      ++list_it;
-      break;
-    }
+  const int64_t expiration_us = expiration.since_origin().InMicroseconds();
+  const auto position =
+      expiration_index_->order->insert_expiration(expiration_us);
+  auto list_it = broken_alternative_service_list_.begin();
+  if (position.has_predecessor) {
+    list_it = std::next(expiration_index_->tails.at(position.predecessor_us));
   }
-
-  // Insert |broken_alternative_service| into the list and the map.
-  list_it = broken_alternative_service_list_.insert(
-      list_it, std::pair(broken_alternative_service, expiration));
+  list_it = broken_alternative_service_list_.emplace(
+      list_it, broken_alternative_service, expiration);
+  expiration_index_->tails.insert_or_assign(expiration_us, list_it);
   broken_alternative_service_map_.emplace(broken_alternative_service, list_it);
 
   *it = list_it;
   return true;
 }
 
-void BrokenAlternativeServices::ExpireBrokenAlternateProtocolMappings() {
-  base::TimeTicks now = clock_->NowTicks();
-
-  while (!broken_alternative_service_list_.empty()) {
-    auto it = broken_alternative_service_list_.begin();
-    if (now < it->second) {
-      break;
+void BrokenAlternativeServices::EraseBrokenListEntry(
+    BrokenMap::iterator map_it) {
+  auto entry = map_it->second;
+  const int64_t expiration_us = entry->second.since_origin().InMicroseconds();
+  auto tail = expiration_index_->tails.find(expiration_us);
+  DCHECK(tail != expiration_index_->tails.end());
+  if (entry == tail->second) {
+    if (entry != broken_alternative_service_list_.begin() &&
+        std::prev(entry)->second == entry->second) {
+      tail->second = std::prev(entry);
+    } else {
+      expiration_index_->tails.erase(tail);
+      expiration_index_->order->remove_expiration(expiration_us);
     }
-
-    delegate_->OnExpireBrokenAlternativeService(
-        it->first.alternative_service, it->first.network_anonymization_key);
-
-    broken_alternative_service_map_.erase(it->first);
-    broken_alternative_service_list_.erase(it);
   }
-
-  if (!broken_alternative_service_list_.empty())
-    ScheduleBrokenAlternateProtocolMappingsExpiration();
+  broken_alternative_service_list_.erase(entry);
+  broken_alternative_service_map_.erase(map_it);
 }
 
-void BrokenAlternativeServices ::
+void BrokenAlternativeServices::ExpireBrokenAlternateProtocolMappings() {
+  const int64_t now_us = clock_->NowTicks().since_origin().InMicroseconds();
+  while (expiration_index_->order->has_expired_services(now_us)) {
+    auto it = broken_alternative_service_list_.begin();
+    delegate_->OnExpireBrokenAlternativeService(
+        it->first.alternative_service, it->first.network_anonymization_key);
+    EraseBrokenListEntry(broken_alternative_service_map_.find(it->first));
+  }
+
+  if (!broken_alternative_service_list_.empty()) {
+    ScheduleBrokenAlternateProtocolMappingsExpiration();
+  }
+}
+
+void BrokenAlternativeServices::
     ScheduleBrokenAlternateProtocolMappingsExpiration() {
   DCHECK(!broken_alternative_service_list_.empty());
-  base::TimeTicks now = clock_->NowTicks();
-  base::TimeTicks next_expiration =
-      broken_alternative_service_list_.front().second;
-  base::TimeDelta delay =
-      next_expiration > now ? next_expiration - now : base::TimeDelta();
+  const int64_t now_us = clock_->NowTicks().since_origin().InMicroseconds();
+  const base::TimeDelta delay = base::Microseconds(
+      expiration_index_->order->next_expiration_delay_us(now_us));
   expiration_timer_.Stop();
   expiration_timer_.Start(
       FROM_HERE, delay,
       base::BindOnce(
-          &BrokenAlternativeServices ::ExpireBrokenAlternateProtocolMappings,
+          &BrokenAlternativeServices::ExpireBrokenAlternateProtocolMappings,
           weak_ptr_factory_.GetWeakPtr()));
 }
 

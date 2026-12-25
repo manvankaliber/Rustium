@@ -16,7 +16,6 @@
 #include "base/containers/queue.h"
 #include "base/containers/span.h"
 #include "base/functional/callback.h"
-#include "base/i18n/streaming_utf8_validator.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/time/time.h"
@@ -288,30 +287,8 @@ class NET_EXPORT WebSocketChannel {
   // within the ReadFrames() loop and does not need to call ReadFrames() itself.
   [[nodiscard]] ChannelState OnReadDone(bool synchronous, int result);
 
-  // Handles a single frame that the object has received enough of to process.
-  // May call |event_interface_| methods, send responses to the server, and
-  // change the value of |state_|.
-  //
-  // This method performs sanity checks on the frame that are needed regardless
-  // of the current state. Then, calls the HandleFrameByState() method below
-  // which performs the appropriate action(s) depending on the current state.
+  // Handles a received frame. May call event handlers or change channel state.
   [[nodiscard]] ChannelState HandleFrame(std::unique_ptr<WebSocketFrame> frame);
-
-  // Handles a single frame depending on the current state. It's used by the
-  // HandleFrame() method.
-  [[nodiscard]] ChannelState HandleFrameByState(
-      const WebSocketFrameHeader::OpCode opcode,
-      bool final,
-      base::span<const char> payload);
-
-  // Forwards a received data frame to the event interface, if connected.
-  // Fails the channel if continuation frame state is inconsistent with
-  // |expecting_to_handle_continuation_|. Also checks the UTF-8 validity of
-  // text frames.
-  [[nodiscard]] ChannelState HandleDataFrame(
-      WebSocketFrameHeader::OpCode opcode,
-      bool final,
-      base::span<const char> payload);
 
   // Handles an incoming close frame with |code| and |reason|.
   [[nodiscard]] ChannelState HandleCloseFrame(uint16_t code,
@@ -367,6 +344,9 @@ class NET_EXPORT WebSocketChannel {
   // informs the |event_interface_| if appropriate.
   void CloseTimeout();
 
+  // Reports the peer's close status, or abnormal closure if it sent none.
+  void DropAfterClose(bool clean_transport);
+
   // The URL of the remote server.
   GURL socket_url_;
 
@@ -417,13 +397,8 @@ class NET_EXPORT WebSocketChannel {
   // used to track the close state.
   State state_ = FRESHLY_CONSTRUCTED;
 
-  // UTF-8 validator for outgoing Text messages.
-  base::StreamingUtf8Validator outgoing_utf8_validator_;
-  bool sending_text_message_ = false;
-
-  // UTF-8 validator for incoming Text messages.
-  base::StreamingUtf8Validator incoming_utf8_validator_;
-  bool receiving_text_message_ = false;
+  struct Protocol;
+  std::unique_ptr<Protocol> protocol_;
 
   // Timestamp when this channel was created (for NetLog tracking).
   // This is captured at WebSocketChannel construction time, which occurs after
@@ -437,13 +412,6 @@ class NET_EXPORT WebSocketChannel {
   // during state transitions. Synthetic WEBSOCKET_ALIVE events are also
   // replayed for pre-existing connections when NetLog capture starts.
   NetLogWithSource net_log_;
-
-  // True if we are in the middle of receiving a message.
-  bool expecting_to_handle_continuation_ = false;
-
-  // True if we have already sent the type (Text or Binary) of the current
-  // message to the renderer. This can be false if the message is empty so far.
-  bool initial_frame_forwarded_ = false;
 
   // True if we're waiting for OnReadDone() callback.
   bool is_reading_ = false;

@@ -16,6 +16,10 @@
 
 namespace net {
 
+namespace websocket_negotiation {
+struct DeflateState;
+}
+
 // A WebSocketDeflateParameters represents permessage-deflate extension
 // parameters. This class is used either for request and response.
 class NET_EXPORT_PRIVATE WebSocketDeflateParameters {
@@ -104,9 +108,14 @@ class NET_EXPORT_PRIVATE WebSocketDeflateParameters {
   }
 
   // Return true if |bits| is valid as a max_window_bits value.
-  static bool IsValidWindowBits(int bits) { return 8 <= bits && bits <= 15; }
+  static bool IsValidWindowBits(int bits);
 
  private:
+  friend class WebSocketHandshakeStreamBase;
+
+  websocket_negotiation::DeflateState ToRustState() const;
+  void ApplyRustState(const websocket_negotiation::DeflateState& state);
+
   struct WindowBits {
     WindowBits() : WindowBits(0, false, false) {}
     WindowBits(int16_t bits, bool is_specified, bool has_value)

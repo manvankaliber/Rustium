@@ -4,6 +4,7 @@
 
 #include "net/reporting/reporting_header_parser.h"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -11,12 +12,9 @@
 #include <vector>
 
 #include "base/check.h"
-#include "base/feature_list.h"
-#include "base/functional/bind.h"
-#include "base/json/json_reader.h"
+#include "base/containers/span.h"
 #include "base/time/time.h"
 #include "base/values.h"
-#include "net/base/features.h"
 #include "net/base/isolation_info.h"
 #include "net/base/network_anonymization_key.h"
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
@@ -24,6 +22,7 @@
 #include "net/reporting/reporting_context.h"
 #include "net/reporting/reporting_delegate.h"
 #include "net/reporting/reporting_endpoint.h"
+#include "net/reporting/reporting_header_parser.rs.h"
 #include "net/reporting/reporting_target_type.h"
 
 namespace net {
@@ -39,227 +38,137 @@ const char kMaxAgeKey[] = "max_age";
 const char kPriorityKey[] = "priority";
 const char kWeightKey[] = "weight";
 
-bool IsAbsolutePath(const std::string& endpoint_url) {
-  if (endpoint_url.empty()) {
-    return false;
-  }
+namespace parser = reporting_header_parser;
 
-  // handle with '/'
-  if (endpoint_url.size() == 1) {
-    return endpoint_url[0] == '/';
+std::optional<GURL> ResolveEndpoint(const std::string& value,
+                                    const url::Origin& origin,
+                                    bool is_document_endpoint) {
+  const auto bytes = base::as_byte_span(value);
+  switch (parser::endpoint_url_action(
+      rust::Slice<const uint8_t>(bytes.data(), bytes.size()),
+      is_document_endpoint)) {
+    case parser::UrlAction::Reject:
+      return std::nullopt;
+    case parser::UrlAction::Resolve:
+      return origin.GetURL().Resolve(value);
+    case parser::UrlAction::Parse:
+      return GURL(value);
   }
-
-  // Support path-absolute-URL string with exactly one leading "/"
-  return endpoint_url[0] == '/' && endpoint_url[1] != '/';
+  return std::nullopt;
 }
 
-// Processes a single endpoint url string parsed from header.
-//
-// |endpoint_url_string| is the string value of the endpoint URL.
-// |header_origin_url| is the origin URL that sent the header.
-//
-// |endpoint_url_out| is the endpoint URL parsed out of the string.
-// Returns true on success or false if url was invalid.
-bool ProcessEndpointURLString(const std::string& endpoint_url_string,
-                              const url::Origin& header_origin,
-                              GURL& endpoint_url_out) {
-  if (IsAbsolutePath(endpoint_url_string)) {
-    endpoint_url_out = header_origin.GetURL().Resolve(endpoint_url_string);
-  } else {
-    endpoint_url_out = GURL(endpoint_url_string);
-  }
-  if (!endpoint_url_out.is_valid())
-    return false;
-  if (!endpoint_url_out.SchemeIsCryptographic())
-    return false;
-  return true;
+int ReadEndpointParameter(const base::DictValue& dict,
+                          std::string_view key,
+                          int default_value) {
+  const base::Value* value = dict.Find(key);
+  return value ? value->GetIfInt().value_or(-1) : default_value;
 }
 
-// Processes a single endpoint tuple received in a Report-To header.
-//
-// |origin| is the origin that sent the Report-To header.
-//
-// |value| is the parsed JSON value of the endpoint tuple.
-//
-// |*endpoint_info_out| will contain the endpoint URL parsed out of the tuple.
-// Returns true on success or false if endpoint was discarded.
-bool ProcessEndpoint(ReportingDelegate* delegate,
-                     const ReportingEndpointGroupKey& group_key,
-                     const base::Value& value,
-                     ReportingEndpoint::EndpointInfo* endpoint_info_out) {
-  const base::DictValue* dict = value.GetIfDict();
-  if (!dict)
-    return false;
-
-  const std::string* endpoint_url_string = dict->FindString(kUrlKey);
-  if (!endpoint_url_string)
-    return false;
-
-  GURL endpoint_url;
-  // V0 endpoints should have an origin.
-  DCHECK(group_key.origin.has_value());
-  if (!ProcessEndpointURLString(*endpoint_url_string, group_key.origin.value(),
-                                endpoint_url)) {
-    return false;
+std::optional<ReportingEndpoint::EndpointInfo> ParseEndpoint(
+    ReportingDelegate* delegate,
+    const url::Origin& origin,
+    const std::string& value,
+    const base::DictValue* report_to_fields) {
+  std::optional<GURL> url = ResolveEndpoint(
+      value, origin, /*is_document_endpoint=*/!report_to_fields);
+  if (!url) {
+    return std::nullopt;
   }
-  endpoint_info_out->url = std::move(endpoint_url);
-
-  int priority = ReportingEndpoint::EndpointInfo::kDefaultPriority;
-  if (const base::Value* priority_value = dict->Find(kPriorityKey)) {
-    if (!priority_value->is_int())
-      return false;
-    priority = priority_value->GetInt();
+  const bool valid = url->is_valid();
+  if (!parser::valid_endpoint_url(valid,
+                                  valid && url->SchemeIsCryptographic())) {
+    return std::nullopt;
   }
-  if (priority < 0)
-    return false;
-  endpoint_info_out->priority = priority;
 
-  int weight = ReportingEndpoint::EndpointInfo::kDefaultWeight;
-  if (const base::Value* weight_value = dict->Find(kWeightKey)) {
-    if (!weight_value->is_int())
-      return false;
-    weight = weight_value->GetInt();
+  ReportingEndpoint::EndpointInfo info;
+  info.url = std::move(*url);
+  if (report_to_fields) {
+    info.priority =
+        ReadEndpointParameter(*report_to_fields, kPriorityKey, info.priority);
+    if (!parser::valid_endpoint_parameter(info.priority)) {
+      return std::nullopt;
+    }
+    info.weight =
+        ReadEndpointParameter(*report_to_fields, kWeightKey, info.weight);
+    if (!parser::valid_endpoint_parameter(info.weight)) {
+      return std::nullopt;
+    }
   }
-  if (weight < 0)
-    return false;
-  endpoint_info_out->weight = weight;
 
-  return delegate->CanSetClient(group_key.origin.value(),
-                                endpoint_info_out->url);
+  if (!delegate->CanSetClient(origin, info.url)) {
+    return std::nullopt;
+  }
+  return info;
 }
 
-// Processes a single endpoint group tuple received in a Report-To header.
-//
-// |origin| is the origin that sent the Report-To header.
-//
-// |value| is the parsed JSON value of the endpoint group tuple.
-// Returns true on successfully adding a non-empty group, or false if endpoint
-// group was discarded or processed as a deletion.
 bool ProcessEndpointGroup(
     ReportingDelegate* delegate,
     ReportingCache* cache,
     const NetworkAnonymizationKey& network_anonymization_key,
     const url::Origin& origin,
     const base::Value& value,
-    ReportingEndpointGroup* parsed_endpoint_group_out) {
+    ReportingEndpointGroup* group) {
   const base::DictValue* dict = value.GetIfDict();
-  if (!dict)
-    return false;
-
-  std::string group_name = kDefaultGroupName;
-  if (const base::Value* maybe_group_name = dict->Find(kGroupKey)) {
-    if (!maybe_group_name->is_string())
-      return false;
-    group_name = maybe_group_name->GetString();
-  }
-  // The target_type is set to kDeveloper because enterprise endpoints are
-  // created on a different path.
-  ReportingEndpointGroupKey group_key(network_anonymization_key, origin,
-                                      group_name,
-                                      ReportingTargetType::kDeveloper);
-  parsed_endpoint_group_out->group_key = group_key;
-
-  int ttl_sec = dict->FindInt(kMaxAgeKey).value_or(-1);
-  if (ttl_sec < 0)
-    return false;
-  // max_age: 0 signifies removal of the endpoint group.
-  if (ttl_sec == 0) {
-    cache->RemoveEndpointGroup(group_key);
+  if (!dict) {
     return false;
   }
-  parsed_endpoint_group_out->ttl = base::Seconds(ttl_sec);
 
-  std::optional<bool> subdomains_bool = dict->FindBool(kIncludeSubdomainsKey);
-  if (subdomains_bool && subdomains_bool.value()) {
-    // Disallow eTLDs from setting include_subdomains endpoint groups.
-    GURL gurl = origin.GetURL();
-    if (registry_controlled_domains::GetRegistry(
-            gurl, registry_controlled_domains::INCLUDE_UNKNOWN_REGISTRIES,
-            registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES) == "") {
+  const base::Value* name_value = dict->Find(kGroupKey);
+  const std::string* name = name_value ? name_value->GetIfString() : nullptr;
+  const bool valid_name = !name_value || name;
+  const int ttl = valid_name ? dict->FindInt(kMaxAgeKey).value_or(-1) : -1;
+  const auto action = parser::report_to_group_action(ttl);
+  if (action == parser::GroupAction::Ignore) {
+    return false;
+  }
+
+  group->group_key = ReportingEndpointGroupKey(
+      network_anonymization_key, origin, name ? *name : kDefaultGroupName,
+      ReportingTargetType::kDeveloper);
+  if (action == parser::GroupAction::Remove) {
+    cache->RemoveEndpointGroup(group->group_key);
+    return false;
+  }
+  group->ttl = base::Seconds(ttl);
+
+  const bool include_subdomains =
+      dict->FindBool(kIncludeSubdomainsKey).value_or(false);
+  const bool has_registry =
+      include_subdomains &&
+      !registry_controlled_domains::GetRegistry(
+           origin.GetURL(),
+           registry_controlled_domains::INCLUDE_UNKNOWN_REGISTRIES,
+           registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES)
+           .empty();
+  switch (parser::subdomain_action(include_subdomains, has_registry)) {
+    case parser::SubdomainAction::Reject:
       return false;
-    }
-
-    parsed_endpoint_group_out->include_subdomains = OriginSubdomains::INCLUDE;
+    case parser::SubdomainAction::Include:
+      group->include_subdomains = OriginSubdomains::INCLUDE;
+      break;
+    case parser::SubdomainAction::Exclude:
+      break;
   }
 
   const base::ListValue* endpoint_list = dict->FindList(kEndpointsKey);
-  if (!endpoint_list)
+  if (!endpoint_list) {
     return false;
-
-  std::vector<ReportingEndpoint::EndpointInfo> endpoints;
-
+  }
   for (const base::Value& endpoint : *endpoint_list) {
-    ReportingEndpoint::EndpointInfo parsed_endpoint;
-    if (ProcessEndpoint(delegate, group_key, endpoint, &parsed_endpoint))
-      endpoints.push_back(std::move(parsed_endpoint));
+    const base::DictValue* fields = endpoint.GetIfDict();
+    const std::string* url = fields ? fields->FindString(kUrlKey) : nullptr;
+    if (url) {
+      auto info = ParseEndpoint(delegate, origin, *url, fields);
+      if (info) {
+        group->endpoints.push_back(std::move(*info));
+      }
+    }
   }
 
-  // Remove the group if it is empty.
-  if (endpoints.empty()) {
-    cache->RemoveEndpointGroup(group_key);
+  if (group->endpoints.empty()) {
+    cache->RemoveEndpointGroup(group->group_key);
     return false;
   }
-
-  parsed_endpoint_group_out->endpoints = std::move(endpoints);
-
-  return true;
-}
-
-// Processes a single endpoint tuple received in a Reporting-Endpoints header.
-//
-// |group_key| is the key for the endpoint group this endpoint belongs.
-// |endpoint_url_string| is the endpoint url as received in the header.
-//
-// |endpoint_info_out| is the endpoint info parsed out of the value.
-bool ProcessEndpoint(ReportingDelegate* delegate,
-                     const ReportingEndpointGroupKey& group_key,
-                     const std::string& endpoint_url_string,
-                     ReportingEndpoint::EndpointInfo& endpoint_info_out) {
-  if (endpoint_url_string.empty())
-    return false;
-
-  GURL endpoint_url;
-  // Document endpoints should have an origin.
-  DCHECK(group_key.origin.has_value());
-  if (!ProcessEndpointURLString(endpoint_url_string, group_key.origin.value(),
-                                endpoint_url)) {
-    return false;
-  }
-  endpoint_info_out.url = std::move(endpoint_url);
-  // Reporting-Endpoints endpoint doesn't have prioirty/weight so set to
-  // default.
-  endpoint_info_out.priority =
-      ReportingEndpoint::EndpointInfo::kDefaultPriority;
-  endpoint_info_out.weight = ReportingEndpoint::EndpointInfo::kDefaultWeight;
-
-  return delegate->CanSetClient(group_key.origin.value(),
-                                endpoint_info_out.url);
-}
-
-// Process a single endpoint received in a Reporting-Endpoints header.
-bool ProcessV1Endpoint(ReportingDelegate* delegate,
-                       ReportingCache* cache,
-                       const base::UnguessableToken& reporting_source,
-                       const NetworkAnonymizationKey& network_anonymization_key,
-                       const url::Origin& origin,
-                       const std::string& endpoint_name,
-                       const std::string& endpoint_url_string,
-                       ReportingEndpoint& parsed_endpoint_out) {
-  DCHECK(!reporting_source.is_empty());
-  // The target_type is set to kDeveloper because enterprise endpoints are
-  // created on a different path.
-  ReportingEndpointGroupKey group_key(network_anonymization_key,
-                                      reporting_source, origin, endpoint_name,
-                                      ReportingTargetType::kDeveloper);
-  parsed_endpoint_out.group_key = group_key;
-
-  ReportingEndpoint::EndpointInfo parsed_endpoint;
-
-  if (!ProcessEndpoint(delegate, group_key, endpoint_url_string,
-                       parsed_endpoint)) {
-    return false;
-  }
-  parsed_endpoint_out.info = std::move(parsed_endpoint);
   return true;
 }
 
@@ -268,8 +177,9 @@ bool ProcessV1Endpoint(ReportingDelegate* delegate,
 std::optional<base::flat_map<std::string, std::string>> ParseReportingEndpoints(
     const std::string& header) {
   // Ignore empty header values.
-  if (header.empty())
+  if (header.empty()) {
     return std::nullopt;
+  }
   std::optional<structured_headers::Dictionary> header_dict =
       structured_headers::ParseDictionary(header);
   if (!header_dict) {
@@ -339,12 +249,15 @@ void ReportingHeaderParser::ProcessParsedReportingEndpointsHeader(
 
   std::vector<ReportingEndpoint> parsed_header;
 
-  for (const auto& member : header) {
-    ReportingEndpoint parsed_endpoint;
-    if (ProcessV1Endpoint(delegate, cache, reporting_source,
-                          network_anonymization_key, origin, member.first,
-                          member.second, parsed_endpoint)) {
-      parsed_header.push_back(std::move(parsed_endpoint));
+  for (const auto& [name, url] : header) {
+    auto info =
+        ParseEndpoint(delegate, origin, url, /*report_to_fields=*/nullptr);
+    if (info) {
+      parsed_header.emplace_back(
+          ReportingEndpointGroupKey(network_anonymization_key, reporting_source,
+                                    origin, name,
+                                    ReportingTargetType::kDeveloper),
+          *info);
     }
   }
 

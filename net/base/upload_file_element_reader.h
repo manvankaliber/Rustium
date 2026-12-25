@@ -74,22 +74,8 @@ class NET_EXPORT UploadFileElementReader : public UploadElementReader {
            CompletionOnceCallback callback) override;
 
  private:
-  enum class State {
-    // No async operation is pending.
-    IDLE,
+  struct RustState;
 
-    // The ordered sequence of events started by calling Init().
-
-    // Opens file. State is skipped if file already open.
-    OPEN,
-    OPEN_COMPLETE,
-    SEEK,
-    GET_FILE_INFO,
-    GET_FILE_INFO_COMPLETE,
-
-    // There is no READ state as reads are always started immediately on Read().
-    READ_COMPLETE,
-  };
   FRIEND_TEST_ALL_PREFIXES(ElementsUploadDataStreamTest, FileSmallerThanLength);
   FRIEND_TEST_ALL_PREFIXES(HttpNetworkTransactionTest,
                            UploadFileSmallerThanLength);
@@ -97,11 +83,8 @@ class NET_EXPORT UploadFileElementReader : public UploadElementReader {
   int DoLoop(int result);
 
   int DoOpen();
-  int DoOpenComplete(int result);
   int DoSeek();
-  int DoGetFileInfo(int result);
-  int DoGetFileInfoComplete(int result);
-  int DoReadComplete(int result);
+  int DoGetFileInfo();
 
   void OnIOComplete(int result);
 
@@ -118,16 +101,11 @@ class NET_EXPORT UploadFileElementReader : public UploadElementReader {
   const uint64_t range_length_;
   const base::Time expected_modification_time_;
   std::unique_ptr<FileStream> file_stream_;
-  uint64_t content_length_ = 0;
-  uint64_t bytes_remaining_ = 0;
+  std::unique_ptr<RustState> state_;
 
-  // File information. Only valid during GET_FILE_INFO_COMPLETE state.
+  // File information supplied by the GetFileInfo callback.
   base::File::Info file_info_;
-
-  State next_state_ = State::IDLE;
   CompletionOnceCallback pending_callback_;
-  // True if Init() was called while an async operation was in progress.
-  bool init_called_while_operation_pending_ = false;
 
   base::WeakPtrFactory<UploadFileElementReader> weak_ptr_factory_{this};
 };

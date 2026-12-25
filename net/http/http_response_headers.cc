@@ -20,6 +20,7 @@
 #include "base/byte_size.h"
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "base/format_macros.h"
 #include "base/logging.h"
 #include "base/metrics/histogram_macros.h"
@@ -40,6 +41,8 @@
 #include "net/http/http_log_util.h"
 #include "net/http/http_status_code.h"
 #include "net/http/http_util.h"
+#include "net/http/response_cache.rs.h"
+#include "net/http/response_parse.rs.h"
 #include "net/http/structured_headers.h"
 #include "net/log/net_log_capture_mode.h"
 #include "net/log/net_log_values.h"
@@ -57,34 +60,27 @@ namespace {
 // These headers are RFC 2616 hop-by-hop headers;
 // not to be stored by caches.
 const char* const kHopByHopResponseHeaders[] = {
-  "connection",
-  "proxy-connection",
-  "keep-alive",
-  "trailer",
-  "transfer-encoding",
-  "upgrade"
-};
+    "connection", "proxy-connection",  "keep-alive",
+    "trailer",    "transfer-encoding", "upgrade"};
 
 // These headers are challenge response headers;
 // not to be stored by caches.
-const char* const kChallengeResponseHeaders[] = {
-  "www-authenticate",
-  "proxy-authenticate"
-};
+const char* const kChallengeResponseHeaders[] = {"www-authenticate",
+                                                 "proxy-authenticate"};
 
 // These headers are cookie setting headers;
 // not to be stored by caches or disclosed otherwise.
 const char* const kCookieResponseHeaders[] = {
-  "set-cookie",
-  "set-cookie2",
-  "clear-site-data",
+    "set-cookie",
+    "set-cookie2",
+    "clear-site-data",
 };
 
 // By default, do not cache Strict-Transport-Security.
 // This avoids erroneously re-processing it on page loads from cache ---
 // it is defined to be valid only on live and error-free HTTPS connections.
 const char* const kSecurityStateHeaders[] = {
-  "strict-transport-security",
+    "strict-transport-security",
 };
 
 // These response headers are not copied from a 304/206 response to the cached
@@ -114,21 +110,20 @@ const char* const kNonUpdatedHeaders[] = {
 // Some header prefixes mean "Don't copy this header from a 304 response.".
 // Rather than listing all the relevant headers, we can consolidate them into
 // this list:
-const char* const kNonUpdatedHeaderPrefixes[] = {
-  "x-content-",
-  "x-webkit-"
-};
+const char* const kNonUpdatedHeaderPrefixes[] = {"x-content-", "x-webkit-"};
 
 constexpr char kActivateStorageAccessHeader[] = "activate-storage-access";
 
 bool ShouldUpdateHeader(std::string_view name) {
   for (const auto* header : kNonUpdatedHeaders) {
-    if (base::EqualsCaseInsensitiveASCII(name, header))
+    if (base::EqualsCaseInsensitiveASCII(name, header)) {
       return false;
+    }
   }
   for (const auto* prefix : kNonUpdatedHeaderPrefixes) {
-    if (base::StartsWith(name, prefix, base::CompareCase::INSENSITIVE_ASCII))
+    if (base::StartsWith(name, prefix, base::CompareCase::INSENSITIVE_ASCII)) {
       return false;
+    }
   }
   return true;
 }
@@ -159,58 +154,51 @@ ALWAYS_INLINE void CheckDoesNotHaveEmbeddedNulls(std::string_view str) {
   CHECK(!HasEmbeddedNulls(str));
 }
 
-ALWAYS_INLINE void RemoveLeadingSpaces(std::string_view* s) {
-  s->remove_prefix(std::min(s->find_first_not_of(' '), s->size()));
+rust::Slice<const uint8_t> ResponseBytes(std::string_view input) {
+  return base::SpanToRustSlice(base::as_byte_span(input));
 }
 
-// Parses `status` for response code and status text. Returns the response code,
-// and appends the response code and trimmed status text preceded by a space to
-// `append_to`. For example, given the input " 404 Not found " would return 404
-// and append " 404 Not found" to `append_to`. The odd calling convention is
-// necessary to avoid extra copies in the implementation of
-// HttpResponseHeaders::ParseStatusLine().
-int ParseStatus(std::string_view status, std::string& append_to) {
-  // Skip whitespace. Tabs are not skipped, for backwards compatibility.
-  RemoveLeadingSpaces(&status);
+void LogVersionError(response_parse::VersionError error) {
+  switch (error) {
+    case response_parse::VersionError::None:
+      break;
+    case response_parse::VersionError::MissingStatusLine:
+      DVLOG(1) << "missing status line";
+      break;
+    case response_parse::VersionError::MissingVersion:
+      DVLOG(1) << "missing version";
+      break;
+    case response_parse::VersionError::MalformedVersion:
+      DVLOG(1) << "malformed version";
+      break;
+    case response_parse::VersionError::MalformedVersionNumber:
+      DVLOG(1) << "malformed version number";
+      break;
+  }
+}
 
-  auto first_non_digit = std::ranges::find_if(
-      status, [](char c) { return !base::IsAsciiDigit(c); });
+struct StatusParts {
+  std::string_view code;
+  std::string_view text;
+};
 
-  if (first_non_digit == status.begin()) {
+StatusParts GetStatusParts(std::string_view input,
+                           const response_parse::Status& status) {
+  if (status.source == response_parse::StatusSource::MissingStatus) {
+    DVLOG(1) << "missing response status; assuming 200 OK";
+    return {"200", "OK"};
+  }
+  if (status.source == response_parse::StatusSource::MissingNumber) {
     DVLOG(1) << "missing response status number; assuming 200";
-    append_to.append(" 200");
-    return HTTP_OK;
+    return {"200", {}};
   }
 
-  const std::string_view code(status.begin(), first_non_digit);
-  append_to.push_back(' ');
-  append_to.append(code);
-  int response_code = -1;
-  // For backwards compatibility, overlarge response codes are permitted.
-  // base::StringToInt will clamp the value to INT_MAX.
-  base::StringToInt(code, &response_code);
-  CHECK_GE(response_code, 0);
-
-  status.remove_prefix(first_non_digit - status.begin());
-
-  // Skip whitespace. Tabs are not skipped, as before.
-  RemoveLeadingSpaces(&status);
-
-  // Trim trailing whitespace. Tabs are not trimmed.
-  const size_t last_non_space_pos = status.find_last_not_of(' ');
-  if (last_non_space_pos != std::string_view::npos) {
-    status.remove_suffix(status.size() - last_non_space_pos - 1);
+  const std::string_view text =
+      input.substr(status.text_begin, status.text_len);
+  if (!text.empty()) {
+    CheckDoesNotHaveEmbeddedNulls(text);
   }
-
-  if (status.empty()) {
-    return response_code;
-  }
-
-  CheckDoesNotHaveEmbeddedNulls(status);
-
-  append_to.push_back(' ');
-  append_to.append(status);
-  return response_code;
+  return {input.substr(status.code_begin, status.code_len), text};
 }
 
 }  // namespace
@@ -272,8 +260,9 @@ HttpResponseHeaders::HttpResponseHeaders(std::string_view raw_input)
 HttpResponseHeaders::HttpResponseHeaders(base::PickleIterator* iter)
     : response_code_(-1) {
   std::string raw_input;
-  if (iter->ReadString(&raw_input))
+  if (iter->ReadString(&raw_input)) {
     Parse(raw_input);
+  }
 }
 
 HttpResponseHeaders::HttpResponseHeaders(
@@ -285,13 +274,17 @@ HttpResponseHeaders::HttpResponseHeaders(
   // This must match the behaviour of Parse(). We don't use Parse() because
   // avoiding the overhead of parsing is the point of this constructor.
 
-  std::string formatted_status;
-  response_code_ = ParseStatus(status, formatted_status);
+  const auto parsed_status =
+      response_parse::parse_status(ResponseBytes(status));
+  const auto [code, text] = GetStatusParts(status, parsed_status);
+  response_code_ = parsed_status.response_code;
+  const size_t formatted_status_size =
+      1 + code.size() + (text.empty() ? 0 : 1 + text.size());
 
   // First calculate how big the output will be so that we can allocate the
   // right amount of memory.
   size_t expected_size = 8;  // "HTTP/x.x"
-  expected_size += formatted_status.size();
+  expected_size += formatted_status_size;
   expected_size += 2;  // "\0\0" (status line terminator + trailing terminator)
   size_t expected_parsed_size = 0;
 
@@ -348,18 +341,18 @@ HttpResponseHeaders::HttpResponseHeaders(
       ++pos;
     };
 
-    // Cache `formatted_status` in a `string_view` so the compiler knows writes
-    // through `char* p` cannot alias its size, and prove upfront that all 6
-    // status-line writes fit so the compiler eliminates their individual
-    // `CHECK`s.
-    const std::string_view formatted_status_view = formatted_status;
     CHECK_LE(9u, n);
-    CHECK_LE(formatted_status_view.size(), n - 9);
+    CHECK_LE(formatted_status_size, n - 9);
     write_str("HTTP/");
     write_char('0' + major);
     write_char('.');
     write_char('0' + minor);
-    write_str(formatted_status_view);
+    write_char(' ');
+    write_str(code);
+    if (!text.empty()) {
+      write_char(' ');
+      write_str(text);
+    }
     write_char('\0');
 
     for (size_t index = 0; index < headers.size(); ++index) {
@@ -471,7 +464,8 @@ void HttpResponseHeaders::Update(const HttpResponseHeaders& new_headers) {
 
     // Locate the start of the next header.
     size_t k = i;
-    while (++k < new_parsed.size() && new_parsed[k].is_continuation()) {}
+    while (++k < new_parsed.size() && new_parsed[k].is_continuation()) {
+    }
     --k;
 
     auto name = new_headers.header_name(new_parsed[i]);
@@ -500,7 +494,8 @@ void HttpResponseHeaders::MergeWithHeaders(std::string raw_headers,
 
     // Locate the start of the next header.
     size_t k = i;
-    while (++k < parsed_.size() && parsed_[k].is_continuation()) {}
+    while (++k < parsed_.size() && parsed_[k].is_continuation()) {
+    }
     --k;
 
     std::string name = base::ToLowerASCII(header_name(parsed_[i]));
@@ -558,8 +553,9 @@ void HttpResponseHeaders::RemoveHeaderLine(const std::string& name,
   while (EnumerateHeaderLines(&iter, &old_header_name, &old_header_value)) {
     std::string old_header_name_lowercase = base::ToLowerASCII(old_header_name);
     if (name_lowercase == old_header_name_lowercase &&
-        value == old_header_value)
+        value == old_header_value) {
       continue;
+    }
 
     new_raw_headers.append(old_header_name);
     new_raw_headers.push_back(':');
@@ -631,8 +627,9 @@ void HttpResponseHeaders::UpdateWithNewRange(const HttpByteRange& byte_range,
   int64_t end = byte_range.last_byte_position();
   int64_t range_len = end - start + 1;
 
-  if (replace_status_line)
+  if (replace_status_line) {
     ReplaceStatusLine("HTTP/1.1 206 Partial Content");
+  }
 
   AddHeader(kRangeHeader,
             base::StringPrintf("bytes %" PRId64 "-%" PRId64 "/%" PRId64, start,
@@ -641,51 +638,21 @@ void HttpResponseHeaders::UpdateWithNewRange(const HttpByteRange& byte_range,
 }
 
 void HttpResponseHeaders::Parse(std::string_view raw_input) {
+  const auto block =
+      response_parse::parse_raw_headers(ResponseBytes(raw_input));
   raw_headers_.reserve(raw_input.size());
-  // TODO(crbug.com/40277776): Call reserve() on `parsed_` with an
-  // appropriate value.
+  ParseStatusLine(raw_input.substr(0, block.status_end), block.has_headers);
+  raw_headers_.push_back('\0');
 
-  // ParseStatusLine adds a normalized status line to raw_headers_
-  size_t line_end = raw_input.find('\0');
-  // has_headers = true, if there is any data following the status line.
-  // Used by ParseStatusLine() to decide if a HTTP/0.9 is really a HTTP/1.0.
-  bool has_headers =
-      (line_end != std::string::npos && (line_end + 1) != raw_input.size() &&
-       raw_input[line_end + 1] != '\0');
-  ParseStatusLine(raw_input.substr(0, line_end), has_headers);
-  raw_headers_.push_back('\0');  // Terminate status line with a null.
+  const size_t headers_begin = raw_headers_.size();
+  raw_headers_.append(raw_input.substr(block.headers_begin));
+  raw_headers_.append(block.missing_nuls, '\0');
 
-  if (line_end == std::string::npos) {
-    raw_headers_.push_back('\0');  // Ensure the headers end with a double null.
-
-    DCHECK_EQ('\0', raw_headers_[raw_headers_.size() - 2]);
-    DCHECK_EQ('\0', raw_headers_[raw_headers_.size() - 1]);
-    return;
-  }
-
-  // Length of the written status line, including the terminating null byte.
-  size_t status_line_len = raw_headers_.size();
-
-  // Now, we add the rest of the raw headers to `raw_headers_`, and begin
-  // parsing it (to populate our `parsed_` vector).
-  raw_headers_.append(raw_input.substr(line_end + 1));
-
-  // Ensure the headers end with a double null.
-  while (raw_headers_.size() < 2 ||
-         raw_headers_[raw_headers_.size() - 2] != '\0' ||
-         raw_headers_[raw_headers_.size() - 1] != '\0') {
-    raw_headers_.push_back('\0');
-  }
-
-  HttpUtil::HeadersIterator headers(
-      std::string_view(raw_headers_).substr(status_line_len),
-      std::string(1, '\0'));
-  while (headers.GetNext()) {
-    AddHeaderContainingCommas(status_line_len + headers.name_begin(),
-                              status_line_len + headers.name_end(),
-                              status_line_len + headers.values_begin(),
-                              status_line_len + headers.values_end(),
-                              raw_headers_);
+  parsed_.reserve(parsed_.size() + block.headers.size());
+  for (const auto& header : block.headers) {
+    parsed_.push_back(
+        {headers_begin + header.name_begin, headers_begin + header.name_end,
+         headers_begin + header.value_begin, headers_begin + header.value_end});
   }
 
   DCHECK_EQ('\0', raw_headers_[raw_headers_.size() - 2]);
@@ -700,8 +667,9 @@ std::optional<std::string> HttpResponseHeaders::GetNormalizedHeader(
   std::optional<std::string> value;
   for (size_t i = 0; i < parsed_.size();) {
     i = FindHeader(i, name);
-    if (i == std::string::npos)
+    if (i == std::string::npos) {
       break;
+    }
 
     if (value) {
       value->append(", ");
@@ -711,8 +679,9 @@ std::optional<std::string> HttpResponseHeaders::GetNormalizedHeader(
 
     size_t value_begin = parsed_[i].value_begin;
     size_t value_end = parsed_[i].value_end;
-    while (++i < parsed_.size() && parsed_[i].is_continuation())
+    while (++i < parsed_.size() && parsed_[i].is_continuation()) {
       value_end = parsed_[i].value_end;
+    }
     value->append(subrange(value_begin, value_end));
   }
 
@@ -737,8 +706,9 @@ std::string HttpResponseHeaders::GetStatusText() const {
   CHECK(begin != end);
   // See if there is another space.
   begin = std::find(begin, end, ' ');
-  if (begin == end)
+  if (begin == end) {
     return std::string();
+  }
   ++begin;
   CHECK(begin != end);
   return std::string(begin, end);
@@ -748,8 +718,9 @@ bool HttpResponseHeaders::EnumerateHeaderLines(size_t* iter,
                                                std::string* name,
                                                std::string* value) const {
   size_t i = *iter;
-  if (i == parsed_.size())
+  if (i == parsed_.size()) {
     return false;
+  }
 
   DCHECK(!parsed_[i].is_continuation());
 
@@ -757,8 +728,9 @@ bool HttpResponseHeaders::EnumerateHeaderLines(size_t* iter,
 
   size_t value_begin = parsed_[i].value_begin;
   size_t value_end = parsed_[i].value_end;
-  while (++i < parsed_.size() && parsed_[i].is_continuation())
+  while (++i < parsed_.size() && parsed_[i].is_continuation()) {
     value_end = parsed_[i].value_end;
+  }
 
   value->assign(subrange(value_begin, value_end));
 
@@ -785,8 +757,9 @@ std::optional<std::string_view> HttpResponseHeaders::EnumerateHeader(
     return std::nullopt;
   }
 
-  if (iter)
+  if (iter) {
     *iter = i + 1;
+  }
   return header_value(parsed_[i]);
 }
 
@@ -822,86 +795,37 @@ bool HttpResponseHeaders::HasHeader(std::string_view name) const {
 
 HttpResponseHeaders::~HttpResponseHeaders() = default;
 
-// Note: this implementation implicitly assumes that line_end points at a valid
-// sentinel character (such as '\0').
 // static
 HttpVersion HttpResponseHeaders::ParseVersion(std::string_view line) {
-  size_t p = 0;
-
-  // RFC9112 Section 2.3:
-  // HTTP-version  = HTTP-name "/" DIGIT "." DIGIT
-  // HTTP-name     = %s"HTTP"
-
-  if (!base::StartsWith(line, "http", base::CompareCase::INSENSITIVE_ASCII)) {
-    DVLOG(1) << "missing status line";
-    return HttpVersion();
-  }
-
-  p += 4;
-
-  if (p >= line.size() || line[p] != '/') {
-    DVLOG(1) << "missing version";
-    return HttpVersion();
-  }
-
-  size_t dot = line.find('.', p);
-  if (dot == std::string_view::npos || dot + 1 == line.size()) {
-    DVLOG(1) << "malformed version";
-    return HttpVersion();
-  }
-
-  ++p;  // from / to first digit.
-  ++dot;  // from . to second digit.
-
-  if (!(base::IsAsciiDigit(line[p]) && base::IsAsciiDigit(line[dot]))) {
-    DVLOG(1) << "malformed version number";
-    return HttpVersion();
-  }
-
-  uint16_t major = line[p] - '0';
-  uint16_t minor = line[dot] - '0';
-
-  return HttpVersion(major, minor);
+  const auto version = response_parse::parse_version(ResponseBytes(line));
+  LogVersionError(version.error);
+  return HttpVersion(version.major, version.minor);
 }
 
-// Note: this implementation implicitly assumes that line_end points at a valid
-// sentinel character (such as '\0').
 void HttpResponseHeaders::ParseStatusLine(std::string_view line,
                                           bool has_headers) {
-  // Extract the version number
-  HttpVersion parsed_http_version = ParseVersion(line);
-
-  // Clamp the version number to one of: {0.9, 1.0, 1.1, 2.0}
-  if (parsed_http_version == HttpVersion(0, 9) && !has_headers) {
-    http_version_ = HttpVersion(0, 9);
-    raw_headers_ = "HTTP/0.9";
-  } else if (parsed_http_version == HttpVersion(2, 0)) {
-    http_version_ = HttpVersion(2, 0);
-    raw_headers_ = "HTTP/2.0";
-  } else if (parsed_http_version >= HttpVersion(1, 1)) {
-    http_version_ = HttpVersion(1, 1);
-    raw_headers_ = "HTTP/1.1";
-  } else {
-    // Treat everything else like HTTP 1.0
-    http_version_ = HttpVersion(1, 0);
-    raw_headers_ = "HTTP/1.0";
-  }
-  if (parsed_http_version != http_version_) {
+  const auto result =
+      response_parse::parse_status_line(ResponseBytes(line), has_headers);
+  LogVersionError(result.original_version.error);
+  http_version_ = HttpVersion(result.major, result.minor);
+  if (http_version_ != HttpVersion(result.original_version.major,
+                                   result.original_version.minor)) {
     DVLOG(1) << "assuming HTTP/" << http_version_.major_value() << "."
              << http_version_.minor_value();
   }
 
-  // TODO(eroman): this doesn't make sense if ParseVersion failed.
-  size_t space = line.find(' ');
-
-  if (space == std::string_view::npos) {
-    DVLOG(1) << "missing response status; assuming 200 OK";
-    raw_headers_.append(" 200 OK");
-    response_code_ = HTTP_OK;
-    return;
+  const auto [code, text] = GetStatusParts(line, result.status);
+  response_code_ = result.status.response_code;
+  raw_headers_ = "HTTP/";
+  raw_headers_.push_back('0' + result.major);
+  raw_headers_.push_back('.');
+  raw_headers_.push_back('0' + result.minor);
+  raw_headers_.push_back(' ');
+  raw_headers_.append(code);
+  if (!text.empty()) {
+    raw_headers_.push_back(' ');
+    raw_headers_.append(text);
   }
-
-  response_code_ = ParseStatus(line.substr(space + 1), raw_headers_);
 }
 
 size_t HttpResponseHeaders::FindHeader(size_t from,
@@ -923,20 +847,33 @@ size_t HttpResponseHeaders::FindHeader(size_t from,
 
 std::optional<base::TimeDelta> HttpResponseHeaders::ParseSeconds(
     std::string_view value) const {
-  // 1*DIGIT with leading and trailing spaces, as described at
-  // https://datatracker.ietf.org/doc/html/rfc7234#section-1.2.1.
-  value = base::TrimString(value, " ", base::TRIM_ALL);
-  if (value.empty() || !std::ranges::all_of(value, absl::ascii_isdigit)) {
+  const int64_t micros =
+      response_cache::parse_cache_seconds(ResponseBytes(value));
+  if (micros < 0) {
     return std::nullopt;
   }
-  int64_t seconds = 0;
-  base::StringToInt64(value, &seconds);
-  // We ignore the return value because we've already checked the input
-  // string. For the overflow case we use
-  // base::TimeDelta::FiniteMax().InSeconds().
-  seconds = std::min(seconds, base::TimeDelta::FiniteMax().InSeconds());
-  return base::Seconds(seconds);
+  return base::Microseconds(micros);
 }
+
+namespace {
+
+std::optional<base::TimeDelta> ResponseCacheDelta(int64_t micros) {
+  if (micros < 0) {
+    return std::nullopt;
+  }
+  return base::Microseconds(micros);
+}
+
+int64_t ResponseCacheTime(Time time) {
+  return time.ToDeltaSinceWindowsEpoch().InMicroseconds();
+}
+
+response_cache::OptionalTime ResponseCacheOptionalTime(
+    const std::optional<Time>& time) {
+  return {time.has_value(), ResponseCacheTime(time.value_or(Time()))};
+}
+
+}  // namespace
 
 std::string_view HttpResponseHeaders::subrange(size_t begin, size_t end) const {
   return std::string_view(raw_headers_).substr(begin, end - begin);
@@ -1068,62 +1005,34 @@ void HttpResponseHeaders::AddHeaderNotContainingCommas(size_t name_begin,
 }
 
 void HttpResponseHeaders::AddNonCacheableHeaders(HeaderSet* result) const {
-  // Add server specified transients.  Any 'cache-control: no-cache="foo,bar"'
-  // headers present in the response specify additional headers that we should
-  // not store in the cache.
-  const char kPrefix[] = "no-cache=\"";
-  const size_t kPrefixLen = sizeof(kPrefix) - 1;
-
-  std::optional<std::string_view> value;
-  size_t iter = 0;
-  while ((value = EnumerateHeader(&iter, kCacheControl))) {
-    // If the value is smaller than the prefix and a terminal quote, skip
-    // it.
-    if (value->size() <= kPrefixLen ||
-        value->compare(0, kPrefixLen, kPrefix) != 0) {
-      continue;
-    }
-    // if it doesn't end with a quote, then treat as malformed
-    if (value->back() != '\"') {
-      continue;
-    }
-
-    // process the value as a comma-separated list of items. Each
-    // item can be wrapped by linear white space.
-
-    // Remove the prefix and close quote.
-    std::string_view remaining =
-        value->substr(kPrefixLen, value->size() - kPrefixLen - 1);
-    // Use base::KEEP_WHITESPACE despite trimming each item so can use the HTTP
-    // definition of whitespace.
-    std::vector<std::string_view> items = base::SplitStringPiece(
-        remaining, /*separators=*/",", base::KEEP_WHITESPACE,
-        base::SPLIT_WANT_NONEMPTY);
-    for (std::string_view item : items) {
-      // Trim off leading and trailing whitespace in this item.
-      item = HttpUtil::TrimLWS(item);
-
-      // If the header is not empty, lowercase and insert into set.
-      if (!item.empty()) {
-        result->insert(base::ToLowerASCII(item));
+  for (size_t iter = 0; auto value = EnumerateHeader(&iter, kCacheControl);) {
+    const auto bytes = ResponseBytes(*value);
+    for (size_t offset = 0;;) {
+      const auto name = response_cache::next_non_cacheable_name(bytes, offset);
+      if (name.len == 0) {
+        break;
       }
+      result->insert(base::ToLowerASCII(value->substr(name.start, name.len)));
     }
   }
 }
 
 void HttpResponseHeaders::AddHopByHopHeaders(HeaderSet* result) {
-  for (const auto* header : kHopByHopResponseHeaders)
+  for (const auto* header : kHopByHopResponseHeaders) {
     result->insert(std::string(header));
+  }
 }
 
 void HttpResponseHeaders::AddCookieHeaders(HeaderSet* result) {
-  for (const auto* header : kCookieResponseHeaders)
+  for (const auto* header : kCookieResponseHeaders) {
     result->insert(std::string(header));
+  }
 }
 
 void HttpResponseHeaders::AddChallengeHeaders(HeaderSet* result) {
-  for (const auto* header : kChallengeResponseHeaders)
+  for (const auto* header : kChallengeResponseHeaders) {
     result->insert(std::string(header));
+  }
 }
 
 void HttpResponseHeaders::AddHopContentRangeHeaders(HeaderSet* result) {
@@ -1131,8 +1040,9 @@ void HttpResponseHeaders::AddHopContentRangeHeaders(HeaderSet* result) {
 }
 
 void HttpResponseHeaders::AddSecurityStateHeaders(HeaderSet* result) {
-  for (const auto* header : kSecurityStateHeaders)
+  for (const auto* header : kSecurityStateHeaders) {
     result->insert(std::string(header));
+  }
 }
 
 void HttpResponseHeaders::GetMimeTypeAndCharset(std::string* mime_type,
@@ -1168,8 +1078,9 @@ bool HttpResponseHeaders::GetCharset(std::string* charset) const {
 }
 
 bool HttpResponseHeaders::IsRedirect(std::string* location) const {
-  if (!IsRedirectResponseCode(response_code_))
+  if (!IsRedirectResponseCode(response_code_)) {
     return false;
+  }
 
   // If we lack a Location header, then we can't treat this as a redirect.
   // We assume that the first non-empty location value is the target URL that
@@ -1177,8 +1088,9 @@ bool HttpResponseHeaders::IsRedirect(std::string* location) const {
   size_t i = std::string::npos;
   do {
     i = FindHeader(++i, "location");
-    if (i == std::string::npos)
+    if (i == std::string::npos) {
       return false;
+    }
     // If the location value is empty, then it doesn't count.
   } while (parsed_[i].value_begin == parsed_[i].value_end);
 
@@ -1241,44 +1153,32 @@ bool HttpResponseHeaders::IsRedirectResponseCode(int response_code) {
           response_code == HTTP_PERMANENT_REDIRECT);
 }
 
-// From RFC 2616 section 13.2.4:
-//
-// The calculation to determine if a response has expired is quite simple:
-//
-//   response_is_fresh = (freshness_lifetime > current_age)
-//
-// Of course, there are other factors that can force a response to always be
-// validated or re-fetched.
-//
-// From RFC 5861 section 3, a stale response may be used while revalidation is
-// performed in the background if
-//
-//   freshness_lifetime + stale_while_revalidate > current_age
-//
 ValidationType HttpResponseHeaders::RequiresValidation(
     Time request_time,
     Time response_time,
     Time current_time) const {
-  FreshnessLifetimes lifetimes = GetFreshnessLifetimes(response_time);
-  if (lifetimes.freshness.is_zero() && lifetimes.staleness.is_zero())
+  const FreshnessLifetimes lifetimes = GetFreshnessLifetimes(response_time);
+  if (lifetimes.freshness.is_zero() && lifetimes.staleness.is_zero()) {
     return VALIDATION_SYNCHRONOUS;
+  }
 
-  base::TimeDelta age =
+  const base::TimeDelta age =
       GetCurrentAge(request_time, response_time, current_time);
-
-  if (lifetimes.freshness > age)
-    return VALIDATION_NONE;
-
-  if (lifetimes.freshness + lifetimes.staleness > age)
-    return VALIDATION_ASYNCHRONOUS;
-
-  return VALIDATION_SYNCHRONOUS;
+  switch (response_cache::requires_validation(
+      lifetimes.freshness.InMicroseconds(),
+      lifetimes.staleness.InMicroseconds(), age.InMicroseconds())) {
+    case response_cache::Validation::None:
+      return VALIDATION_NONE;
+    case response_cache::Validation::Asynchronous:
+      return VALIDATION_ASYNCHRONOUS;
+    case response_cache::Validation::Synchronous:
+      return VALIDATION_SYNCHRONOUS;
+  }
 }
 
 bool HttpResponseHeaders::HasCacheRestriction() const {
   for (size_t iter = 0; auto value = EnumerateHeader(&iter, kCacheControl);) {
-    if (base::EqualsCaseInsensitiveASCII(*value, kNoCache) ||
-        base::EqualsCaseInsensitiveASCII(*value, kNoStore)) {
+    if (response_cache::is_cache_restriction(ResponseBytes(*value))) {
       return true;
     }
   }
@@ -1287,223 +1187,62 @@ bool HttpResponseHeaders::HasCacheRestriction() const {
 
 HttpResponseHeaders::CacheControlFreshnessDirectives
 HttpResponseHeaders::ParseCacheControlDirectivesForFreshness() const {
-  CacheControlFreshnessDirectives directives;
+  response_cache::FreshnessDirectives directives{false, false, -1, -1};
   for (size_t iter = 0; auto value = EnumerateHeader(&iter, kCacheControl);) {
-    // Result of calling base::RemovePrefix() for values that have prefixes.
-    // nullopt if the prefix that is searched for is not present.
-    std::optional<std::string_view> with_prefix_removed;
-    if (base::EqualsCaseInsensitiveASCII(*value, kImmutable)) {
-      directives.immutable = true;
-    } else if (base::EqualsCaseInsensitiveASCII(*value, kMustRevalidate)) {
-      directives.must_revalidate = true;
-    } else if (!directives.max_age &&
-               (with_prefix_removed = base::RemovePrefix(
-                    *value, kMaxAge, base::CompareCase::INSENSITIVE_ASCII))) {
-      directives.max_age = ParseSeconds(*with_prefix_removed);
-    } else if (!directives.stale_while_revalidate &&
-               (with_prefix_removed =
-                    base::RemovePrefix(*value, kStaleWhileRevalidate,
-                                       base::CompareCase::INSENSITIVE_ASCII))) {
-      directives.stale_while_revalidate = ParseSeconds(*with_prefix_removed);
-    }
+    response_cache::update_freshness_directives(ResponseBytes(*value),
+                                                directives);
   }
-  return directives;
+  return {directives.immutable, directives.must_revalidate,
+          ResponseCacheDelta(directives.max_age_us),
+          ResponseCacheDelta(directives.stale_while_revalidate_us)};
 }
 
-// From RFC 2616 section 13.2.4:
-//
-// The max-age directive takes priority over Expires, so if max-age is present
-// in a response, the calculation is simply:
-//
-//   freshness_lifetime = max_age
-//
-// Otherwise, if Expires is present in the response, the calculation is:
-//
-//   freshness_lifetime = expires_value - date_value
-//
-// Note that neither of these calculations is vulnerable to clock skew, since
-// all of the information comes from the origin server.
-//
-// Also, if the response does have a Last-Modified time, the heuristic
-// expiration value SHOULD be no more than some fraction of the interval since
-// that time. A typical setting of this fraction might be 10%:
-//
-//   freshness_lifetime = (date_value - last_modified_value) * 0.10
-//
-// If the stale-while-revalidate directive is present, then it is used to set
-// the |staleness| time, unless it overridden by another directive.
-//
 HttpResponseHeaders::FreshnessLifetimes
 HttpResponseHeaders::GetFreshnessLifetimes(Time response_time) const {
-  FreshnessLifetimes lifetimes;
-  // Check for headers that force a response to never be fresh.  For backwards
-  // compat, we treat "Pragma: no-cache" as a synonym for "Cache-Control:
-  // no-cache" even though RFC 2616 does not specify it. "Cache-Control:
-  // immutable" overrides the legacy Pragma behavior when the
-  // kCacheControlImmutable feature is enabled.
+  if (HasCacheRestriction()) {
+    return {};
+  }
+
+  const auto [immutable, must_revalidate, max_age, stale_while_revalidate] =
+      ParseCacheControlDirectivesForFreshness();
   // TODO(crbug.com/41253661): Override LOAD_VALIDATE_CACHE load flag when
   // immutable.
-
-  if (HasCacheRestriction()) {
-    return lifetimes;
-  }
-
-  auto [immutable, must_revalidate, max_age, stale_while_revalidate] =
-      ParseCacheControlDirectivesForFreshness();
-  if (HasHeaderValue("pragma", "no-cache") &&
-      (!immutable ||
-       !base::FeatureList::IsEnabled(features::kCacheControlImmutable))) {
-    return lifetimes;
-  }
-  // Cache-Control directive must_revalidate overrides stale-while-revalidate.
-  lifetimes.staleness =
-      must_revalidate ? base::TimeDelta()
-                      : stale_while_revalidate.value_or(base::TimeDelta());
-
-  // NOTE: "Cache-Control: max-age" overrides Expires, so we only check the
-  // Expires header after checking for max-age in GetFreshnessLifetimes.  This
-  // is important since "Expires: <date in the past>" means not fresh, but
-  // it should not trump a max-age value.
-  if (max_age) {
-    lifetimes.freshness = max_age.value();
-    return lifetimes;
-  }
-
-  // If there is no Date header, then assume that the server response was
-  // generated at the time when we received the response.
-  Time date_value = GetDateValue().value_or(response_time);
-
-  std::optional<Time> expires_value = GetExpiresValue();
-  if (expires_value) {
-    // The expires value can be a date in the past!
-    if (expires_value > date_value) {
-      lifetimes.freshness = expires_value.value() - date_value;
-      return lifetimes;
+  const response_cache::FreshnessDirectives directives{
+      immutable, must_revalidate,
+      max_age.value_or(base::Microseconds(-1)).InMicroseconds(),
+      stale_while_revalidate.value_or(base::Microseconds(-1)).InMicroseconds()};
+  const bool pragma_no_cache = HasHeaderValue("pragma", "no-cache");
+  const auto decision = response_cache::freshness_from_directives(
+      directives, pragma_no_cache,
+      pragma_no_cache && immutable &&
+          base::FeatureList::IsEnabled(features::kCacheControlImmutable));
+  auto lifetimes = decision.lifetimes;
+  if (decision.needs_dates) {
+    const Time date = GetDateValue().value_or(response_time);
+    const auto expires = GetExpiresValue();
+    std::optional<Time> last_modified;
+    if (!expires &&
+        response_cache::uses_last_modified(response_code_, must_revalidate)) {
+      last_modified = GetLastModifiedValue();
     }
-
-    DCHECK_EQ(base::TimeDelta(), lifetimes.freshness);
-    return lifetimes;
+    lifetimes = response_cache::freshness_from_dates(
+        lifetimes.staleness_us, ResponseCacheTime(date),
+        ResponseCacheOptionalTime(expires),
+        ResponseCacheOptionalTime(last_modified), response_code_);
   }
-
-  // From RFC 2616 section 13.4:
-  //
-  //   A response received with a status code of 200, 203, 206, 300, 301 or 410
-  //   MAY be stored by a cache and used in reply to a subsequent request,
-  //   subject to the expiration mechanism, unless a cache-control directive
-  //   prohibits caching.
-  //   ...
-  //   A response received with any other status code (e.g. status codes 302
-  //   and 307) MUST NOT be returned in a reply to a subsequent request unless
-  //   there are cache-control directives or another header(s) that explicitly
-  //   allow it.
-  //
-  // From RFC 2616 section 14.9.4:
-  //
-  //   When the must-revalidate directive is present in a response received by
-  //   a cache, that cache MUST NOT use the entry after it becomes stale to
-  //   respond to a subsequent request without first revalidating it with the
-  //   origin server. (I.e., the cache MUST do an end-to-end revalidation every
-  //   time, if, based solely on the origin server's Expires or max-age value,
-  //   the cached response is stale.)
-  //
-  // https://datatracker.ietf.org/doc/draft-reschke-http-status-308/ is an
-  // experimental RFC that adds 308 permanent redirect as well, for which "any
-  // future references ... SHOULD use one of the returned URIs."
-  if ((response_code_ == HTTP_OK ||
-       response_code_ == HTTP_NON_AUTHORITATIVE_INFORMATION ||
-       response_code_ == HTTP_PARTIAL_CONTENT) &&
-      !must_revalidate) {
-    // TODO(darin): Implement a smarter heuristic.
-    std::optional<Time> last_modified_value = GetLastModifiedValue();
-    if (last_modified_value) {
-      // The last-modified value can be a date in the future!
-      if (last_modified_value.value() <= date_value) {
-        lifetimes.freshness = (date_value - last_modified_value.value()) / 10;
-        return lifetimes;
-      }
-    }
-  }
-
-  // These responses are implicitly fresh (unless otherwise overruled):
-  if (response_code_ == HTTP_MULTIPLE_CHOICES ||
-      response_code_ == HTTP_MOVED_PERMANENTLY ||
-      response_code_ == HTTP_PERMANENT_REDIRECT ||
-      response_code_ == HTTP_GONE) {
-    lifetimes.freshness = base::TimeDelta::Max();
-    lifetimes.staleness = base::TimeDelta();  // It should never be stale.
-    return lifetimes;
-  }
-
-  // Our heuristic freshness estimate for this resource is 0 seconds, in
-  // accordance with common browser behaviour. However, stale-while-revalidate
-  // may still apply.
-  DCHECK_EQ(base::TimeDelta(), lifetimes.freshness);
-  return lifetimes;
+  return {base::Microseconds(lifetimes.freshness_us),
+          base::Microseconds(lifetimes.staleness_us)};
 }
 
-// From RFC 7234 section 4.2.3:
-//
-// The following data is used for the age calculation:
-//
-//    age_value
-//
-//       The term "age_value" denotes the value of the Age header field
-//       (Section 5.1), in a form appropriate for arithmetic operation; or
-//       0, if not available.
-//
-//    date_value
-//
-//       The term "date_value" denotes the value of the Date header field,
-//       in a form appropriate for arithmetic operations.  See Section
-//       7.1.1.2 of [RFC7231] for the definition of the Date header field,
-//       and for requirements regarding responses without it.
-//
-//    now
-//
-//       The term "now" means "the current value of the clock at the host
-//       performing the calculation".  A host ought to use NTP ([RFC5905])
-//       or some similar protocol to synchronize its clocks to Coordinated
-//       Universal Time.
-//
-//    request_time
-//
-//       The current value of the clock at the host at the time the request
-//       resulting in the stored response was made.
-//
-//    response_time
-//
-//       The current value of the clock at the host at the time the
-//       response was received.
-//
-//    The age is then calculated as
-//
-//     apparent_age = max(0, response_time - date_value);
-//     response_delay = response_time - request_time;
-//     corrected_age_value = age_value + response_delay;
-//     corrected_initial_age = max(apparent_age, corrected_age_value);
-//     resident_time = now - response_time;
-//     current_age = corrected_initial_age + resident_time;
-//
 base::TimeDelta HttpResponseHeaders::GetCurrentAge(Time request_time,
                                                    Time response_time,
                                                    Time current_time) const {
-  // If there is no Date header, then assume that the server response was
-  // generated at the time when we received the response.
-  Time date_value = GetDateValue().value_or(response_time);
-
-  // If there is no Age header, then assume age is zero.
-  base::TimeDelta age_value = GetAgeValue().value_or(base::TimeDelta());
-
-  base::TimeDelta apparent_age =
-      std::max(base::TimeDelta(), response_time - date_value);
-  base::TimeDelta response_delay = response_time - request_time;
-  base::TimeDelta corrected_age_value = age_value + response_delay;
-  base::TimeDelta corrected_initial_age =
-      std::max(apparent_age, corrected_age_value);
-  base::TimeDelta resident_time = current_time - response_time;
-  base::TimeDelta current_age = corrected_initial_age + resident_time;
-
-  return current_age;
+  const Time date = GetDateValue().value_or(response_time);
+  const base::TimeDelta age = GetAgeValue().value_or(base::TimeDelta());
+  return base::Microseconds(response_cache::current_age(
+      ResponseCacheTime(request_time), ResponseCacheTime(response_time),
+      ResponseCacheTime(current_time), ResponseCacheTime(date),
+      age.InMicroseconds()));
 }
 
 std::optional<base::TimeDelta> HttpResponseHeaders::GetMaxAgeValue() const {
@@ -1511,26 +1250,12 @@ std::optional<base::TimeDelta> HttpResponseHeaders::GetMaxAgeValue() const {
 }
 
 std::optional<base::TimeDelta> HttpResponseHeaders::GetAgeValue() const {
-  std::optional<std::string> value;
-  if (!(value = EnumerateHeader(nullptr, "Age"))) {
+  const auto value = EnumerateHeader(nullptr, "Age");
+  if (!value) {
     return std::nullopt;
   }
-
-  // Parse the delta-seconds as 1*DIGIT.
-  uint32_t seconds;
-  ParseIntError error;
-  if (!ParseUint32(*value, ParseIntFormat::NON_NEGATIVE, &seconds, &error)) {
-    if (error == ParseIntError::FAILED_OVERFLOW) {
-      // If the Age value cannot fit in a uint32_t, saturate it to a maximum
-      // value. This is similar to what RFC 2616 says in section 14.6 for how
-      // caches should transmit values that overflow.
-      seconds = std::numeric_limits<decltype(seconds)>::max();
-    } else {
-      return std::nullopt;
-    }
-  }
-
-  return base::Seconds(seconds);
+  return ResponseCacheDelta(
+      response_cache::parse_age_seconds(ResponseBytes(*value)));
 }
 
 std::optional<Time> HttpResponseHeaders::GetDateValue() const {
@@ -1557,12 +1282,8 @@ std::optional<Time> HttpResponseHeaders::GetTimeValuedHeader(
     return std::nullopt;
   }
 
-  // In case of parsing the Expires header value, an invalid string 0 should be
-  // treated as expired according to the RFC 9111 section 5.3 as below:
-  //
-  // > A cache recipient MUST interpret invalid date formats, especially the
-  // > value "0", as representing a time in the past (i.e., "already expired").
-  if (name == "Expires" && *value == "0") {
+  if (name == "Expires" &&
+      response_cache::is_expired_expires_value(ResponseBytes(*value))) {
     return Time::Min();
   }
 
@@ -1604,8 +1325,9 @@ bool HttpResponseHeaders::IsKeepAlive() const {
   static const KeepAliveToken kKeepAliveTokens[] = {{"keep-alive", true},
                                                     {"close", false}};
 
-  if (http_version_ < HttpVersion(1, 0))
+  if (http_version_ < HttpVersion(1, 0)) {
     return false;
+  }
 
   for (const char* header : kConnectionHeaders) {
     size_t iterator = 0;
@@ -1707,8 +1429,9 @@ bool HttpResponseHeaders::IsChunkEncoded() const {
 
 bool HttpResponseHeaders::IsCookieResponseHeader(std::string_view name) {
   for (const char* cookie_header : kCookieResponseHeaders) {
-    if (base::EqualsCaseInsensitiveASCII(cookie_header, name))
+    if (base::EqualsCaseInsensitiveASCII(cookie_header, name)) {
       return true;
+    }
   }
   return false;
 }

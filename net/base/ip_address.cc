@@ -6,14 +6,13 @@
 
 #include <stddef.h>
 
-#include <algorithm>
 #include <array>
-#include <bit>
 #include <optional>
 #include <string_view>
 
 #include "base/check_op.h"
 #include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "base/debug/alias.h"
 #include "base/debug/crash_logging.h"
 #include "base/logging.h"
@@ -22,6 +21,7 @@
 #include "base/strings/stringprintf.h"
 #include "base/trace_event/memory_usage_estimator.h"
 #include "base/values.h"
+#include "net/base/ip_address_policy.rs.h"
 #include "net/base/parse_number.h"
 #include "url/gurl.h"
 #include "url/url_canon_stdstring.h"
@@ -29,134 +29,37 @@
 namespace net {
 namespace {
 
-// The prefix for IPv6 mapped IPv4 addresses.
-// https://tools.ietf.org/html/rfc4291#section-2.5.5.2
-constexpr uint8_t kIPv4MappedPrefix[] = {0, 0, 0, 0, 0,    0,
-                                         0, 0, 0, 0, 0xFF, 0xFF};
+::rust::Slice<uint8_t> WritableBytes(base::span<uint8_t> bytes) {
+  return ::rust::Slice<uint8_t>(bytes);
+}
 
-// Note that this function assumes:
-// * |ip_address| is at least |prefix_length_in_bits| (bits) long;
-// * |ip_prefix| is at least |prefix_length_in_bits| (bits) long.
-bool IPAddressPrefixCheck(const IPAddressBytes& ip_address,
-                          base::span<const uint8_t> ip_prefix,
-                          size_t prefix_length_in_bits) {
-  // Compare all the bytes that fall entirely within the prefix.
-  size_t num_entire_bytes_in_prefix = prefix_length_in_bits / 8;
-  if (ip_address.span().first(num_entire_bytes_in_prefix) !=
-      ip_prefix.first(num_entire_bytes_in_prefix)) {
+bool CreateIPMask(IPAddressBytes* address,
+                  size_t prefix_length,
+                  size_t address_size) {
+  std::array<uint8_t, IPAddress::kIPv6AddressSize> bytes{};
+  auto mask = base::span(bytes).first(address_size);
+  if (!ip_address_policy::create_mask(prefix_length, WritableBytes(mask))) {
     return false;
   }
-
-  // In case the prefix was not a multiple of 8, there will be 1 byte
-  // which is only partially masked.
-  size_t remaining_bits = prefix_length_in_bits % 8;
-  if (remaining_bits != 0) {
-    uint8_t mask = 0xFF << (8 - remaining_bits);
-    size_t i = num_entire_bytes_in_prefix;
-    if ((ip_address[i] & mask) != (ip_prefix[i] & mask)) {
-      return false;
-    }
-  }
+  address->Assign(mask);
   return true;
 }
 
-bool CreateIPMask(IPAddressBytes* ip_address,
-                  size_t prefix_length_in_bits,
-                  size_t ip_address_length) {
-  if (ip_address_length != IPAddress::kIPv4AddressSize &&
-      ip_address_length != IPAddress::kIPv6AddressSize) {
-    return false;
-  }
-  if (prefix_length_in_bits > ip_address_length * 8) {
-    return false;
-  }
-
-  ip_address->Resize(ip_address_length);
-  size_t idx = 0;
-  // Set all fully masked bytes
-  size_t num_entire_bytes_in_prefix = prefix_length_in_bits / 8;
-  for (size_t i = 0; i < num_entire_bytes_in_prefix; ++i) {
-    (*ip_address)[idx++] = 0xff;
-  }
-
-  // In case the prefix was not a multiple of 8, there will be 1 byte
-  // which is only partially masked.
-  size_t remaining_bits = prefix_length_in_bits % 8;
-  if (remaining_bits != 0) {
-    uint8_t remaining_bits_mask = 0xFF << (8 - remaining_bits);
-    (*ip_address)[idx++] = remaining_bits_mask;
-  }
-
-  // Zero out any other bytes.
-  size_t bytes_remaining = ip_address_length - num_entire_bytes_in_prefix -
-                           (remaining_bits != 0 ? 1 : 0);
-  for (size_t i = 0; i < bytes_remaining; ++i) {
-    (*ip_address)[idx++] = 0;
-  }
-
-  return true;
-}
-
-// Returns false if |ip_address| matches any of the reserved IPv4 ranges. This
-// method operates on a list of reserved IPv4 ranges. Some ranges are
-// consolidated.
-// Sources for info:
-// www.iana.org/assignments/ipv4-address-space/ipv4-address-space.xhtml
-// www.iana.org/assignments/iana-ipv4-special-registry/
-// iana-ipv4-special-registry.xhtml
-bool IsPubliclyRoutableIPv4(const IPAddressBytes& ip_address) {
-  // Different IP versions have different range reservations.
-  DCHECK_EQ(IPAddress::kIPv4AddressSize, ip_address.size());
-  struct {
-    uint8_t address[4];
-    size_t prefix_length_in_bits;
-  } static constexpr kReservedIPv4Ranges[] = {
-      {{0, 0, 0, 0}, 8},      {{10, 0, 0, 0}, 8},     {{100, 64, 0, 0}, 10},
-      {{127, 0, 0, 0}, 8},    {{169, 254, 0, 0}, 16}, {{172, 16, 0, 0}, 12},
-      {{192, 0, 0, 0}, 24},   {{192, 0, 2, 0}, 24},   {{192, 88, 99, 0}, 24},
-      {{192, 168, 0, 0}, 16}, {{198, 18, 0, 0}, 15},  {{198, 51, 100, 0}, 24},
-      {{203, 0, 113, 0}, 24}, {{224, 0, 0, 0}, 3}};
-
-  for (const auto& range : kReservedIPv4Ranges) {
-    if (IPAddressPrefixCheck(ip_address, range.address,
-                             range.prefix_length_in_bits)) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-// Returns false if |ip_address| matches any of the IPv6 ranges IANA reserved
-// for local networks. This method operates on an allowlist of non-reserved
-// IPv6 ranges, plus the list of reserved IPv4 ranges mapped to IPv6.
-// Sources for info:
-// www.iana.org/assignments/ipv6-address-space/ipv6-address-space.xhtml
-bool IsPubliclyRoutableIPv6(const IPAddressBytes& ip_address) {
-  DCHECK_EQ(IPAddress::kIPv6AddressSize, ip_address.size());
-  struct {
-    uint8_t address_prefix[2];
-    size_t prefix_length_in_bits;
-  } static constexpr kPublicIPv6Ranges[] = {// 2000::/3  -- Global Unicast
-                                            {{0x20, 0}, 3},
-                                            // ff00::/8  -- Multicast
-                                            {{0xff, 0}, 8}};
-
-  for (const auto& range : kPublicIPv6Ranges) {
-    if (IPAddressPrefixCheck(ip_address, range.address_prefix,
-                             range.prefix_length_in_bits)) {
-      return true;
-    }
-  }
-
-  IPAddress addr(ip_address);
-  if (addr.IsIPv4MappedIPv6()) {
-    IPAddress ipv4 = ConvertIPv4MappedIPv6ToIPv4(addr);
-    return IsPubliclyRoutableIPv4(ipv4.bytes());
-  }
-
-  return false;
-}
+using RustDns64Prefix = ip_address_policy::Dns64Prefix;
+static_assert(static_cast<Dns64PrefixLength>(RustDns64Prefix::Bits32) ==
+              Dns64PrefixLength::k32bit);
+static_assert(static_cast<Dns64PrefixLength>(RustDns64Prefix::Bits40) ==
+              Dns64PrefixLength::k40bit);
+static_assert(static_cast<Dns64PrefixLength>(RustDns64Prefix::Bits48) ==
+              Dns64PrefixLength::k48bit);
+static_assert(static_cast<Dns64PrefixLength>(RustDns64Prefix::Bits56) ==
+              Dns64PrefixLength::k56bit);
+static_assert(static_cast<Dns64PrefixLength>(RustDns64Prefix::Bits64) ==
+              Dns64PrefixLength::k64bit);
+static_assert(static_cast<Dns64PrefixLength>(RustDns64Prefix::Bits96) ==
+              Dns64PrefixLength::k96bit);
+static_assert(static_cast<Dns64PrefixLength>(RustDns64Prefix::Invalid) ==
+              Dns64PrefixLength::kInvalid);
 
 bool ParseCIDRBlockCheckPrefix(const IPAddress& ip_address,
                                std::string_view number_of_bits_literal,
@@ -180,17 +83,13 @@ bool ParseCIDRBlockCheckPrefix(const IPAddress& ip_address,
 }  // namespace
 
 bool IPAddressBytes::operator<(const IPAddressBytes& other) const {
-  // While `span() < other.span()` alone would be sufficient to give a
-  // consistent ordering, there's no need to sort lexicographically when sizes
-  // are different.
-  if (size_ == other.size_) {
-    return span() < other.span();
-  }
-  return size_ < other.size_;
+  return ip_address_policy::bytes_less(base::SpanToRustSlice(span()),
+                                       base::SpanToRustSlice(other.span()));
 }
 
 bool IPAddressBytes::operator==(const IPAddressBytes& other) const {
-  return std::ranges::equal(*this, other);
+  return ip_address_policy::bytes_equal(base::SpanToRustSlice(span()),
+                                        base::SpanToRustSlice(other.span()));
 }
 
 void IPAddressBytes::Append(base::span<const uint8_t> data) {
@@ -223,84 +122,37 @@ std::optional<IPAddress> IPAddress::FromIPLiteral(std::string_view ip_literal) {
 }
 
 bool IPAddress::IsPubliclyRoutable() const {
-  if (IsIPv4()) {
-    return IsPubliclyRoutableIPv4(ip_address_);
-  } else if (IsIPv6()) {
-    return IsPubliclyRoutableIPv6(ip_address_);
-  }
-  return true;
+  return ip_address_policy::is_publicly_routable(
+      base::SpanToRustSlice(ip_address_.span()));
 }
 
 bool IPAddress::IsMulticast() const {
-  // 224.0.0.0/4
-  if (IsIPv4()) {
-    uint8_t first_byte = ip_address_[0];
-    return first_byte >= 224 && first_byte <= 239;
-  }
-
-  // [::ffff:224.0.0.0]/100
-  if (IsIPv4MappedIPv6()) {
-    uint8_t first_byte = ip_address_[12];
-    return first_byte >= 224 && first_byte <= 239;
-  }
-
-  // [ff00::]/8
-  if (IsIPv6()) {
-    return ip_address_[0] == 0xff;
-  }
-
-  return false;
+  return ip_address_policy::is_multicast(
+      base::SpanToRustSlice(ip_address_.span()));
 }
 
 bool IPAddress::IsZero() const {
-  for (auto x : ip_address_) {
-    if (x != 0)
-      return false;
-  }
-
-  return !empty();
+  return ip_address_policy::is_zero(base::SpanToRustSlice(ip_address_.span()));
 }
 
 bool IPAddress::IsIPv4MappedIPv6() const {
-  return IsIPv6() && IPAddressStartsWith(*this, kIPv4MappedPrefix);
+  return ip_address_policy::is_ipv4_mapped_ipv6(
+      base::SpanToRustSlice(ip_address_.span()));
 }
 
 bool IPAddress::IsLoopback() const {
-  // 127.0.0.1/8
-  if (IsIPv4())
-    return ip_address_[0] == 127;
-
-  // ::1
-  if (IsIPv6()) {
-    for (size_t i = 0; i + 1 < ip_address_.size(); ++i) {
-      if (ip_address_[i] != 0)
-        return false;
-    }
-    return ip_address_.back() == 1;
-  }
-
-  return false;
+  return ip_address_policy::is_loopback(
+      base::SpanToRustSlice(ip_address_.span()));
 }
 
 bool IPAddress::IsLinkLocal() const {
-  // 169.254.0.0/16
-  if (IsIPv4())
-    return (ip_address_[0] == 169) && (ip_address_[1] == 254);
-
-  // [::ffff:169.254.0.0]/112
-  if (IsIPv4MappedIPv6())
-    return (ip_address_[12] == 169) && (ip_address_[13] == 254);
-
-  // [fe80::]/10
-  if (IsIPv6())
-    return (ip_address_[0] == 0xFE) && ((ip_address_[1] & 0xC0) == 0x80);
-
-  return false;
+  return ip_address_policy::is_link_local(
+      base::SpanToRustSlice(ip_address_.span()));
 }
 
 bool IPAddress::IsUniqueLocalIPv6() const {
-  // [fc00::]/7
-  return IsIPv6() && ((ip_address_[0] & 0xFE) == 0xFC);
+  return ip_address_policy::is_unique_local_ipv6(
+      base::SpanToRustSlice(ip_address_.span()));
 }
 
 std::vector<uint8_t> IPAddress::CopyBytesToVector() const {
@@ -324,8 +176,7 @@ IPAddress IPAddress::IPv6Localhost() {
 IPAddress IPAddress::AllZeros(size_t num_zero_bytes) {
   CHECK_LE(num_zero_bytes, 16u);
   IPAddress result;
-  for (size_t i = 0; i < num_zero_bytes; ++i)
-    result.ip_address_.push_back(0u);
+  result.ip_address_.Resize(num_zero_bytes);
   return result;
 }
 
@@ -362,11 +213,6 @@ bool IPAddress::operator!=(const IPAddress& that) const {
 }
 
 bool IPAddress::operator<(const IPAddress& that) const {
-  // Sort IPv4 before IPv6.
-  if (ip_address_.size() != that.ip_address_.size()) {
-    return ip_address_.size() < that.ip_address_.size();
-  }
-
   return ip_address_ < that.ip_address_;
 }
 
@@ -395,8 +241,9 @@ size_t IPAddress::EstimateMemoryUsage() const {
 
 std::string IPAddressToStringWithPort(const IPAddress& address, uint16_t port) {
   std::string address_str = address.ToString();
-  if (address_str.empty())
+  if (address_str.empty()) {
     return address_str;
+  }
 
   if (address.IsIPv6()) {
     // Need to bracket IPv6 addresses since they contain colons.
@@ -407,45 +254,29 @@ std::string IPAddressToStringWithPort(const IPAddress& address, uint16_t port) {
 
 IPAddress ConvertIPv4ToIPv4MappedIPv6(const IPAddress& address) {
   CHECK(address.IsIPv4());
-  // IPv4-mapped addresses are formed by:
-  // <80 bits of zeros>  + <16 bits of ones> + <32-bit IPv4 address>.
-  IPAddressBytes bytes;
-  bytes.Append(kIPv4MappedPrefix);
-  bytes.Append(address.bytes());
+  std::array<uint8_t, IPAddress::kIPv6AddressSize> bytes{};
+  ip_address_policy::map_ipv4(base::SpanToRustSlice(address.bytes().span()),
+                              WritableBytes(bytes));
   return IPAddress(bytes);
 }
 
 IPAddress ConvertIPv4MappedIPv6ToIPv4(const IPAddress& address) {
-  CHECK(address.IsIPv4MappedIPv6());
-
-  return IPAddress(
-      address.bytes().span().subspan(std::size(kIPv4MappedPrefix)));
+  std::array<uint8_t, IPAddress::kIPv4AddressSize> bytes{};
+  CHECK(ip_address_policy::unmap_ipv4(
+      base::SpanToRustSlice(address.bytes().span()), WritableBytes(bytes)));
+  return IPAddress(bytes);
 }
 
 bool IPAddressMatchesPrefix(const IPAddress& ip_address,
                             const IPAddress& ip_prefix,
                             size_t prefix_length_in_bits) {
-  // Both the input IP address and the prefix IP address should be either IPv4
-  // or IPv6.
   CHECK(ip_address.IsValid());
   CHECK(ip_prefix.IsValid());
-
   CHECK_LE(prefix_length_in_bits, ip_prefix.size() * 8);
 
-  // In case we have an IPv6 / IPv4 mismatch, convert the IPv4 addresses to
-  // IPv6 addresses in order to do the comparison.
-  if (ip_address.size() != ip_prefix.size()) {
-    if (ip_address.IsIPv4()) {
-      return IPAddressMatchesPrefix(ConvertIPv4ToIPv4MappedIPv6(ip_address),
-                                    ip_prefix, prefix_length_in_bits);
-    }
-    return IPAddressMatchesPrefix(ip_address,
-                                  ConvertIPv4ToIPv4MappedIPv6(ip_prefix),
-                                  96 + prefix_length_in_bits);
-  }
-
-  return IPAddressPrefixCheck(ip_address.bytes(), ip_prefix.bytes().span(),
-                              prefix_length_in_bits);
+  return ip_address_policy::matches_prefix(
+      base::SpanToRustSlice(ip_address.bytes().span()),
+      base::SpanToRustSlice(ip_prefix.bytes().span()), prefix_length_in_bits);
 }
 
 bool ParseCIDRBlock(std::string_view cidr_literal,
@@ -507,64 +338,20 @@ bool ParseURLHostnameToAddress(std::string_view hostname,
 
 size_t CommonPrefixLength(const IPAddress& a1, const IPAddress& a2) {
   DCHECK_EQ(a1.size(), a2.size());
-  for (size_t i = 0; i < a1.size(); ++i) {
-    uint8_t diff = a1.bytes()[i] ^ a2.bytes()[i];
-    if (diff == 0) {
-      continue;
-    }
-    return i * 8 + static_cast<size_t>(std::countl_zero(diff));
-  }
-  return a1.size() * 8;
+  return ip_address_policy::common_prefix_length(
+      base::SpanToRustSlice(a1.bytes().span()),
+      base::SpanToRustSlice(a2.bytes().span()));
 }
 
 size_t MaskPrefixLength(const IPAddress& mask) {
-  IPAddressBytes all_ones;
-  all_ones.Resize(mask.size());
-  std::ranges::fill(all_ones.span(), 0xFF);
-  return CommonPrefixLength(mask, IPAddress(all_ones));
+  return ip_address_policy::mask_prefix_length(
+      base::SpanToRustSlice(mask.bytes().span()));
 }
 
 Dns64PrefixLength ExtractPref64FromIpv4onlyArpaAAAA(const IPAddress& address) {
   DCHECK(address.IsIPv6());
-  IPAddress ipv4onlyarpa0(192, 0, 0, 170);
-  IPAddress ipv4onlyarpa1(192, 0, 0, 171);
-  auto span = base::span(address.bytes());
-
-  if (std::ranges::equal(ipv4onlyarpa0.bytes(), span.subspan(12u)) ||
-      std::ranges::equal(ipv4onlyarpa1.bytes(), span.subspan(12u))) {
-    return Dns64PrefixLength::k96bit;
-  }
-  if (std::ranges::equal(ipv4onlyarpa0.bytes(), span.subspan(9u, 4u)) ||
-      std::ranges::equal(ipv4onlyarpa1.bytes(), span.subspan(9u, 4u))) {
-    return Dns64PrefixLength::k64bit;
-  }
-  IPAddressBytes ipv4;
-  ipv4.Append(span.subspan(7u, 1u));
-  ipv4.Append(span.subspan(9u, 3u));
-  if (std::ranges::equal(ipv4onlyarpa0.bytes(), ipv4) ||
-      std::ranges::equal(ipv4onlyarpa1.bytes(), ipv4)) {
-    return Dns64PrefixLength::k56bit;
-  }
-  ipv4 = IPAddressBytes();
-  ipv4.Append(span.subspan(6u, 2u));
-  ipv4.Append(span.subspan(9u, 2u));
-  if (std::ranges::equal(ipv4onlyarpa0.bytes(), ipv4) ||
-      std::ranges::equal(ipv4onlyarpa1.bytes(), ipv4)) {
-    return Dns64PrefixLength::k48bit;
-  }
-  ipv4 = IPAddressBytes();
-  ipv4.Append(span.subspan(5u, 3u));
-  ipv4.Append(span.subspan(9u, 1u));
-  if (std::ranges::equal(ipv4onlyarpa0.bytes(), ipv4) ||
-      std::ranges::equal(ipv4onlyarpa1.bytes(), ipv4)) {
-    return Dns64PrefixLength::k40bit;
-  }
-  if (std::ranges::equal(ipv4onlyarpa0.bytes(), span.subspan(4u, 4u)) ||
-      std::ranges::equal(ipv4onlyarpa1.bytes(), span.subspan(4u, 4u))) {
-    return Dns64PrefixLength::k32bit;
-  }
-  // if ipv4onlyarpa address is not found return 0
-  return Dns64PrefixLength::kInvalid;
+  return static_cast<Dns64PrefixLength>(ip_address_policy::extract_pref64(
+      base::SpanToRustSlice(address.bytes().span())));
 }
 
 IPAddress ConvertIPv4ToIPv4EmbeddedIPv6(const IPAddress& ipv4_address,
@@ -572,58 +359,12 @@ IPAddress ConvertIPv4ToIPv4EmbeddedIPv6(const IPAddress& ipv4_address,
                                         Dns64PrefixLength prefix_length) {
   DCHECK(ipv4_address.IsIPv4());
   DCHECK(ipv6_address.IsIPv6());
-
-  IPAddressBytes bytes;
-
-  constexpr uint8_t kZeroBits[8] = {0x00, 0x00, 0x00, 0x00,
-                                    0x00, 0x00, 0x00, 0x00};
-
-  switch (prefix_length) {
-    case Dns64PrefixLength::k96bit:
-      bytes.Append(base::span(ipv6_address.bytes()).first(12u));
-      bytes.Append(ipv4_address.bytes());
-      return IPAddress(bytes);
-    case Dns64PrefixLength::k64bit:
-      bytes.Append(base::span(ipv6_address.bytes()).first(8u));
-      bytes.Append(base::span(kZeroBits).first(1u));
-      bytes.Append(ipv4_address.bytes());
-      bytes.Append(base::span(kZeroBits).first(3u));
-      return IPAddress(bytes);
-    case Dns64PrefixLength::k56bit: {
-      bytes.Append(base::span(ipv6_address.bytes()).first(7u));
-      auto [first, second] = base::span(ipv4_address.bytes()).split_at(1u);
-      bytes.Append(first);
-      bytes.Append(base::span(kZeroBits).first(1u));
-      bytes.Append(second);
-      bytes.Append(base::span(kZeroBits).first(4u));
-      return IPAddress(bytes);
-    }
-    case Dns64PrefixLength::k48bit: {
-      bytes.Append(base::span(ipv6_address.bytes()).first(6u));
-      auto [first, second] = base::span(ipv4_address.bytes()).split_at(2u);
-      bytes.Append(first);
-      bytes.Append(base::span(kZeroBits).first(1u));
-      bytes.Append(second);
-      bytes.Append(base::span(kZeroBits).first(5u));
-      return IPAddress(bytes);
-    }
-    case Dns64PrefixLength::k40bit: {
-      bytes.Append(base::span(ipv6_address.bytes()).first(5u));
-      auto [first, second] = base::span(ipv4_address.bytes()).split_at(3u);
-      bytes.Append(first);
-      bytes.Append(base::span(kZeroBits).first(1u));
-      bytes.Append(second);
-      bytes.Append(base::span(kZeroBits).first(6u));
-      return IPAddress(bytes);
-    }
-    case Dns64PrefixLength::k32bit:
-      bytes.Append(base::span(ipv6_address.bytes()).first(4u));
-      bytes.Append(ipv4_address.bytes());
-      bytes.Append(base::span(kZeroBits).first(8u));
-      return IPAddress(bytes);
-    case Dns64PrefixLength::kInvalid:
-      return ipv4_address;
-  }
+  std::array<uint8_t, IPAddress::kIPv6AddressSize> bytes{};
+  const size_t size = ip_address_policy::embed_ipv4(
+      base::SpanToRustSlice(ipv4_address.bytes().span()),
+      base::SpanToRustSlice(ipv6_address.bytes().span()),
+      static_cast<RustDns64Prefix>(prefix_length), WritableBytes(bytes));
+  return size == 0 ? ipv4_address : IPAddress(base::span(bytes).first(size));
 }
 
 }  // namespace net

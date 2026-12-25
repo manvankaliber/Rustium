@@ -7,11 +7,7 @@
 #include <limits.h>  // for INT_MAX
 #include <stddef.h>
 #include <stdint.h>
-#include <string.h>
 
-#include <algorithm>
-#include <array>
-#include <iterator>
 #include <optional>
 #include <ostream>
 #include <string_view>
@@ -21,12 +17,12 @@
 #include "base/check.h"
 #include "base/check_op.h"
 #include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/logging.h"
 #include "base/memory/raw_ptr.h"
 #include "base/notreached.h"
-#include "base/numerics/byte_conversions.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/stringprintf.h"
 #include "base/time/time.h"
@@ -46,6 +42,7 @@
 #include "net/websockets/websocket_frame.h"
 #include "net/websockets/websocket_handshake_request_info.h"
 #include "net/websockets/websocket_handshake_response_info.h"
+#include "net/websockets/websocket_protocol.rs.h"
 #include "net/websockets/websocket_stream.h"
 
 namespace net {
@@ -55,9 +52,11 @@ class SSLInfo;
 
 namespace {
 
-using base::StreamingUtf8Validator;
+namespace protocol = websocket_protocol;
 
-constexpr size_t kWebSocketCloseCodeLength = 2;
+using protocol::FrameAction;
+using protocol::StartClose;
+
 // Timeout for waiting for the server to acknowledge a closing handshake.
 constexpr int kClosingHandshakeTimeoutSeconds = 60;
 // We wait for the server to close the underlying connection as recommended in
@@ -71,68 +70,6 @@ constexpr int kUnderlyingConnectionCloseTimeoutSeconds = 2;
 
 using ChannelState = WebSocketChannel::ChannelState;
 
-// Maximum close reason length = max control frame payload -
-//                               status code length
-//                             = 125 - 2
-constexpr size_t kMaximumCloseReasonLength = 125 - kWebSocketCloseCodeLength;
-
-// Check a close status code for strict compliance with RFC6455. This is only
-// used for close codes received from a renderer that we are intending to send
-// out over the network. See ParseCloseFrame() for the restrictions on incoming
-// close codes. The |code| parameter is type int for convenience of
-// implementation; the real type is uint16_t. Code 1005 is treated specially; it
-// cannot be set explicitly by Javascript but the renderer uses it to indicate
-// we should send a Close frame with no payload.
-bool IsStrictlyValidCloseStatusCode(int code) {
-  static constexpr auto kInvalidRanges = std::array{
-      // [BAD, OK)
-      0,    1000,   // 1000 is the first valid code
-      1006, 1007,   // 1006 MUST NOT be set.
-      1014, 3000,   // 1014 unassigned; 1015 up to 2999 are reserved.
-      5000, 65536,  // Codes above 5000 are invalid.
-  };
-
-  DCHECK_GE(code, 0);
-  DCHECK_LT(code, 65536);
-  const auto upper = std::ranges::upper_bound(kInvalidRanges, code);
-  DCHECK(upper != kInvalidRanges.end());
-  DCHECK_GT(*upper, code);
-  DCHECK_LE(*(upper - 1), code);
-  return ((upper - kInvalidRanges.begin()) % 2) == 0;
-}
-
-// Sets |name| to the name of the frame type for the given |opcode|. Note that
-// for all of Text, Binary and Continuation opcode, this method returns
-// "Data frame".
-void GetFrameTypeForOpcode(WebSocketFrameHeader::OpCode opcode,
-                           std::string* name) {
-  switch (opcode) {
-    case WebSocketFrameHeader::kOpCodeText:    // fall-thru
-    case WebSocketFrameHeader::kOpCodeBinary:  // fall-thru
-    case WebSocketFrameHeader::kOpCodeContinuation:
-      *name = "Data frame";
-      break;
-
-    case WebSocketFrameHeader::kOpCodePing:
-      *name = "Ping";
-      break;
-
-    case WebSocketFrameHeader::kOpCodePong:
-      *name = "Pong";
-      break;
-
-    case WebSocketFrameHeader::kOpCodeClose:
-      *name = "Close";
-      break;
-
-    default:
-      *name = "Unknown frame type";
-      break;
-  }
-
-  return;
-}
-
 base::DictValue NetLogFailParam(uint16_t code,
                                 std::string_view reason,
                                 std::string_view message) {
@@ -144,6 +81,10 @@ base::DictValue NetLogFailParam(uint16_t code,
 }
 
 }  // namespace
+
+struct WebSocketChannel::Protocol {
+  rust::Box<protocol::ChannelProtocol> state = protocol::new_channel_protocol();
+};
 
 // A class to encapsulate a set of frames and information about the size of
 // those frames.
@@ -255,6 +196,7 @@ WebSocketChannel::WebSocketChannel(
           base::Seconds(kClosingHandshakeTimeoutSeconds)),
       underlying_connection_close_timeout_(
           base::Seconds(kUnderlyingConnectionCloseTimeoutSeconds)),
+      protocol_(std::make_unique<Protocol>()),
       creation_time_(base::TimeTicks::Now()),
       net_log_(NetLogWithSource::Make(url_request_context->net_log(),
                                       NetLogSourceType::WEBSOCKET_CHANNEL)) {
@@ -319,6 +261,15 @@ void WebSocketChannel::SendAddChannelRequest(
 }
 
 void WebSocketChannel::SetState(State new_state) {
+  using protocol::Phase;
+  static_assert(FRESHLY_CONSTRUCTED ==
+                static_cast<int>(Phase::FreshlyConstructed));
+  static_assert(CONNECTING == static_cast<int>(Phase::Connecting));
+  static_assert(CONNECTED == static_cast<int>(Phase::Connected));
+  static_assert(SEND_CLOSED == static_cast<int>(Phase::SendClosed));
+  static_assert(RECV_CLOSED == static_cast<int>(Phase::RecvClosed));
+  static_assert(CLOSE_WAIT == static_cast<int>(Phase::CloseWait));
+  static_assert(CLOSED == static_cast<int>(Phase::Closed));
   DCHECK_NE(state_, new_state);
 
   State old_state = state_;
@@ -337,7 +288,7 @@ bool WebSocketChannel::InClosingState() const {
   // code path and should not leak into the code in general.
   DCHECK_NE(RECV_CLOSED, state_)
       << "InClosingState called with state_ == RECV_CLOSED";
-  return state_ == SEND_CLOSED || state_ == CLOSE_WAIT || state_ == CLOSED;
+  return protocol::in_closing_state(static_cast<protocol::Phase>(state_));
 }
 
 WebSocketChannel::ChannelState WebSocketChannel::SendFrame(
@@ -362,21 +313,14 @@ WebSocketChannel::ChannelState WebSocketChannel::SendFrame(
       << "Got SendFrame with bogus op_code " << op_code << " fin=" << fin
       << " buffer_size=" << buffer_size;
 
-  if (op_code == WebSocketFrameHeader::kOpCodeText ||
-      (op_code == WebSocketFrameHeader::kOpCodeContinuation &&
-       sending_text_message_)) {
-    StreamingUtf8Validator::State state =
-        outgoing_utf8_validator_.AddBytes(buffer->first(buffer_size));
-    if (state == StreamingUtf8Validator::INVALID ||
-        (state == StreamingUtf8Validator::VALID_MIDPOINT && fin)) {
-      // TODO(ricea): Kill renderer.
-      FailChannel("Browser sent a text frame containing invalid UTF-8",
-                  kWebSocketErrorGoingAway, "");
-      return CHANNEL_DELETED;
-      // |this| has been deleted.
-    }
-    sending_text_message_ = !fin;
-    DCHECK(!fin || state == StreamingUtf8Validator::VALID_ENDPOINT);
+  if (!protocol_->state->send_data(
+          op_code, fin,
+          base::SpanToRustSlice(buffer_size ? buffer->first(buffer_size)
+                                            : base::span<uint8_t>()))) {
+    // TODO(ricea): Kill renderer.
+    FailChannel("Browser sent a text frame containing invalid UTF-8",
+                kWebSocketErrorGoingAway, "");
+    return CHANNEL_DELETED;
   }
 
   return SendFrameInternal(fin, op_code, std::move(buffer), buffer_size);
@@ -386,27 +330,24 @@ WebSocketChannel::ChannelState WebSocketChannel::SendFrame(
 ChannelState WebSocketChannel::StartClosingHandshake(
     uint16_t code,
     const std::string& reason) {
-  if (InClosingState()) {
-    // When the associated renderer process is killed while the channel is in
-    // CLOSING state we reach here.
-    DVLOG(1) << "StartClosingHandshake called in state " << state_
-             << ". This may be a bug, or a harmless race.";
-    return CHANNEL_ALIVE;
-  }
-  if (has_received_close_frame_) {
-    // We reach here if the client wants to start a closing handshake while
-    // the browser is waiting for the client to consume incoming data frames
-    // before responding to a closing handshake initiated by the server.
-    // As the client doesn't want the data frames any more, we can respond to
-    // the closing handshake initiated by the server.
-    return RespondToClosingHandshake();
-  }
-  if (state_ == CONNECTING) {
-    // Abort the in-progress handshake and drop the connection immediately.
-    stream_request_.reset();
-    SetState(CLOSED);
-    DoDropChannel(false, kWebSocketErrorAbnormalClosure, "");
-    return CHANNEL_DELETED;
+  DCHECK_NE(RECV_CLOSED, state_);
+  switch (protocol::start_close(static_cast<protocol::Phase>(state_),
+                                has_received_close_frame_)) {
+    case StartClose::Ignore:
+      // The associated renderer can be killed while the channel is closing.
+      DVLOG(1) << "StartClosingHandshake called in state " << state_
+               << ". This may be a bug, or a harmless race.";
+      return CHANNEL_ALIVE;
+    case StartClose::Respond:
+      // The renderer no longer needs the queued data frames.
+      return RespondToClosingHandshake();
+    case StartClose::AbortConnect:
+      stream_request_.reset();
+      SetState(CLOSED);
+      DoDropChannel(false, kWebSocketErrorAbnormalClosure, "");
+      return CHANNEL_DELETED;
+    case StartClose::Send:
+      break;
   }
   DCHECK_EQ(state_, CONNECTED);
 
@@ -417,25 +358,12 @@ ChannelState WebSocketChannel::StartClosingHandshake(
       FROM_HERE, closing_handshake_timeout_,
       base::BindOnce(&WebSocketChannel::CloseTimeout, base::Unretained(this)));
 
-  // Javascript actually only permits 1000 and 3000-4999, but the implementation
-  // itself may produce different codes. The length of |reason| is also checked
-  // by Javascript.
-  if (!IsStrictlyValidCloseStatusCode(code) ||
-      reason.size() > kMaximumCloseReasonLength) {
-    // "InternalServerError" is actually used for errors from any endpoint, per
-    // errata 3227 to RFC6455. If the renderer is sending us an invalid code or
-    // reason it must be malfunctioning in some way, and based on that we
-    // interpret this as an internal error.
-    if (SendClose(kWebSocketErrorInternalServerError, "") == CHANNEL_DELETED)
-      return CHANNEL_DELETED;
-    DCHECK_EQ(CONNECTED, state_);
-    SetState(SEND_CLOSED);
-    return CHANNEL_ALIVE;
-  }
-  if (SendClose(code, StreamingUtf8Validator::Validate(reason)
-                          ? reason
-                          : std::string()) == CHANNEL_DELETED)
+  const auto close = protocol::select_close(
+      code, base::SpanToRustSlice(base::as_byte_span(reason)));
+  if (SendClose(close.code, close.include_reason ? reason : std::string()) ==
+      CHANNEL_DELETED) {
     return CHANNEL_DELETED;
+  }
   DCHECK_EQ(CONNECTED, state_);
   SetState(SEND_CLOSED);
   return CHANNEL_ALIVE;
@@ -572,8 +500,9 @@ ChannelState WebSocketChannel::WriteFrames() {
         base::BindOnce(base::IgnoreResult(&WebSocketChannel::OnWriteDone),
                        base::Unretained(this), false));
     if (result != ERR_IO_PENDING) {
-      if (OnWriteDone(true, result) == CHANNEL_DELETED)
+      if (OnWriteDone(true, result) == CHANNEL_DELETED) {
         return CHANNEL_DELETED;
+      }
       // OnWriteDone() returns CHANNEL_DELETED on error. Here |state_| is
       // guaranteed to be the same as before OnWriteDone() call.
     }
@@ -590,15 +519,16 @@ ChannelState WebSocketChannel::OnWriteDone(bool synchronous, int result) {
     case OK:
       if (data_to_send_next_) {
         data_being_sent_ = std::move(data_to_send_next_);
-        if (!synchronous)
+        if (!synchronous) {
           return WriteFrames();
+        }
       } else {
         data_being_sent_.reset();
         event_interface_->OnSendDataFrameDone();
       }
       return CHANNEL_ALIVE;
 
-    // If a recoverable error condition existed, it would go here.
+      // If a recoverable error condition existed, it would go here.
 
     default:
       DCHECK_LT(result, 0)
@@ -667,8 +597,9 @@ ChannelState WebSocketChannel::OnReadDone(bool synchronous, int result) {
       DCHECK(!read_frames_.empty())
           << "ReadFrames() returned OK, but nothing was read.";
       for (auto& read_frame : read_frames_) {
-        if (HandleFrame(std::move(read_frame)) == CHANNEL_DELETED)
+        if (HandleFrame(std::move(read_frame)) == CHANNEL_DELETED) {
           return CHANNEL_DELETED;
+        }
       }
       read_frames_.clear();
       DCHECK_NE(CLOSED, state_);
@@ -695,77 +626,66 @@ ChannelState WebSocketChannel::OnReadDone(bool synchronous, int result) {
       stream_->Close();
       SetState(CLOSED);
 
-      uint16_t code = kWebSocketErrorAbnormalClosure;
-      std::string reason = "";
-      bool was_clean = false;
-      if (has_received_close_frame_) {
-        code = received_close_code_;
-        reason = received_close_reason_;
-        was_clean = (result == ERR_CONNECTION_CLOSED);
-      }
-
-      DoDropChannel(was_clean, code, reason);
+      DropAfterClose(result == ERR_CONNECTION_CLOSED);
       return CHANNEL_DELETED;
   }
 }
 
 ChannelState WebSocketChannel::HandleFrame(
     std::unique_ptr<WebSocketFrame> frame) {
-  if (frame->header.masked) {
-    // RFC6455 Section 5.1 "A client MUST close a connection if it detects a
-    // masked frame."
-    FailChannel(
-        "A server must not mask any frames that it sends to the "
-        "client.",
-        kWebSocketErrorProtocolError, "Masked frame from server");
-    return CHANNEL_DELETED;
-  }
-  const WebSocketFrameHeader::OpCode opcode = frame->header.opcode;
-  DCHECK(!WebSocketFrameHeader::IsKnownControlOpCode(opcode) ||
-         frame->header.final);
-  if (frame->header.reserved1 || frame->header.reserved2 ||
-      frame->header.reserved3) {
-    FailChannel(
-        base::StringPrintf("One or more reserved bits are on: reserved1 = %d, "
-                           "reserved2 = %d, reserved3 = %d",
-                           static_cast<int>(frame->header.reserved1),
-                           static_cast<int>(frame->header.reserved2),
-                           static_cast<int>(frame->header.reserved3)),
-        kWebSocketErrorProtocolError, "Invalid reserved bit");
-    return CHANNEL_DELETED;
+  const auto& header = frame->header;
+  const auto opcode = header.opcode;
+  DCHECK(header.masked || !WebSocketFrameHeader::IsKnownControlOpCode(opcode) ||
+         header.final);
+  const auto payload = base::as_chars(frame->payload);
+  const auto decision = protocol_->state->receive_frame(
+      static_cast<protocol::Phase>(state_), has_received_close_frame_, opcode,
+      header.final, header.masked,
+      header.reserved1 || header.reserved2 || header.reserved3,
+      base::SpanToRustSlice(base::as_byte_span(payload)));
+
+  if (decision.action != FrameAction::Masked &&
+      decision.action != FrameAction::Reserved) {
+    DCHECK_NE(RECV_CLOSED, state_) << "HandleFrame() does not support being "
+                                      "called re-entrantly from within "
+                                      "SendClose()";
+    DCHECK_NE(CLOSED, state_);
   }
 
-  // Respond to the frame appropriately to its type.
-  return HandleFrameByState(opcode, frame->header.final,
-                            base::as_chars(frame->payload));
-}
+  switch (decision.action) {
+    case FrameAction::Masked:
+      FailChannel(
+          "A server must not mask any frames that it sends to the client.",
+          kWebSocketErrorProtocolError, "Masked frame from server");
+      return CHANNEL_DELETED;
 
-ChannelState WebSocketChannel::HandleFrameByState(
-    const WebSocketFrameHeader::OpCode opcode,
-    bool final,
-    base::span<const char> payload) {
-  DCHECK_NE(RECV_CLOSED, state_)
-      << "HandleFrame() does not support being called re-entrantly from within "
-         "SendClose()";
-  DCHECK_NE(CLOSED, state_);
-  if (state_ == CLOSE_WAIT) {
-    std::string frame_name;
-    GetFrameTypeForOpcode(opcode, &frame_name);
+    case FrameAction::Reserved:
+      FailChannel(base::StringPrintf(
+                      "One or more reserved bits are on: reserved1 = %d, "
+                      "reserved2 = %d, reserved3 = %d",
+                      static_cast<int>(header.reserved1),
+                      static_cast<int>(header.reserved2),
+                      static_cast<int>(header.reserved3)),
+                  kWebSocketErrorProtocolError, "Invalid reserved bit");
+      return CHANNEL_DELETED;
 
-    // FailChannel() won't send another Close frame.
-    FailChannel(frame_name + " received after close",
-                kWebSocketErrorProtocolError, "");
-    return CHANNEL_DELETED;
-  }
-  switch (opcode) {
-    case WebSocketFrameHeader::kOpCodeText:  // fall-thru
-    case WebSocketFrameHeader::kOpCodeBinary:
-    case WebSocketFrameHeader::kOpCodeContinuation:
-      return HandleDataFrame(opcode, final, std::move(payload));
+    case FrameAction::AfterClose: {
+      const auto name = protocol::frame_type(opcode);
+      FailChannel(
+          std::string(name.data(), name.size()) + " received after close",
+          kWebSocketErrorProtocolError, "");
+      return CHANNEL_DELETED;
+    }
 
-    case WebSocketFrameHeader::kOpCodePing:
+    case FrameAction::Unknown:
+      FailChannel(base::StringPrintf("Unrecognized frame opcode: %d", opcode),
+                  kWebSocketErrorProtocolError, "Unknown opcode");
+      return CHANNEL_DELETED;
+
+    case FrameAction::Ping:
+    case FrameAction::IgnorePing:
       DVLOG(1) << "Got Ping of size " << payload.size();
-      if (state_ == CONNECTED) {
+      if (decision.action == FrameAction::Ping) {
         auto buffer = base::MakeRefCounted<VectorIOBuffer>(
             std::vector<uint8_t>(payload.begin(), payload.end()));
         return SendFrameInternal(true, WebSocketFrameHeader::kOpCodePong,
@@ -774,12 +694,11 @@ ChannelState WebSocketChannel::HandleFrameByState(
       DVLOG(3) << "Ignored ping in state " << state_;
       return CHANNEL_ALIVE;
 
-    case WebSocketFrameHeader::kOpCodePong:
+    case FrameAction::Pong:
       DVLOG(1) << "Got Pong of size " << payload.size();
-      // There is no need to do anything with pong messages.
       return CHANNEL_ALIVE;
 
-    case WebSocketFrameHeader::kOpCodeClose: {
+    case FrameAction::Close: {
       uint16_t code = kWebSocketNormalClosure;
       std::string reason;
       std::string message;
@@ -787,86 +706,52 @@ ChannelState WebSocketChannel::HandleFrameByState(
         FailChannel(message, code, reason);
         return CHANNEL_DELETED;
       }
-      // TODO(ricea): Find a way to safely log the message from the close
-      // message (escape control codes and so on).
       return HandleCloseFrame(code, reason);
     }
 
     default:
-      FailChannel(base::StringPrintf("Unrecognized frame opcode: %d", opcode),
-                  kWebSocketErrorProtocolError, "Unknown opcode");
-      return CHANNEL_DELETED;
+      DVLOG(3) << "WebSocketChannel::HandleDataFrame opcode=" << opcode
+               << ", final?" << header.final
+               << ", data=" << (void*)payload.data()
+               << ", size=" << payload.size();
+      break;
   }
-}
 
-ChannelState WebSocketChannel::HandleDataFrame(
-    WebSocketFrameHeader::OpCode opcode,
-    bool final,
-    base::span<const char> payload) {
-  DVLOG(3) << "WebSocketChannel::HandleDataFrame opcode=" << opcode
-           << ", final?" << final << ", data=" << (void*)payload.data()
-           << ", size=" << payload.size();
-  if (state_ != CONNECTED) {
-    DVLOG(3) << "Ignored data packet received in state " << state_;
-    return CHANNEL_ALIVE;
-  }
-  if (has_received_close_frame_) {
-    DVLOG(3) << "Ignored data packet as we've received a close frame.";
-    return CHANNEL_ALIVE;
-  }
-  DCHECK(opcode == WebSocketFrameHeader::kOpCodeContinuation ||
-         opcode == WebSocketFrameHeader::kOpCodeText ||
-         opcode == WebSocketFrameHeader::kOpCodeBinary);
-  const bool got_continuation =
-      (opcode == WebSocketFrameHeader::kOpCodeContinuation);
-  if (got_continuation != expecting_to_handle_continuation_) {
-    const std::string console_log = got_continuation
-        ? "Received unexpected continuation frame."
-        : "Received start of new message but previous message is unfinished.";
-    const std::string reason = got_continuation
-        ? "Unexpected continuation"
-        : "Previous data frame unfinished";
-    FailChannel(console_log, kWebSocketErrorProtocolError, reason);
-    return CHANNEL_DELETED;
-  }
-  expecting_to_handle_continuation_ = !final;
-  WebSocketFrameHeader::OpCode opcode_to_send = opcode;
-  if (!initial_frame_forwarded_ &&
-      opcode == WebSocketFrameHeader::kOpCodeContinuation) {
-    opcode_to_send = receiving_text_message_
-                         ? WebSocketFrameHeader::kOpCodeText
-                         : WebSocketFrameHeader::kOpCodeBinary;
-  }
-  if (opcode == WebSocketFrameHeader::kOpCodeText ||
-      (opcode == WebSocketFrameHeader::kOpCodeContinuation &&
-       receiving_text_message_)) {
-    // This call is not redundant when size == 0 because it tells us what
-    // the current state is.
-    StreamingUtf8Validator::State state =
-        incoming_utf8_validator_.AddBytes(base::as_byte_span(payload));
-    if (state == StreamingUtf8Validator::INVALID ||
-        (state == StreamingUtf8Validator::VALID_MIDPOINT && final)) {
+  switch (decision.action) {
+    case FrameAction::DataWhileClosing:
+      DVLOG(3) << "Ignored data packet received in state " << state_;
+      return CHANNEL_ALIVE;
+    case FrameAction::DataAfterPeerClose:
+      DVLOG(3) << "Ignored data packet as we've received a close frame.";
+      return CHANNEL_ALIVE;
+    case FrameAction::UnexpectedContinuation:
+      FailChannel("Received unexpected continuation frame.",
+                  kWebSocketErrorProtocolError, "Unexpected continuation");
+      return CHANNEL_DELETED;
+    case FrameAction::UnfinishedMessage:
+      FailChannel(
+          "Received start of new message but previous message is unfinished.",
+          kWebSocketErrorProtocolError, "Previous data frame unfinished");
+      return CHANNEL_DELETED;
+    case FrameAction::InvalidText:
       FailChannel("Could not decode a text frame as UTF-8.",
                   kWebSocketErrorProtocolError, "Invalid UTF-8 in text frame");
       return CHANNEL_DELETED;
-    }
-    receiving_text_message_ = !final;
-    DCHECK(!final || state == StreamingUtf8Validator::VALID_ENDPOINT);
+    case FrameAction::SkipEmptyFragment:
+      return CHANNEL_ALIVE;
+    case FrameAction::Data:
+      event_interface_->OnDataFrame(header.final, decision.opcode, payload);
+      return CHANNEL_ALIVE;
+    default:
+      NOTREACHED();
   }
-  if (payload.size() == 0U && !final)
-    return CHANNEL_ALIVE;
-
-  initial_frame_forwarded_ = !final;
-  // Sends the received frame to the renderer process.
-  event_interface_->OnDataFrame(final, opcode_to_send, payload);
-  return CHANNEL_ALIVE;
 }
 
 ChannelState WebSocketChannel::HandleCloseFrame(uint16_t code,
                                                 const std::string& reason) {
   DVLOG(1) << "Got Close with code " << code;
-  switch (state_) {
-    case CONNECTED:
+  switch (protocol::receive_close(static_cast<protocol::Phase>(state_))) {
+    case protocol::ReceiveClose::Initiate:
       has_received_close_frame_ = true;
       received_close_code_ = code;
       received_close_reason_ = reason;
@@ -877,7 +762,7 @@ ChannelState WebSocketChannel::HandleCloseFrame(uint16_t code,
       }
       return RespondToClosingHandshake();
 
-    case SEND_CLOSED:
+    case protocol::ReceiveClose::Acknowledge:
       SetState(CLOSE_WAIT);
       DCHECK(close_timer_.IsRunning());
       close_timer_.Stop();
@@ -895,7 +780,7 @@ ChannelState WebSocketChannel::HandleCloseFrame(uint16_t code,
       received_close_reason_ = reason;
       break;
 
-    default:
+    case protocol::ReceiveClose::Unexpected:
       LOG(DFATAL) << "Got Close in unexpected state " << state_;
       break;
   }
@@ -907,8 +792,9 @@ ChannelState WebSocketChannel::RespondToClosingHandshake() {
   DCHECK_EQ(CONNECTED, state_);
   SetState(RECV_CLOSED);
   if (SendClose(received_close_code_, received_close_reason_) ==
-      CHANNEL_DELETED)
+      CHANNEL_DELETED) {
     return CHANNEL_DELETED;
+  }
   DCHECK_EQ(RECV_CLOSED, state_);
 
   SetState(CLOSE_WAIT);
@@ -941,8 +827,9 @@ ChannelState WebSocketChannel::SendFrameInternal(
   if (data_being_sent_) {
     // Either the link to the WebSocket server is saturated, or several messages
     // are being sent in a batch.
-    if (!data_to_send_next_)
+    if (!data_to_send_next_) {
       data_to_send_next_ = std::make_unique<SendBuffer>();
+    }
     data_to_send_next_->AddFrame(std::move(frame), std::move(buffer));
     return CHANNEL_ALIVE;
   }
@@ -964,8 +851,9 @@ void WebSocketChannel::FailChannel(const std::string& message,
       [&] { return NetLogFailParam(code, reason, message); });
 
   if (state_ == CONNECTED) {
-    if (SendClose(code, reason) == CHANNEL_DELETED)
+    if (SendClose(code, reason) == CHANNEL_DELETED) {
       return;
+    }
   }
 
   // Careful study of RFC6455 section 7.1.7 and 7.1.1 indicates the browser
@@ -979,28 +867,19 @@ void WebSocketChannel::FailChannel(const std::string& message,
 ChannelState WebSocketChannel::SendClose(uint16_t code,
                                          const std::string& reason) {
   DCHECK(state_ == CONNECTED || state_ == RECV_CLOSED);
-  DCHECK_LE(reason.size(), kMaximumCloseReasonLength);
-  scoped_refptr<IOBuffer> body;
-  uint64_t size = 0;
-  if (code == kWebSocketErrorNoStatusReceived) {
-    // Special case: translate kWebSocketErrorNoStatusReceived into a Close
-    // frame with no payload.
-    DCHECK(reason.empty());
-    body = base::MakeRefCounted<IOBufferWithSize>();
+  DCHECK_LE(reason.size(), 123u);
+  const auto encoded = protocol::encode_close_header(code, reason.size());
+  auto body = base::MakeRefCounted<IOBufferWithSize>(encoded.size);
+  if (encoded.size != 0) {
+    auto [code_bytes, reason_bytes] = body->span().split_at<2u>();
+    code_bytes.copy_from(encoded.bytes);
+    reason_bytes.copy_from(base::as_byte_span(reason));
   } else {
-    const size_t payload_length = kWebSocketCloseCodeLength + reason.length();
-    body = base::MakeRefCounted<IOBufferWithSize>(payload_length);
-    size = payload_length;
-    auto [code_span, body_span] =
-        body->span().split_at<kWebSocketCloseCodeLength>();
-    code_span.copy_from(base::U16ToBigEndian(code));
-    static_assert(sizeof(code) == kWebSocketCloseCodeLength,
-                  "they should both be two");
-    body_span.copy_from(base::as_byte_span(reason));
+    DCHECK(reason.empty());
   }
 
   return SendFrameInternal(true, WebSocketFrameHeader::kOpCodeClose,
-                           std::move(body), size);
+                           std::move(body), encoded.size);
 }
 
 bool WebSocketChannel::ParseClose(base::span<const char> payload,
@@ -1028,12 +907,16 @@ void WebSocketChannel::CloseTimeout() {
       net::NetLogEventType::WEBSOCKET_CLOSE_TIMEOUT);
   stream_->Close();
   SetState(CLOSED);
-  if (has_received_close_frame_) {
-    DoDropChannel(true, received_close_code_, received_close_reason_);
-  } else {
-    DoDropChannel(false, kWebSocketErrorAbnormalClosure, "");
-  }
+  DropAfterClose(true);
   // |this| has been deleted.
+}
+
+void WebSocketChannel::DropAfterClose(bool clean_transport) {
+  const auto result = protocol::close_result(
+      has_received_close_frame_, received_close_code_, clean_transport);
+  DoDropChannel(
+      result.was_clean, result.code,
+      has_received_close_frame_ ? received_close_reason_ : std::string());
 }
 
 }  // namespace net

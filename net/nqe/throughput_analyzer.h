@@ -5,11 +5,8 @@
 #ifndef NET_NQE_THROUGHPUT_ANALYZER_H_
 #define NET_NQE_THROUGHPUT_ANALYZER_H_
 
+#include <stddef.h>
 #include <stdint.h>
-
-#include <optional>
-#include <unordered_map>
-#include <unordered_set>
 
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
@@ -18,6 +15,7 @@
 #include "base/time/time.h"
 #include "net/base/net_export.h"
 #include "net/log/net_log_with_source.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace {
 typedef base::RepeatingCallback<void(int32_t)> ThroughputObservationCallback;
@@ -26,13 +24,17 @@ typedef base::RepeatingCallback<void(int32_t)> ThroughputObservationCallback;
 namespace base {
 class SingleThreadTaskRunner;
 class TickClock;
-}
+}  // namespace base
 
 namespace net {
 
 class NetworkQualityEstimatorParams;
 class NetworkQualityEstimator;
 class URLRequest;
+
+namespace throughput_policy {
+struct Analyzer;
+}  // namespace throughput_policy
 
 namespace nqe::internal {
 
@@ -120,13 +122,11 @@ class NET_EXPORT_PRIVATE ThroughputAnalyzer {
 
  protected:
   // Exposed for testing.
-  bool disable_throughput_measurements_for_testing() const {
-    return disable_throughput_measurements_;
-  }
+  bool disable_throughput_measurements_for_testing() const;
 
-  // Removes hanging requests from `requests_`. If any hanging requests are
-  // detected to be in-flight, the observation window is ended. Protected for
-  // testing.
+  // Removes hanging requests from the tracked requests. If any hanging requests
+  // are detected to be in-flight, the observation window is ended. Protected
+  // for testing.
   void EraseHangingRequests(const URLRequest& request);
 
   // Returns true if the current throughput observation window is heuristically
@@ -134,53 +134,8 @@ class NET_EXPORT_PRIVATE ThroughputAnalyzer {
   bool IsHangingWindow(int64_t bits_received, base::TimeDelta duration) const;
 
  private:
-  friend class TestThroughputAnalyzer;
-
-  // Mapping from URL request to the expected content size of the response body
-  // for that request. The map tracks all inflight requests. If the expected
-  // content size is not available, the value is set to the default value.
-  typedef std::unordered_map<const URLRequest*, int64_t> ResponseContentSizes;
-
-  // Mapping from URL request to the last time data was received for that
-  // request.
-  typedef std::unordered_map<const URLRequest*, base::TimeTicks> Requests;
-
-  // Set of URL requests to hold the requests that reduce the accuracy of
-  // throughput computation. These requests are not used in throughput
-  // computation.
-  typedef std::unordered_set<raw_ptr<const URLRequest, CtnExperimental>>
-      AccuracyDegradingRequests;
-
-  // Returns the computed downstream throughput in kilobits per second if it
-  // can be recorded.
-  // A throughput observation can be taken only if the time-window is currently
-  // active, and enough bytes have accumulated in that window.
-  // If a downstream throughput observation is taken, then the throughput
-  // observation window is reset so as to continue tracking throughput.
-  std::optional<int32_t> ComputeThroughput();
-
-  // Starts the throughput observation window that keeps track of network
-  // bytes if the following conditions are true:
-  // (i) All active requests are non-local;
-  // (ii) There is at least one active, non-local request; and,
-  // (iii) The throughput observation window is not already tracking
-  // throughput. The window is started by setting `window_start_time_` and
-  // `bits_received_at_window_start_`. If `info` is provided, those variables
-  // are set with the ones in 'info'.
-  void MaybeStartThroughputObservationWindow(
-      std::optional<AsyncNotifyStartTransactionInfo> info = std::nullopt);
-
-  // EndThroughputObservationWindow ends the throughput observation window.
-  void EndThroughputObservationWindow();
-
-  // Returns true if the `request` degrades the accuracy of the throughput
-  // observation window. A local request or a request that spans a connection
-  // change degrades the accuracy of the throughput computation.
-  bool DegradesAccuracy(const URLRequest& request) const;
-
-  // Bounds `accuracy_degrading_requests_` and `requests_` to ensure their sizes
-  // do not exceed their capacities.
-  void BoundRequestsSize();
+  void MaybeRecordThroughput();
+  void StartObservationWindow();
 
   // Guaranteed to be non-null during the duration of `this`.
   const raw_ptr<const NetworkQualityEstimator> network_quality_estimator_;
@@ -197,38 +152,7 @@ class NET_EXPORT_PRIVATE ThroughputAnalyzer {
   // This isn't a const pointer since SetTickClockForTesting() modifies it.
   raw_ptr<const base::TickClock> tick_clock_;
 
-  // Time when last connection change was observed.
-  base::TimeTicks last_connection_change_;
-
-  // Start time of the current throughput observation window. Set to null if
-  // the window is not currently active.
-  base::TimeTicks window_start_time_;
-
-  // Number of bits received prior to `start_` as reported by
-  // NetworkActivityMonitor.
-  int64_t bits_received_at_window_start_ = 0;
-
-  // Container that holds active requests that reduce the accuracy of
-  // throughput computation. These requests are not used in throughput
-  // computation.
-  AccuracyDegradingRequests accuracy_degrading_requests_;
-
-  // Container that holds active requests that do not reduce the accuracy of
-  // throughput computation. These requests are used in throughput computation.
-  Requests requests_;
-
-  // Last time when the check for hanging requests was run.
-  base::TimeTicks last_hanging_request_check_;
-
-  // If true, then `this` throughput analyzer stops tracking the throughput
-  // observations until Chromium is restarted. This may happen if the throughput
-  // analyzer has lost track of the requests that degrade throughput computation
-  // accuracy.
-  bool disable_throughput_measurements_ = false;
-
-  // Determines if the requests to local host can be used in estimating the
-  // network quality. Set to true only for tests.
-  bool use_localhost_requests_for_tests_ = false;
+  rust::Box<throughput_policy::Analyzer> policy_;
 
   SEQUENCE_CHECKER(sequence_checker_);
 
