@@ -11,11 +11,11 @@
 
 ### Short commands from the checkout
 
-Run `python -B tools/rustium_brief.py` once to compare Git, the net and AGENTS.md working files and the saved build markers against `.scratch/rustium/checkpoint.json`. The report is read-only. Exit 0 means the snapshot matches. Exit 1 means drift. Exit 2 means verification failed. Check staged changes, native processes, GN arguments and the lock separately. A missing checkpoint on a new clone calls for ordinary Git and job reconciliation.
+Run `python -B tools/rustium.py resume` once to compare Git, the net and AGENTS.md working files and saved build markers against `.scratch/rustium/checkpoint.json`. With a checkpoint, exit 0 means a match, 1 means drift and 2 means verification failed. Without one, the command reports the checkout for manual reconciliation. Check staged changes, native processes, GN arguments and the lock separately. Use the [CLI guide](WORKFLOW.md) for handoff, parity, planning and diagnostics.
 
 Use `--checkpoint PATH` for a different receipt. At handoff, keep a verified current copy in the ignored local path. Preserve older receipts separately. Never refresh hashes to dismiss unexplained drift.
 
-Use `python -B tools/rustium_brief.py --system list` for component names or `--system quic dns` for selected dependency and boundary summaries. This skips checkpoint scanning. Treat inventory assignments as historical. Give each worker its own paths, base, interface decisions and outstanding failures.
+Use `python -B tools/rustium_brief.py --system list` for component names. Use `python -B tools/rustium.py inspect quic dns` for focused briefs. Treat inventory assignments as historical. Give each worker its own paths, base, interface decisions and outstanding failures.
 
 ## Dispatch
 

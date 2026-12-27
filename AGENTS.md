@@ -4,7 +4,7 @@ Network is the active migration. On go, continue or resume, continue the current
 
 ## Start once
 
-With a saved checkpoint, run `python -B tools/rustium_brief.py` from the checkout. Otherwise confirm the Git root, branch, revision and pending edits. Confirm current owners and live jobs separately. Preserve unfinished work. Reuse this context until it changes. Read only the relevant section of a guide when needed. Missing historical coordination files are covered in [Operations](docs/rust/migration/OPERATING.md).
+Run `python -B tools/rustium.py resume` once from the checkout. Confirm current owners and live jobs separately. Preserve unfinished work. Reuse context until it changes. Use `inspect SYSTEM` for worker briefs. Read the relevant [CLI guide](docs/rust/migration/WORKFLOW.md) or [Operations](docs/rust/migration/OPERATING.md) section on demand.
 
 ## Work in parallel
 
