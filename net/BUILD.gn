@@ -7,7 +7,9 @@ import("//build/config/cast.gni")
 import("//build/config/compiler/compiler.gni")
 import("//build/config/cronet/config.gni")
 import("//build/config/features.gni")
+import("//build/config/rust.gni")
 import("//build/rust/rust_static_library.gni")
+import("//build/rust/rust_unit_test.gni")
 import("//build/rust/rustium_reference_probe.gni")
 import("//crypto/features.gni")
 import("//net/features.gni")
@@ -1084,6 +1086,17 @@ rust_static_library("parse_number_core") {
   crate_root = "base/parse_number_parser.rs"
   sources = [ "base/parse_number_parser.rs" ]
   visibility = [ ":*" ]
+}
+
+if (can_build_rust_unit_tests) {
+  rust_unit_test("parse_number_native_core_unittests") {
+    crate_root = "base/parse_number_native_core_unittest.rs"
+    sources = [ crate_root ]
+    deps = [ ":parse_number_core" ]
+    aliased_deps = {
+      parse_number_core = ":parse_number_core"
+    }
+  }
 }
 
 rust_static_library("parse_number_parser") {
@@ -7548,6 +7561,20 @@ rust_static_library("proxy_value_rust") {
     host_port_policy_core = ":host_port_policy_core"
   }
   visibility = [ ":*" ]
+}
+
+if (can_build_rust_unit_tests) {
+  rust_unit_test("proxy_value_rust_core_unittests") {
+    crate_root = "base/proxy_value_rust_core_tests.rs"
+    sources = [
+      "base/proxy_value_rust_core.rs",
+      "base/proxy_value_rust_core_tests.rs",
+    ]
+    deps = [ ":host_port_policy_core" ]
+    aliased_deps = {
+      host_port_policy_core = ":host_port_policy_core"
+    }
+  }
 }
 
 # Add ":proxy_value_rust" to component("net") implementation deps.

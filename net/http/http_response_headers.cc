@@ -434,7 +434,8 @@ std::string_view HttpResponseHeaders::header_value(
 std::optional<base::TimeDelta>
 HttpResponseHeaders::GetCacheControlHeaderValueForTesting(
     const std::string_view directive) const {
-  for (size_t iter = 0; auto value = EnumerateHeader(&iter, kCacheControl);) {
+  size_t iter = 0;
+  while (auto value = EnumerateHeader(&iter, kCacheControl)) {
     const std::optional<std::string_view> directive_value = base::RemovePrefix(
         *value, directive, base::CompareCase::INSENSITIVE_ASCII);
     if (directive_value.has_value()) {

@@ -494,15 +494,16 @@ NetworkChangeNotifier::ConnectionTypeFromInterfaceList(
   std::vector<network_change_notifier_policy::InterfaceInfo> inputs;
   inputs.reserve(interfaces.size());
   for (const auto& network_interface : interfaces) {
+#if BUILDFLAG(IS_APPLE)
+    const bool is_apple_link_local = network_interface.address.IsLinkLocal();
+#else
+    constexpr bool is_apple_link_local = false;
+#endif
     inputs.push_back({
         .connection_type = network_interface.type,
         .friendly_name = base::SpanToRustSlice(
             base::as_byte_span(network_interface.friendly_name)),
-#if BUILDFLAG(IS_APPLE)
-        .is_apple_link_local = network_interface.address.IsLinkLocal(),
-#else
-        .is_apple_link_local = false,
-#endif
+        .is_apple_link_local = is_apple_link_local,
     });
   }
   return static_cast<ConnectionType>(

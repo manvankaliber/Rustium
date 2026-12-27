@@ -89,7 +89,7 @@ auto ScanIdleSockets(auto& sockets,
                      HttpStreamPool& pool,
                      auto check_usable,
                      IdleScanMode mode,
-                     std::string_view cleanup_reason = {}) {
+                     std::string_view cleanup_reason = std::string_view()) {
   auto selected = sockets.end();
   for (auto it = sockets.begin(); it != sockets.end();) {
     const auto usable = check_usable(*it);
