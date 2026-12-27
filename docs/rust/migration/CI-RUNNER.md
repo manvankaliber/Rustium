@@ -1,11 +1,21 @@
 # Subsystem delivery through GitHub Actions
 
-The user selected the linked Windows laptop **HQC-VAN_KALIBER** as the compilation
-machine on2026-11-17. All compilations run there; the desktop retains editing and
-targeted tests that do not invoke a compiler. Cargo tests that compile must build
-on the laptop. Network remains the sole active subsystem; coding workers and QA
-use Terra/xhigh. The local two-job experiment was rejected. The former local build
-was interrupted and its partial result archived; do not restart it here.
+## Choose the right path
+
+Use [AGENTS.md](../../../AGENTS.md) for model selection and scheduling. All
+compilation and CI run on HQC-VAN_KALIBER. Preserve the interrupted desktop
+build as historical evidence.
+
+- For an in-progress local batch, use [Operations](OPERATING.md#combine-and-validate)
+  and its verified checkpoint. Keep the existing compatible output. Wait for
+  the agreed execution boundary. Local results apply only to their input hashes.
+- For a clean reviewed revision, [focused feedback](#fast-repair-feedback)
+  uses a fixed ordinary output and the family in
+  [network-focus.json](../../../tools/ci/network-focus.json). The driver
+  rejects dirty trees, different GN arguments, targets outside that family and
+  separately configured programs. Keep those checks intact.
+- For [fresh qualification](#fresh-build-qualification), use the approved
+  revision, inventory and separate output. Reserve this path for qualification.
 
 One Network integration PR collects the connected implementation, independent
 original/reference closure, production bridges and assertion-complete tests.
@@ -13,18 +23,18 @@ Workers deliver reviewable task branches into that PR. A source checkpoint or
 unrun draft is not subsystem acceptance. Independent review and CI failures feed
 repairs to the same PR until required checks pass. No automatic merge or release.
 Retain the distinctions between build/test acceptance, Rust ownership and final
-C++ retirement. Keep the complete36-program232-workload ordinary batch and
-separate16-lifecycle/optimized-QUIC obligations; campaigns remain off.
+C++ retirement. Keep the complete 36-program, 232-workload ordinary batch and
+separate 16-lifecycle and optimized-QUIC obligations. Campaigns remain off.
 
 ## Worker handoff and CI feedback
 
-1. Each Terra worker commits the change and its tests on the assigned task
+1. Each worker commits the change and its tests on the assigned task
    branch. The handoff names the exact commit, affected targets and tests, and
    any remaining dependencies or review questions.
 2. The director reviews the handoff, assembles the reviewed commits on the
    Network integration branch, and records the exact PR head. The user allows
    ongoing pushes to the public Rustium repository. The director assigns who
-   pushes, and a Terra worker may push its own assigned branch. The director
+   pushes, and a worker may push its own assigned branch. The director
    owns updates to the shared integration PR. For fresh build qualification, a
    maintainer dispatches the reviewed commit and its approved input record
    explicitly. Each new head or probe run gets its own dispatch.
@@ -34,15 +44,13 @@ separate16-lifecycle/optimized-QUIC obligations; campaigns remain off.
    then assign each failure to its owner. Push reviewed fixes to the same PR
    and use the new head's result for the next decision. Automatic PR checks
    await a trigger that approves a specific head and qualified inputs.
-4. While the laptop builds, Terra workers continue independent implementation,
-   review or test preparation in the active Network family.
-   Keep at most eight coding workers and eight deliveries awaiting validation.
-   At that limit, prioritize repairs and integration. Work on unrelated
-   subsystems remains on hold until the active focus changes.
+4. During a build, workers may prepare independent Network proposals in
+   isolation. Leave the configured checkout and its Git identity unchanged.
+   Respect the worker and pending-delivery limits in [Operations](OPERATING.md#dispatch).
 
 ## Fast repair feedback
 
-Connection Jobs is first. The maintenance operator or GitHub Actions uses the same checked-in driver. Use the existing prepared laptop checkout, ordinary component output, and cached Python environment. Keep one native job under `rb/.rustium-native.lock`. Let an active run finish at its recorded SHA before preparing the next head. Collect waiting fixes for the latest reviewed SHA into one dispatch, with the original failure first.
+Check the current focus file before choosing programs. The maintenance operator or GitHub Actions uses the same checked-in driver. Use the existing prepared laptop checkout, ordinary component output, and cached Python environment. Keep one native job under `rb/.rustium-native.lock`. Let an active run finish at its recorded SHA before preparing the next head. Collect waiting fixes for the latest reviewed SHA into one dispatch, with the original failure first.
 
 For a reviewed revision prepared under the laptop reservation, dispatch `network-consumer-build.yml` on its exact ref with `revision` and `feedback_targets`. For example, send `connection_jobs_family_rust_unittests` and the `gtest_filter` of `ConnectionJobsHttp2BaselineTest.SessionCloseCompletesPendingJobExactlyOnce`. A comma-separated target list runs each build and test in order and stops at the first failure. Leave `approved_inputs_sha256` empty for this diagnostic. The workflow can be used through GitHub once it is registered on the default branch. Until then the linked laptop can use the identical entrypoint directly:
 
@@ -74,10 +82,10 @@ Run `tools/ci/Start-WindowsRunner.ps1 -InstallAtLogon` on the registered laptop 
 
 ## Initial builder connection
 
-Repository: https://github.com/manvankaliber/Rustium . Initial inspection found no
+The initial inspection of [Rustium](https://github.com/manvankaliber/Rustium) found no
 registered self-hosted runners. The laptop is now linked, reachable and has full
-access under environment39b1955f-e0f8-4d4a-ad20-0a3449c1b0eb. It is Windows x64.
-T3 can now run Codex Terra/xhigh there. The existing maintenance project is
+access under environment 39b1955f-e0f8-4d4a-ad20-0a3449c1b0eb. It is Windows x64.
+The existing maintenance project is
 `C:/Users/micro/.t3/projects/laptop-buildvoorbereiding`; its host-maintenance task
 has completed and released ownership. GitHub CLI 2.104.0 is installed and logged
 in as `manvankaliber`, with repository admin access. Runner **21**, named
