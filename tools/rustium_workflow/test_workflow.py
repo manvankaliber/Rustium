@@ -209,6 +209,108 @@ class Fixture(unittest.TestCase):
       codes,
     )
 
+  def test_conditional_roots_includes_and_gn_outputs(self):
+    self.file(
+      "net/BUILD.gn",
+      GN.replace(
+        '  cxx_bindings = [ crate_root ]',
+        """  if (probe) {
+    crate_root = "dns/probe.rs"
+    sources += [ "dns/probe.rs" ]
+  }
+  cxx_bindings = [ crate_root ]""",
+      ) + """
+buildflag_header("flags") {
+  header = "generated.h"
+}
+grit("data") {
+  outputs = [ "generated/data.h" ]
+}
+proto_library("wire") {
+  cc_include = "base/component_export.h"
+}
+rust_unit_test("standalone") {
+  crate_root = "dns/checks.rs"
+  sources = [ crate_root, "dns/cases.rs" ]
+}
+""",
+    )
+    self.file("net/dns/probe.rs", 'include!("cache.rs");\n')
+    self.file("net/dns/checks.rs", '#[cfg(test)]\ninclude!("cases.rs");\n')
+    self.file("net/dns/cases.rs", "#[test] fn runs() {}\n")
+    self.assertFalse(self.call("preflight", "--all", "--strict")["findings"])
+    self.file("net/dns/checks.rs", 'include!("misspelled.rs");\n')
+    (self.root / "net/dns/probe.rs").unlink()
+    codes = {
+      x["code"] for x in self.call("preflight", "--all", code=1)["findings"]
+    }
+    self.assertTrue(
+      {"missing-module", "unreachable-module", "missing-root", "gn-missing"}
+      <= codes
+    )
+
+  def test_imported_bridge_checks_the_implementation_signature(self):
+    src = RUST.replace(
+      "fn lookup(count: u32) -> u32 { count }", "use cache::{lookup, read};"
+    )
+    self.file("net/dns/lib.rs", src)
+    self.file(
+      "net/dns/cache.rs", "pub fn lookup(n: u32) -> u32 { n }\npub fn read() {}"
+    )
+    self.assertFalse(self.call("preflight", "--all", "--strict")["findings"])
+    self.git("commit", "-qam", "Valid import")
+    self.file("net/dns/cache.rs", "pub fn lookup(n: u64) -> u32 { n as u32 }")
+    rows = self.call("preflight", code=1)["findings"]
+    self.assertEqual(["bridge-signature"], [r["code"] for r in rows])
+    self.file(
+      "net/dns/lib.rs", src.replace("cache::{lookup, read}", "foreign::lookup")
+    )
+    rows = self.call("preflight", "--all", "--strict", code=1)["findings"]
+    self.assertEqual(["bridge-import"], [r["code"] for r in rows])
+
+  def test_trait_impls_do_not_hide_same_trait_duplicates(self):
+    source = """
+struct Item;
+trait A { fn len(&self); }
+trait B { fn len(&self); }
+impl A for Item { fn len(&self) {} }
+impl B for Item { fn len(&self) {} }
+"""
+    self.file("net/dns/cache.rs", source)
+    self.assertFalse(self.call("preflight", "--strict")["findings"])
+    methods = sources.analyze("item.rs", source.encode())["symbols"]
+    self.assertEqual(["Item"], methods[0]["scope"])
+    self.assertEqual(["A", "B"], [method["trait"] for method in methods])
+    self.file(
+      "net/dns/cache.rs", source + "impl A for Item { fn len(&self) {} }"
+    )
+    rows = self.call("preflight", "--strict", code=1)["findings"]
+    self.assertEqual(["duplicate"], [r["code"] for r in rows])
+
+  def test_stale_fields_distinguish_comments_and_other_owners(self):
+    self.file("net/dns/other.h", "struct Other { int pending_; };")
+    self.git("add", "net/dns/other.h")
+    self.git("commit", "-qm", "Second owner")
+    self.file("net/dns/cache.h", "struct Cache {};")
+    body = """#include "net/dns/other.h"
+// Finished.
+pending_ = 1;
+/* old->pending_ */
+auto text = "cache.pending_";
+void Check(Other& other) { other.pending_ = 2; }
+"""
+    self.file("net/dns/cache_unittest.cc", body)
+    self.assertFalse(self.call("preflight", "--strict")["findings"])
+    for prefix in ['#include "net/dns/cache.h"', "class Cache;"]:
+      self.file(
+        "net/dns/cache_unittest.cc",
+        prefix + '\n#include "net/dns/other.h"\ncache->\n  pending_ = 3;\n',
+      )
+      rows = self.call("preflight", "--strict", code=1)["findings"]
+      self.assertEqual(
+        [("stale-field", 4)], [(r["code"], r["line"]) for r in rows]
+      )
+
   def test_previous_revision_and_cache(self):
     self.file(
       "net/dns/lib.rs",
