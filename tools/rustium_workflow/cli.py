@@ -180,7 +180,6 @@ def checkpoint(repo, args):
     changed = identity["changes"]
     if repo.git("status", "--porcelain", "--", "AGENTS.md"):
       changed["AGENTS.md"] = digest(repo.root / "AGENTS.md")
-    require(changed, "No unfinished working changes to checkpoint")
     data = {
       "root": str(repo.root),
       "head": identity["head"],
@@ -188,6 +187,7 @@ def checkpoint(repo, args):
       "status": args.status,
       "branch": repo.git("branch", "--show-current"),
       "sha256": changed,
+      "clean": not changed,
       "args_sha256": sha,
       "existing_output": args.out,
       "new": [p for p, v in status.items() if v == "??"],

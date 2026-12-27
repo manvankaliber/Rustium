@@ -13,7 +13,7 @@ Global options go before the command. Use `--root PATH` to point the tools at an
 
 ## Resume and assign
 
-With no checkpoint, resume reports Git state for manual reconciliation. Resolve drift and confirm jobs, reservations, owners and the native gate before continuing. To record a handoff, run `checkpoint --out out/NetworkCI/EXISTING --status "source only, tests pending"` with the actual existing ordinary output. This saves the current scoped working hashes, untracked paths, branch, revision and GN arguments. It archives the previous checkpoint. Use `resume --checkpoint PATH` to check a different receipt.
+With no checkpoint, resume reports Git state for manual reconciliation. Resolve drift and confirm jobs, reservations, owners and the native gate before continuing. To record a handoff, run `checkpoint --out out/NetworkCI/EXISTING --status "source only, tests pending"` with the actual existing ordinary output. This saves the current scoped working hashes, untracked paths, branch, revision and GN arguments. A clean scope records the committed revision with no pending files. New edits then trigger drift on resume. Each save archives the previous checkpoint. Use `resume --checkpoint PATH` to check a different receipt.
 
 Choose one worker per major system. Inspect provides changed files first, Rust implementations, tests, targets, dependencies, shared surfaces and earlier fixes. The full component list is available through `python -B tools/rustium_brief.py --system list`. Reconcile existing repository coordination and other sessions first. Local claims cover this checkout only.
 

@@ -76,8 +76,9 @@ def report(root, checkpoint):
     dirty = {s[3:]: s[:2] for s in raw.split("\0") if s}
     new = {p for p, status in dirty.items() if status == "??"}
     expected = data["sha256"]
-    if not isinstance(expected, dict) or not expected or any(
-            p != "AGENTS.md" and not p.startswith("net/") for p in expected):
+    if (not isinstance(expected, dict)
+            or data.get("clean", False) is not (expected == {})
+            or any(p != "AGENTS.md" and not p.startswith("net/") for p in expected)):
         raise ValueError("Unexpected checkpoint scope")
     changed = {p for p, sha in expected.items() if digest(within(root, p)) != sha}
     drift = (set(dirty) ^ set(expected)) | changed | (new ^ set(data["new"]))
