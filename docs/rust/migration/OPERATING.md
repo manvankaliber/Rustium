@@ -9,7 +9,13 @@
 3. For this migration, read only the relevant system rows of [the inventory](../net-migration-status.json) and the [dependency map](../net-migration-plan.md). On branches with the Network CI driver, `tools/ci/network-focus.json` selects its focused programs. Implementation assignments follow the user's scope.
 4. The lead checks the usage reserve once on resume, before dispatching substantial work and at handoff. Use `cx limits` where available. Account for cache age and in-flight work. Check more frequently near the reserve and pause early if the margin is uncertain. Workers share the lead's stop decision.
 
-### Short commands from the checkout
+### Branches and recovery
+
+Keep `main` as the baseline and `rust/network-ci-integration-20261117` as the single long-lived migration branch. Base temporary `worker/<system>-<task>` branches on an agreed integration commit. Record the base, tip, paths and validation state in the handoff. Integrate reviewed work on the migration branch and keep unfinished work recoverable.
+
+Before retiring a worker branch, check its owner, workspace, open pull requests and exact remote tip. Verify that tip is incorporated or preserve it under `archive/YYYY-MM-DD/<original-branch>` and read the tag back from the remote. Delete only the recorded tip with an explicit lease. If the branch moved, review the new work first. See the [archive inventory and recovery commands](BRANCH-ARCHIVE.md).
+
+## Short commands from the checkout
 
 Run `python -B tools/rustium.py resume` once to compare Git, the net and AGENTS.md working files and saved build markers against `.scratch/rustium/checkpoint.json`. With a checkpoint, exit 0 means a match, 1 means drift and 2 means verification failed. Without one, the command reports the checkout for manual reconciliation. Check staged changes, native processes, GN arguments and the lock separately. Use the [CLI guide](WORKFLOW.md) for handoff, parity, planning and diagnostics.
 
@@ -26,7 +32,7 @@ Use one lead. Check other active sessions before allocating workers. Require a d
 - **Workers** use an isolated task checkout when available or an exclusive proposal directory with hash-bound inputs. Check existing workspaces and space first. Keep at most eight worker workspaces plus necessary review space. Avoid full copies, worker gclient sync and writes to configured sources or nested dependency repositories. Never delete a dirty, live or unreviewed workspace.
 - **Handoff** consists of the exact task commit or a changed-path manifest with before and after hashes, decisions affecting observable behavior, review needs, tests prepared or executed, and remaining provider or platform work. Keep at most eight deliveries awaiting validation. Consolidate repairs when the queue is full.
 
-When a repository coordinator is available, retain its lifecycle and evidence schema. Confirm submitted commits are in scope and the worker has finished with a clean tree. Store durable evidence in the component archive or `docs/rust/migration/evidence/`. Leave local machine receipts private. Release the worker slot on submission and track pending validation separately. Keep task branches and all live, dirty or unreviewed workspaces.
+When a repository coordinator is available, retain its lifecycle and evidence schema. Confirm submitted commits are in scope and the worker has finished with a clean tree. Store durable evidence in the component archive or `docs/rust/migration/evidence/`. Leave local machine receipts private. Release the worker slot on submission and track pending validation separately. Keep unintegrated task branches and all live, dirty or unreviewed workspaces.
 
 ## Combine and validate
 

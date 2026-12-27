@@ -127,6 +127,25 @@ class Fixture(unittest.TestCase):
       json.loads(stdout.getvalue()) if stdout.getvalue() else stderr.getvalue()
     )
 
+  def test_committed_checkpoint_and_scope_drift(self):
+    receipt = self.state / "checkpoint.json"
+    self.call("checkpoint", "--out", "out/normal", "--status", "committed")
+    before = read(receipt)
+    self.assertTrue(before["clean"])
+    self.assertEqual(before["sha256"], {})
+    self.call("resume")
+    self.file("net/dns/new.rs", "fn new() {}\n")
+    self.call("resume", code=1)
+    self.call("checkpoint", "--out", "out/normal", "--status", "pending")
+    self.assertFalse(read(receipt)["clean"])
+    prior = list((self.state / "checkpoints").glob("*-prior.json"))
+    self.assertEqual([read(p) for p in prior], [before])
+    self.call("resume")
+    # Old receipts with no hashes must not silently become clean snapshots.
+    del before["clean"]
+    save(receipt, before)
+    self.assertIn("Unexpected checkpoint scope", self.call("resume", code=2))
+
   def test_resume_and_argument_drift(self):
     self.assertIn("No saved", self.call("resume", record=False)["snapshot"])
     self.assertFalse(self.state.exists())
