@@ -11731,24 +11731,24 @@
     },
     {
       "date": "2026-12-27",
-      "updated": "2026-12-27T13:54:19.160048+00:00",
-      "commit": "cfa8d1b2c172b5e19dbfb2a5b44f421a16187acd",
+      "updated": "2026-12-27T15:10:42.079524+00:00",
+      "commit": "67bc0eed21cf3859595cbecb4f46f8696464d931",
       "counting_rules_version": 1,
       "categories": {
         "maintained": {
-          "actual_loc": 7630672,
-          "source_bytes": 410664044,
+          "actual_loc": 7630722,
+          "source_bytes": 410666237,
           "files": 62046,
-          "lines_of_code": 9231149,
-          "lines_without_comment_only_lines": 7630672,
-          "comment_lines": 1763139,
+          "lines_of_code": 9231200,
+          "lines_without_comment_only_lines": 7630722,
+          "comment_lines": 1763140,
           "google_mentions": 10854,
           "obsolete_functions": 3440,
           "languages": {
             "C++": 4931306,
             "C/C++": 1651120,
             "TypeScript": 299054,
-            "Python": 288113,
+            "Python": 288163,
             "Objective-C++": 128875,
             "HTML": 74266,
             "CSS": 69076,
@@ -11771,17 +11771,17 @@
           }
         },
         "tests": {
-          "actual_loc": 6327006,
-          "source_bytes": 330435842,
+          "actual_loc": 6327037,
+          "source_bytes": 330437305,
           "files": 20448,
-          "lines_of_code": 7104328,
-          "lines_without_comment_only_lines": 6327006,
+          "lines_of_code": 7104359,
+          "lines_without_comment_only_lines": 6327037,
           "comment_lines": 950647,
           "google_mentions": 25002,
           "obsolete_functions": 1117,
           "languages": {
             "C++": 5837878,
-            "Python": 212455,
+            "Python": 212486,
             "C/C++": 137772,
             "Objective-C++": 70800,
             "Swift": 18439,
@@ -11860,8 +11860,8 @@
       "delta": {
         "categories": {
           "maintained": {
-            "actual_loc": 2892,
-            "comment_lines": 18,
+            "actual_loc": 2942,
+            "comment_lines": 19,
             "files": 12,
             "google_mentions": 0,
             "languages": {
@@ -11879,7 +11879,7 @@
               "Objective-C": 0,
               "Objective-C++": 0,
               "Protocol Buffers": 0,
-              "Python": 2892,
+              "Python": 2942,
               "Ruby": 0,
               "Rust": 0,
               "SQL": 0,
@@ -11889,13 +11889,13 @@
               "TypeScript": 0,
               "Web IDL": 0
             },
-            "lines_of_code": 2909,
-            "lines_without_comment_only_lines": 2892,
+            "lines_of_code": 2960,
+            "lines_without_comment_only_lines": 2942,
             "obsolete_functions": 0,
-            "source_bytes": 98878
+            "source_bytes": 101071
           },
           "tests": {
-            "actual_loc": 677,
+            "actual_loc": 708,
             "comment_lines": 3,
             "files": 1,
             "google_mentions": 0,
@@ -11914,17 +11914,17 @@
               "Objective-C++": 0,
               "Perl": 0,
               "Protocol Buffers": 0,
-              "Python": 677,
+              "Python": 708,
               "Rust": 0,
               "Shell": 0,
               "Swift": 0,
               "TypeScript": 0,
               "Web IDL": 0
             },
-            "lines_of_code": 680,
-            "lines_without_comment_only_lines": 677,
+            "lines_of_code": 711,
+            "lines_without_comment_only_lines": 708,
             "obsolete_functions": 0,
-            "source_bytes": 25344
+            "source_bytes": 26807
           },
           "vendored": {
             "actual_loc": 0,
