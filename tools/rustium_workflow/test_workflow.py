@@ -311,6 +311,39 @@ void Check(Other& other) { other.pending_ = 2; }
         [("stale-field", 4)], [(r["code"], r["line"]) for r in rows]
       )
 
+  def test_unrelated_header_cannot_clear_unresolved_field_access(self):
+    self.file("net/dns/other.h", "struct Other { int pending_; };")
+    self.git("add", "net/dns/other.h")
+    self.git("commit", "-qm", "Second owner")
+    self.file("net/dns/cache.h", "struct Cache {};")
+    body = """#include "net/dns/other.h"
+void Known(Other* item) { item->pending_ = 0; }
+void Inferred() { auto& item = GetCache(); item.pending_ = 0; }
+template<class T> void Generic(T& item) { item.pending_ = 0; }
+void Shadow(Other& item) {
+  { auto& item = GetCache(); item.pending_ = 0; }
+}
+void Different(Other& item) { GetCache().pending_ = 0; }
+template<class Other> void Masked(Other& item) { item.pending_ = 0; }
+void Proxy(Other& item) { item->pending_ = 0; }
+void Local(Other& item) {
+  if (auto& item = GetCache(); item.pending_) {}
+}
+"""
+    self.file("net/dns/cache_unittest.cc", body)
+    rows = self.call("preflight", "--strict", code=1)["findings"]
+    self.assertEqual([3, 4, 6, 8, 9, 10, 12], [r["line"] for r in rows])
+    self.assertTrue(all(r["code"] == "stale-field" for r in rows))
+
+  def test_stale_field_with_intervening_comment(self):
+    self.file("net/dns/cache.h", "struct Cache {};")
+    self.file(
+      "net/dns/cache_unittest.cc",
+      'void F(Cache* c) { c->/* saved state */pending_ = 0; }',
+    )
+    rows = self.call("preflight", "--strict", code=1)["findings"]
+    self.assertEqual([("stale-field", 1)], [(r["code"], r["line"]) for r in rows])
+
   def test_previous_revision_and_cache(self):
     self.file(
       "net/dns/lib.rs",

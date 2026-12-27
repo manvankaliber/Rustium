@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 
 from .core import CODE, safe
 from .gn import Graph
-from .sources import Scanner, module_options, module_paths
+from .sources import Scanner, field, module_options, module_paths, parser
 
 
 def canonical(types, receiver=""):
@@ -43,31 +43,84 @@ CPP_TRIVIA = re.compile(
 )
 
 
+def parameter_owner(tree, offset):
+  """Recognize a direct member access on an explicitly typed parameter."""
+  member = tree.root_node.descendant_for_byte_range(offset, offset + 1)
+  access = member.parent
+  if not access or access.type != "field_expression":
+    return None
+  receiver = field(access, "argument")
+  if not receiver or receiver.type != "identifier":
+    return None
+  # Only trust the function parameter in the outer block. A nested
+  # scope, lambda or control-flow initializer can shadow the same name.
+  node = access
+  while node and node.type not in ("compound_statement", "lambda_expression"):
+    if node.type in (
+      "if_statement", "for_statement", "for_range_loop",
+      "while_statement", "switch_statement",
+    ):
+      return None
+    node = node.parent
+  if not node or node.type != "compound_statement":
+    return None
+  fn = node.parent
+  if not fn or fn.type != "function_definition":
+    return None
+  parent = fn.parent
+  while parent:
+    if parent.type == "template_declaration":
+      return None
+    parent = parent.parent
+  operator = field(access, "operator")
+  if not operator or operator.type not in (".", "->"):
+    return None
+  declarator = field(fn, "declarator")
+  while declarator and declarator.type != "function_declarator":
+    declarator = field(declarator, "declarator")
+  params = field(declarator, "parameters") if declarator else None
+  if not params:
+    return None
+  for param in params.named_children:
+    name = field(param, "declarator")
+    kind = field(param, "type")
+    if not name or not kind or kind.type != "type_identifier":
+      continue
+    if (name.type == "pointer_declarator") != (operator.type == "->"):
+      continue
+    if name.type in ("pointer_declarator", "reference_declarator"):
+      name = name.named_children[-1] if name.named_children else None
+    if name and name.type == "identifier" and name.text == receiver.text:
+      return kind.text.decode("utf-8", "replace")
+  return None
+
+
 def stale_fields(scan, path, text, pattern, removed):
-  if not pattern.search(text):
+  if not pattern.search(text) and not re.search(r"(?:\.|->)\s*/[*/]", text):
     return
-  code = CPP_TRIVIA.sub(lambda m: "\n" * m[0].count("\n") or " ", text)
+  code = CPP_TRIVIA.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), text)
   headers = set(re.findall(r'(?m)^\s*#\s*include\s+"(net/[^"]+\.h)"', text))
   directory = path.rpartition("/")[0]
   nearby = {p for p in headers if p.rpartition("/")[0] == directory}
-  other_fields = None
+  tree = None
+  live_owners = defaultdict(set)
   for match in pattern.finditer(code):
     field = match[1]
     for header, owner in removed[field]:
       if header not in headers:
         if directory != header.rpartition("/")[0]:
           continue
-        # A directory match alone is weak evidence when a directly
-        # included type still declares this field. Retain the finding
-        # whenever the old header or its owner is referenced explicitly.
+        # A same-named field in another header is not enough. Keep
+        # inferred types and generic receivers visible for manual review.
         if owner and not re.search(r"\b" + re.escape(owner) + r"\b", code):
-          if other_fields is None:
-            other_fields = {
-              name
-              for row in scan.current(sorted(nearby & scan.blobs.keys())).values()
-              for name in row["fields"]
-            }
-          if field in other_fields:
+          if tree is None:
+            tree = parser(False).parse(text.encode())
+            for row in scan.current(sorted(nearby & scan.blobs.keys())).values():
+              for name, declaring_type in row["field_owners"].items():
+                live_owners[name].add(declaring_type)
+          offset = len(text[:match.start(1)].encode())
+          receiver = parameter_owner(tree, offset)
+          if receiver and receiver in live_owners[field]:
             continue
       yield code.count("\n", 0, match.start(1)) + 1, field, header
       break
