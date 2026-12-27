@@ -6,16 +6,16 @@
 
 1. Locate the real checkout. A T3 scratch directory can contain proposals and a local checkpoint while the configured checkout is elsewhere. Confirm the Git root, branch, revision, worktrees, active sessions, reservations and native processes. Treat a stale PID or marker as a reason to check ownership.
 2. Reconcile the latest local source manifest with the working files, including untracked paths. Check the last result or interruption and any pending review. Keep private receipts out of Git. Recover drift before replaying a script or applying older proposals. Never replace a dirty base with HEAD.
-3. For this migration, read only the relevant system rows of [the inventory](../net-migration-status.json) and the [dependency map](../net-migration-plan.md). The [focus file](../../../tools/ci/network-focus.json) selects the driver's focused CI programs. Implementation assignments follow the user's scope.
+3. For this migration, read only the relevant system rows of [the inventory](../net-migration-status.json) and the [dependency map](../net-migration-plan.md). On branches with the Network CI driver, `tools/ci/network-focus.json` selects its focused programs. Implementation assignments follow the user's scope.
 4. The lead checks the usage reserve once on resume, before dispatching substantial work and at handoff. Use `cx limits` where available. Account for cache age and in-flight work. Check more frequently near the reserve and pause early if the margin is uncertain. Workers share the lead's stop decision.
 
 ### Short commands from the checkout
 
-Run `python -B tools/rustium_brief.py` once to compare Git, the net and AGENTS.md working files and the saved build markers against `.scratch/rustium/checkpoint.json`. The report is read-only. Exit 0 means the snapshot matches. Exit 1 means drift. Exit 2 means verification failed. Check staged changes, native processes, GN arguments and the lock separately. A missing checkpoint on a new clone calls for ordinary Git and job reconciliation.
+Run `python -B tools/rustium.py resume` once to compare Git, the net and AGENTS.md working files and saved build markers against `.scratch/rustium/checkpoint.json`. With a checkpoint, exit 0 means a match, 1 means drift and 2 means verification failed. Without one, the command reports the checkout for manual reconciliation. Check staged changes, native processes, GN arguments and the lock separately. Use the [CLI guide](WORKFLOW.md) for handoff, parity, planning and diagnostics.
 
 Use `--checkpoint PATH` for a different receipt. At handoff, keep a verified current copy in the ignored local path. Preserve older receipts separately. Never refresh hashes to dismiss unexplained drift.
 
-Use `python -B tools/rustium_brief.py --system list` for component names or `--system quic dns` for selected dependency and boundary summaries. This skips checkpoint scanning. Treat inventory assignments as historical. Give each worker its own paths, base, interface decisions and outstanding failures.
+Use `python -B tools/rustium_brief.py --system list` for component names. Use `python -B tools/rustium.py inspect quic dns` for focused briefs. Treat inventory assignments as historical. Give each worker its own paths, base, interface decisions and outstanding failures.
 
 ## Dispatch
 
@@ -42,6 +42,6 @@ Use the [PR handoff](CI-RUNNER.md#worker-handoff-and-ci-feedback) for reviewed c
 
 Keep the acceptance ledgers and independent reference evidence. Track C++ logic, Rust ownership behind bridges, configured validation, production integration and eventual retirement separately. Include ABI, supported platforms, sandbox boundaries and callback behavior in review. Keep unsafe code narrow and document its safety conditions. Treat forwarders and C++ delegation as outstanding implementation work. Require passing tests and accepted independent review for merge readiness. Deferred checks stay open and preclude full acceptance. Windows results apply to the tested configuration only.
 
-Consult the benchmark policy before any measurement, import, export or site work. If the policy is unavailable, leave that work pending. Keep timing quiet, freeze inputs without mutable hard links, archive every run and regression with provenance, preserve batch membership and uncertainty, and retain optimization follow-ups. Hold publication and synchronize the offline gallery and dashboard only after accepted canonical imports.
+Consult the [benchmark policy](benchmark-policy.md) before any measurement, import, export or site work. If the policy is unavailable, leave that work pending. Keep timing quiet, freeze inputs without mutable hard links, archive every run and regression with provenance, preserve batch membership and uncertainty, and retain optimization follow-ups. Hold publication and synchronize the offline gallery and dashboard only after accepted canonical imports.
 
 At a handoff or stop, save one compact checkpoint with the source identity, state of each system, outstanding native work, validation state, last actionable failure and next step. Keep exact logs in files. Update the record when ownership, risk or validation changes.

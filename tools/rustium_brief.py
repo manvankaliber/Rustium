@@ -94,11 +94,18 @@ def report(root, checkpoint):
         issues.append("Missing/empty cache markers " + ", ".join(missing))
     else:
         print(f"Saved output {out.name} | markers present | args SHA256 {digest(out / 'args.gn')[:12]}")
-    focus = load(root / "tools/ci/network-focus.json")
-    cases = load(root / "tools/ci/network-validation-inventory.json")["cases"]
-    allowed = [c for c in cases if c["family"] == focus["family"]
-               and c["target"] not in focus["separate_configuration"]]
-    print(f"Focused CI {focus['family']} | {len(allowed)}/{len(cases)} programs in scope | requires clean reviewed HEAD")
+    ci = root / "tools/ci"
+    focus_path = ci / "network-focus.json"
+    cases_path = ci / "network-validation-inventory.json"
+    if not any(path.exists() for path in (focus_path, cases_path, ci / "build_network_consumers.py")):
+        print("Focused CI unavailable on this revision.")
+    else:
+        focus = load(focus_path)
+        cases = load(cases_path)["cases"]
+        allowed = [c for c in cases if c["family"] == focus["family"]
+                   and c["target"] not in focus["separate_configuration"]]
+        print(f"Focused CI {focus['family']} | {len(allowed)}/{len(cases)} programs in scope "
+              "| requires clean reviewed HEAD")
     print("Snapshot only. Check active jobs, ownership and the native lock before writes.")
     if issues:
         for issue in issues:

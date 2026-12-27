@@ -2,6 +2,12 @@
 
 ## Choose the right path
 
+These instructions cover the Network integration branch. Use the runner commands
+only on a reviewed revision containing `tools/ci/build_network_consumers.py`,
+the focus file and the validation inventory. If this checkout lacks those files,
+use the [local workflow](OPERATING.md#combine-and-validate) and record CI as
+pending. Dispatch Actions only when the corresponding workflow is available.
+
 Use [AGENTS.md](../../../AGENTS.md) for model selection and scheduling. All
 compilation and CI run on HQC-VAN_KALIBER. Preserve the interrupted desktop
 build as historical evidence.
@@ -11,7 +17,7 @@ build as historical evidence.
   the agreed execution boundary. Local results apply only to their input hashes.
 - For a clean reviewed revision, [focused feedback](#fast-repair-feedback)
   uses a fixed ordinary output and the family in
-  [network-focus.json](../../../tools/ci/network-focus.json). The driver
+  `tools/ci/network-focus.json`. The driver
   rejects dirty trees, different GN arguments, targets outside that family and
   separately configured programs. Keep those checks intact.
 - For [fresh qualification](#fresh-build-qualification), use the approved
@@ -38,7 +44,7 @@ separate 16-lifecycle and optimized-QUIC obligations. Campaigns remain off.
    owns updates to the shared integration PR. For fresh build qualification, a
    maintainer dispatches the reviewed commit and its approved input record
    explicitly. Each new head or probe run gets its own dispatch.
-3. GitHub Actions builds that revision on the Windows laptop. The run contains
+3. When available, GitHub Actions builds that revision on the Windows laptop. The run contains
    compiler and linker output and build artifacts. Link the run from the PR
    delivery record with the tested commit, outcome and actionable failures,
    then assign each failure to its owner. Push reviewed fixes to the same PR
@@ -79,61 +85,6 @@ The depot_tools and Chromium environments have separate dependency specification
 ## Runner recovery at sign-in
 
 Run `tools/ci/Start-WindowsRunner.ps1 -InstallAtLogon` on the registered laptop under its runner account. It installs a per-user startup shortcut and starts a hidden supervisor. The supervisor checks the registered installation every minute and relaunches it when the listener and worker are absent. It can coexist with the existing interactive listener. Removing the `Rustium build runner` shortcut from the user's Startup folder ends supervision within a minute. The laptop must be awake and the runner account signed in. Use the runner's service installation when availability before sign-in is required.
-
-## Initial builder connection
-
-The initial inspection of [Rustium](https://github.com/manvankaliber/Rustium) found no
-registered self-hosted runners. The laptop is now linked, reachable and has full
-access under environment 39b1955f-e0f8-4d4a-ad20-0a3449c1b0eb. It is Windows x64.
-The existing maintenance project is
-`C:/Users/micro/.t3/projects/laptop-buildvoorbereiding`; its host-maintenance task
-has completed and released ownership. GitHub CLI 2.104.0 is installed and logged
-in as `manvankaliber`, with repository admin access. Runner **21**, named
-`HQC-VAN_KALIBER-rustium`, is registered and independently observed online/idle,
-with labels `self-hosted`, `Windows`, `X64`, `rustium-build`. The pinned package
-and installer hashes matched, and the temporary token file was removed. Earlier
-missing-provider/CLI and zero-runner observations are historical; see
-`evidence/linked-builder-runner-online-20261117.json`.
-
-Initial execution mode is a per-user interactive runner under
-`C:/Users/micro/actions-runner-rustium`, using `HQC-VAN_KALIBER\micro`. This avoids
-service-install elevation, but the runner process must remain running to receive
-jobs. Its listener version check passed. The three previously blocked programs
-(existing C++ smoke executable, CIPD and vpython help) subsequently exited0 with
-no matching new Code Integrity events. The stored Smart App Control value was0;
-although the user explicitly permitted turning it off, no SAC/Defender setting
-was changed by this task. Defender antivirus reported enabled and real-time
-protection false before and after; retain that observation without attributing
-it to runner setup. Scoped ATL/MFC installer execution exited0; both components
-were reported present and the instance complete. No new compilation or full
-toolchain qualification occurred. The earlier pending-reboot observation is
-historical; the scoped installer reported no reboot requirement. No reboot ran.
-
-The single persistent checkout at `C:/Users/micro/rb/src` completed its resumed
-dependency sync on `4485cc56f5f0e151d8433886976cdf679355e872` with hooks disabled.
-Its `.gclient` is in `rb`, and depot_tools is under
-`C:/Users/micro/chromium-tools/depot_tools`. The repository now sets
-`core.autocrlf=false` and `core.longpaths=true`. Existing CRLF worktree files
-must be reconciled against candidate input bytes during qualification. See
-`evidence/linked-builder-dependency-sync-20261117.json`. Preserve the single
-checkout, and keep its logs and cache on the laptop.
-
-`tools/ci/Install-WindowsRunner.ps1` pins the official Windows x64 runner2.338.2
-and its release SHA-256. It checks existing installation identity and never
-overwrites an existing runner registration. PrepareOnly downloads/verifies without
-registering. Registration takes a short-lived token file; obtain it through the
-authenticated GitHub admin session on the laptop after runner execution is
-verified. Keep generation, temporary token storage and consumption on that
-machine; remove the exact temporary file after setup. Never commit the token or
-put it in chat. RunAsService needs an elevated builder
-session. A standard dedicated CI identity and build directory should hold the
-checkout/cache; personal development files and credentials stay outside it.
-
-The initial workflow, `.github/workflows/windows-runner-inventory.yml`, is manual
-and targets `[self-hosted, Windows, X64, rustium-build]`. It reports machine/tool
-inventory and explicitly runs no compilation or subsystem test. It is preparation
-for choosing the exact repository-compatible MSVC/SDK, depot_tools, GN/Ninja and
-Rust provider configuration; it is not a Network acceptance check.
 
 ## Fresh build qualification
 
@@ -225,7 +176,7 @@ passed. The laptop has completed GN generation, an incremental build of 96
 selected roots, and ordinary unit execution on `d88308a2`. Fresh-output
 qualification, the remaining workload gates, and Actions rollout are separate.
 
-The repository now contains `tools/ci/network-validation-inventory.json`, with
+The Network integration branch supplies `tools/ci/network-validation-inventory.json`, with
 the exact ordered 36-program / 232-workload membership and 96 logical GN roots.
 Its data conversion checks passed without invoking GN or a compiler. It is an
 inventory only. In fresh qualification mode, `network-consumer-build.yml` and

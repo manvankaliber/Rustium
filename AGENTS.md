@@ -4,7 +4,7 @@ Network is the active migration. On go, continue or resume, continue the current
 
 ## Start once
 
-Run `python -B tools/rustium_brief.py` from the checkout for a local checkpoint. Confirm current owners and live jobs separately. Preserve unfinished work. Reuse this context until it changes. Read only the relevant section of a guide when needed. Missing historical coordination files are covered in [Operations](docs/rust/migration/OPERATING.md).
+Run `python -B tools/rustium.py resume` once from the checkout. Confirm current owners and live jobs separately. Preserve unfinished work. Reuse context until it changes. Use `inspect SYSTEM` for worker briefs. Read the relevant [CLI guide](docs/rust/migration/WORKFLOW.md) or [Operations](docs/rust/migration/OPERATING.md) section on demand.
 
 ## Work in parallel
 
@@ -17,4 +17,4 @@ Run `python -B tools/rustium_brief.py` from the checkout for a local checkpoint.
 
 Only the lead controls the existing Windows build on HQC-VAN_KALIBER. Respect the native lock. Never mutate active inputs, reset, broadly sync or duplicate the checkout. Use 4 to 8 Ninja jobs (default 4) and one link. Workers do not build. Defer execution to the user's agreed boundary, even across multiple deliveries. See [CI guidance](docs/rust/migration/CI-RUNNER.md) for reviewed revisions.
 
-Report source, build, execution, parity and C++ retirement separately. Preserve evidence and platform gaps. Sanitizer, fuzz and separate security campaigns remain off. Use the existing subscription. No paid services, automatic merges, releases or benchmark publication. See [Operations](docs/rust/migration/OPERATING.md) for dispatch, delivery and evidence rules.
+Report source, build, execution, parity and C++ retirement separately. Preserve evidence and platform gaps. Sanitizer, fuzz and separate security campaigns remain off. Use the existing subscription. No paid services, automatic merges, releases or benchmark publication. Read the [benchmark policy](docs/rust/migration/benchmark-policy.md) before measurement or site work. See [Operations](docs/rust/migration/OPERATING.md) for dispatch, delivery and evidence rules.
