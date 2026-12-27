@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 #include "net/dns/host_resolver_manager_job.h"
-#include "net/dns/dns_resolution_policy_ffi.h"
 
 #include <algorithm>
 #include <deque>
@@ -15,6 +14,7 @@
 
 #include "base/containers/flat_set.h"
 #include "base/containers/linked_list.h"
+#include "base/containers/span_rust.h"
 #include "base/feature_list.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/safe_ref.h"
@@ -32,6 +32,8 @@
 #include "net/base/prioritized_dispatcher.h"
 #include "net/base/url_util.h"
 #include "net/dns/dns_client.h"
+#include "net/dns/dns_network_manager_job.rs.h"
+#include "net/dns/dns_resolution_policy_ffi.h"
 #include "net/dns/dns_task_results_manager.h"
 #include "net/dns/dns_transaction.h"
 #include "net/dns/host_cache.h"
@@ -256,6 +258,10 @@ HostResolverManager::Job::CalculateResolvePath(TaskType task_type,
   return rust_reply.a?std::make_optional(static_cast<ResolveFallbackPath>(rust_reply.b)):std::nullopt;
 }
 
+size_t HostResolverManager::Job::num_active_requests() const {
+  return scheduling_->request_count();
+}
+
 HostResolverManager::Job::Job(
     const base::WeakPtr<HostResolverManager>& resolver,
     JobKey key,
@@ -270,8 +276,16 @@ HostResolverManager::Job::Job(
       key_(std::move(key)),
       cache_usage_(cache_usage),
       host_cache_(host_cache),
-      tasks_(tasks),
-      priority_tracker_(priority),
+      scheduling_([&] {
+        std::vector<uint8_t> sequence;
+        sequence.reserve(tasks.size());
+        for (TaskType task : tasks) {
+          sequence.push_back(static_cast<uint8_t>(task));
+        }
+        static_assert(MINIMUM_PRIORITY == 0);
+        return dns_manager_job::new_job_state(NUM_PRIORITIES, priority,
+                                              base::SpanToRustSlice(sequence));
+      }()),
       tick_clock_(tick_clock),
       https_svcb_options_(https_svcb_options),
       net_log_(
@@ -408,12 +422,16 @@ void HostResolverManager::Job::ChangeRequestPriority(RequestImpl* req,
     switch (operation) {
       case 1: { DCHECK_EQ(key_.host,req->request_host());
         return {}; }
-      case 2: { priority_tracker_.Remove(req->priority());
-        return {}; }
+      case 2: {
+        scheduling_->remove_request(req->priority());
+        return {};
+      }
       case 3: { req->set_priority(priority);
         return {}; }
-      case 4: { priority_tracker_.Add(req->priority());
-        return {}; }
+      case 4: {
+        scheduling_->add_request(req->priority());
+        return {};
+      }
       case 5: { UpdatePriority();
         return {}; }
       default: NOTREACHED();
@@ -508,12 +526,16 @@ void HostResolverManager::Job::ChangeServiceEndpointRequestPriority(
 
   auto native_service = [&](uint32_t operation, [[maybe_unused]] RWords args) -> RWords {
     switch (operation) {
-      case 1: { priority_tracker_.Remove(request->priority());
-        return {}; }
+      case 1: {
+        scheduling_->remove_request(request->priority());
+        return {};
+      }
       case 2: { request->set_priority(priority);
         return {}; }
-      case 3: { priority_tracker_.Add(request->priority());
-        return {}; }
+      case 3: {
+        scheduling_->add_request(request->priority());
+        return {};
+      }
       case 4: { UpdatePriority();
         return {}; }
       default: NOTREACHED();
@@ -550,19 +572,32 @@ void HostResolverManager::Job::AbortInsecureDnsTask(int error,
                                                     bool fallback_only) {
   using RWords = DnsResolutionWords;
 
-std::deque<TaskType>::iterator it;
+  size_t index = 0;
 
   auto native_service = [&](uint32_t operation, [[maybe_unused]] RWords args) -> RWords {
     switch (operation) {
-      case 1: { return RWords::Bool(std::ranges::contains(tasks_,TaskType::SYSTEM)); }
-      case 2: { it=tasks_.begin();
-        return {}; }
-      case 3: { return RWords::Bool(it!=tasks_.end()); }
-      case 4: { return RWords::Unsigned(static_cast<uint64_t>(*it)); }
-      case 5: { it=tasks_.erase(it);
-        return {}; }
-      case 6: { ++it;
-        return {}; }
+      case 1: {
+        return RWords::Bool(
+            scheduling_->contains_task(static_cast<uint8_t>(TaskType::SYSTEM)));
+      }
+      case 2: {
+        index = 0;
+        return {};
+      }
+      case 3: {
+        return RWords::Bool(index < scheduling_->task_count());
+      }
+      case 4: {
+        return RWords::Unsigned(scheduling_->task_at(index));
+      }
+      case 5: {
+        scheduling_->remove_task(index);
+        return {};
+      }
+      case 6: {
+        ++index;
+        return {};
+      }
       case 7: { return RWords::Bool(dns_task_!=nullptr); }
       case 8: { return RWords::Bool(dns_task_->secure()); }
       case 9: { KillDnsTask();
@@ -612,8 +647,16 @@ std::set<std::unique_ptr<HostResolverInternalResult>> results;std::optional<Host
     switch (operation) {
       case 1: { DCHECK_GT(num_active_requests(),0u);
         return {}; }
-      case 2: { results=resolver_->ServeFromHosts(key_.host.GetHostnameWithoutBrackets(),key_.query_types,key_.flags & HOST_RESOLVER_DEFAULT_FAMILY_SET_DUE_TO_NO_IPV6,tasks_);
-        return {}; }
+      case 2: {
+        results = resolver_->ServeFromHosts(
+            key_.host.GetHostnameWithoutBrackets(), key_.query_types,
+            key_.flags & HOST_RESOLVER_DEFAULT_FAMILY_SET_DUE_TO_NO_IPV6,
+            scheduling_->task_count(),
+            scheduling_->task_count() != 0
+                ? std::optional(static_cast<TaskType>(scheduling_->task_at(0)))
+                : std::nullopt);
+        return {};
+      }
       case 3: { return RWords::Unsigned(static_cast<uint64_t>(results.size())); }
       case 4: { return RWords::Bool((*std::next(results.begin(),args.a))->type()==HostResolverInternalResult::Type::kData); }
       case 5: { legacy.emplace(results,base::Time::Now(),tick_clock_->NowTicks(),HostCache::Entry::SOURCE_HOSTS);
@@ -645,7 +688,10 @@ void HostResolverManager::Job::RunNextTask() {
 
   auto native_service = [&](uint32_t operation, [[maybe_unused]] RWords args) -> RWords {
     switch (operation) {
-      case 1: { return RWords::Unsigned(static_cast<uint64_t>(tasks_.size())); }
+      case 1: {
+        return RWords::Unsigned(
+            static_cast<uint64_t>(scheduling_->task_count()));
+      }
       case 2: { return RWords::Unsigned(static_cast<uint64_t>(completion_results_.size())); }
       case 3: { CompleteRequestsWithError(ERR_NAME_NOT_RESOLVED,std::nullopt);
         return {}; }
@@ -653,7 +699,9 @@ void HostResolverManager::Job::RunNextTask() {
         return {}; }
       case 5: { const auto& item=completion_results_.back();DCHECK_NE(OK,item.entry.error());CompleteRequests(item.entry,item.ttl,true,IsAttemptModeSecure(item.attempt_mode),AttemptModeToTaskType(item.attempt_mode));
         return {}; }
-      case 6: { return RWords::Unsigned(static_cast<uint64_t>(tasks_.front())); }
+      case 6: {
+        return RWords::Unsigned(static_cast<uint64_t>(scheduling_->task_at(0)));
+      }
       case 7: { return RWords::Bool(dispatched_); }
       case 8: { dispatched_=true;job_running_=false;
         return {}; }
@@ -670,8 +718,10 @@ void HostResolverManager::Job::RunNextTask() {
         return {}; }
       case 16: { start_time_=tick_clock_->NowTicks();
         return {}; }
-      case 17: { tasks_.pop_front();
-        return {}; }
+      case 17: {
+        scheduling_->pop_task();
+        return {};
+      }
       case 18: { job_running_=true;
         return {}; }
       case 19: { StartSystemTask();
@@ -717,9 +767,14 @@ base::DictValue dict;base::ListValue types,tasks;decltype(key_.query_types.begin
         return {}; }
       case 7: { dict.Set("dns_query_types",std::move(types));
         return {}; }
-      case 8: { return RWords::Unsigned(static_cast<uint64_t>(tasks_.size())); }
-      case 9: { tasks.Append(static_cast<int>(tasks_.at(args.a)));
-        return {}; }
+      case 8: {
+        return RWords::Unsigned(
+            static_cast<uint64_t>(scheduling_->task_count()));
+      }
+      case 9: {
+        tasks.Append(static_cast<int>(scheduling_->task_at(args.a)));
+        return {};
+      }
       case 10: { dict.Set("tasks",std::move(tasks));
         return {}; }
       case 11: { dict.Set("secure_dns_mode",base::strict_cast<int>(key_.secure_dns_mode));
@@ -750,13 +805,17 @@ void HostResolverManager::Job::Finish() {
       case 5: { job_running_=false;
         return {}; }
       case 6: { return RWords::Bool(dispatched_); }
-      case 7: { DCHECK_EQ(1,num_occupied_job_slots_);
-        return {}; }
+      case 7: {
+        DCHECK_EQ(1, scheduling_->occupied_slots());
+        return {};
+      }
       case 8: { return RWords::Bool(resolver_.get()!=nullptr); }
       case 9: { resolver_->dispatcher_->OnJobFinished();
         return {}; }
-      case 10: { num_occupied_job_slots_=0;
-        return {}; }
+      case 10: {
+        scheduling_->clear_slots();
+        return {};
+      }
       case 11: { return RWords::Bool(is_queued()); }
       case 12: { DCHECK(dispatched_);
         return {}; }
@@ -780,7 +839,10 @@ void HostResolverManager::Job::KillDnsTask() {
     switch (operation) {
       case 1: { return RWords::Bool(dns_task_!=nullptr); }
       case 2: { return RWords::Bool(dispatched_); }
-      case 3: { return RWords::Signed(static_cast<int64_t>(num_occupied_job_slots_)); }
+      case 3: {
+        return RWords::Signed(
+            static_cast<int64_t>(scheduling_->occupied_slots()));
+      }
       case 4: { return RWords::Bool(is_queued()); }
       case 5: { ReduceByOneJobSlot();
         return {}; }
@@ -802,19 +864,27 @@ void HostResolverManager::Job::ReduceByOneJobSlot() {
 
   auto native_service = [&](uint32_t operation, [[maybe_unused]] RWords args) -> RWords {
     switch (operation) {
-      case 1: { DCHECK_GE(num_occupied_job_slots_,1);DCHECK(dispatched_);
-        return {}; }
+      case 1: {
+        DCHECK_GE(scheduling_->occupied_slots(), 1);
+        DCHECK(dispatched_);
+        return {};
+      }
       case 2: { return RWords::Bool(is_queued()); }
       case 3: { return RWords::Bool(resolver_.get()!=nullptr); }
       case 4: { resolver_->dispatcher_->Cancel(handle_);
         return {}; }
       case 5: { handle_.Reset();
         return {}; }
-      case 6: { return RWords::Signed(static_cast<int64_t>(num_occupied_job_slots_)); }
+      case 6: {
+        return RWords::Signed(
+            static_cast<int64_t>(scheduling_->occupied_slots()));
+      }
       case 7: { resolver_->dispatcher_->OnJobFinished();
         return {}; }
-      case 8: { --num_occupied_job_slots_;
-        return {}; }
+      case 8: {
+        scheduling_->release_slot();
+        return {};
+      }
       case 9: { NOTREACHED(); }
       default: NOTREACHED();
     }
@@ -833,8 +903,10 @@ void HostResolverManager::Job::AddRequestCommon(
 
   auto native_service = [&](uint32_t operation, [[maybe_unused]] RWords args) -> RWords {
     switch (operation) {
-      case 1: { priority_tracker_.Add(request_priority);
-        return {}; }
+      case 1: {
+        scheduling_->add_request(request_priority);
+        return {};
+      }
       case 2: { request_net_log.AddEventReferencingSource(NetLogEventType::HOST_RESOLVER_MANAGER_JOB_ATTACH,net_log_.source());
         return {}; }
       case 3: { net_log_.AddEvent(NetLogEventType::HOST_RESOLVER_MANAGER_JOB_REQUEST_ATTACH,[&]{return NetLogJobAttachParams(request_net_log.source(),priority());});
@@ -858,8 +930,10 @@ void HostResolverManager::Job::CancelRequestCommon(
 
   auto native_service = [&](uint32_t operation, [[maybe_unused]] RWords args) -> RWords {
     switch (operation) {
-      case 1: { priority_tracker_.Remove(request_priority);
-        return {}; }
+      case 1: {
+        scheduling_->remove_request(request_priority);
+        return {};
+      }
       case 2: { net_log_.AddEvent(NetLogEventType::HOST_RESOLVER_MANAGER_JOB_REQUEST_DETACH,[&]{return NetLogJobAttachParams(request_net_log.source(),priority());});
         return {}; }
       default: NOTREACHED();
@@ -895,21 +969,32 @@ void HostResolverManager::Job::Start() {
     switch (operation) {
       case 1: { handle_.Reset();
         return {}; }
-      case 2: { ++num_occupied_job_slots_;
-        return {}; }
-      case 3: { return RWords::Signed(static_cast<int64_t>(num_occupied_job_slots_)); }
+      case 2: {
+        scheduling_->claim_slot();
+        return {};
+      }
+      case 3: {
+        return RWords::Signed(
+            static_cast<int64_t>(scheduling_->occupied_slots()));
+      }
       case 4: { return RWords::Bool(dns_task_!=nullptr); }
       case 5: { resolver_->dispatcher_->OnJobFinished();
         return {}; }
       case 6: { StartNextDnsTransaction();
         return {}; }
-      case 7: { DCHECK_EQ(num_occupied_job_slots_,dns_task_->num_transactions_in_progress());
-        return {}; }
+      case 7: {
+        DCHECK_EQ(scheduling_->occupied_slots(),
+                  dns_task_->num_transactions_in_progress());
+        return {};
+      }
       case 8: { return RWords::Signed(static_cast<int64_t>(dns_task_->num_additional_transactions_needed())); }
       case 9: { Schedule(true);
         return {}; }
-      case 10: { DCHECK(!is_running());DCHECK(!tasks_.empty());
-        return {}; }
+      case 10: {
+        DCHECK(!is_running());
+        DCHECK(scheduling_->task_count() != 0);
+        return {};
+      }
       case 11: { RunNextTask();
         return {}; }
       default: NOTREACHED();
@@ -926,8 +1011,12 @@ std::optional<HostResolverSystemTask::CacheParams> cache_params;
 
   auto native_service = [&](uint32_t operation, [[maybe_unused]] RWords args) -> RWords {
     switch (operation) {
-      case 1: { DCHECK(dispatched_);DCHECK_EQ(1,num_occupied_job_slots_);DCHECK(HasAddressType(key_.query_types));
-        return {}; }
+      case 1: {
+        DCHECK(dispatched_);
+        DCHECK_EQ(1, scheduling_->occupied_slots());
+        DCHECK(HasAddressType(key_.query_types));
+        return {};
+      }
       case 2: { return RWords::Bool(key_.resolve_context->host_resolver_cache()!=nullptr); }
       case 3: { cache_params.emplace(*key_.resolve_context->host_resolver_cache(),key_.network_anonymization_key,key_.GetTargetNetwork());
         return {}; }
@@ -1013,10 +1102,21 @@ void HostResolverManager::Job::StartDnsTask(
   auto native_service = [&](uint32_t operation, [[maybe_unused]] RWords args) -> RWords {
     switch (operation) {
       case 1: { return RWords::Bool(IsAttemptModeSecure(attempt_mode)); }
-      case 2: { DCHECK_EQ(args.a!=0,!dispatched_);DCHECK_EQ(dispatched_?1:0,num_occupied_job_slots_);DCHECK(!resolver_->ShouldForceSystemResolverDueToTestOverride());
-        return {}; }
-      case 3: { dns_task_=std::make_unique<HostResolverDnsTask>(resolver_->dns_client_.get(),key_.host,key_.network_anonymization_key,key_.query_types,&*key_.resolve_context,attempt_mode,key_.secure_dns_mode,key_.GetTargetNetwork(),this,net_log_,tick_clock_,!tasks_.empty(),https_svcb_options_);
-        return {}; }
+      case 2: {
+        DCHECK_EQ(args.a != 0, !dispatched_);
+        DCHECK_EQ(dispatched_ ? 1 : 0, scheduling_->occupied_slots());
+        DCHECK(!resolver_->ShouldForceSystemResolverDueToTestOverride());
+        return {};
+      }
+      case 3: {
+        dns_task_ = std::make_unique<HostResolverDnsTask>(
+            resolver_->dns_client_.get(), key_.host,
+            key_.network_anonymization_key, key_.query_types,
+            &*key_.resolve_context, attempt_mode, key_.secure_dns_mode,
+            key_.GetTargetNetwork(), this, net_log_, tick_clock_,
+            scheduling_->task_count() != 0, https_svcb_options_);
+        return {};
+      }
       case 4: { dns_task_executed_=true;
         return {}; }
       case 5: { secure_dns_attempted_=true;
@@ -1047,8 +1147,15 @@ void HostResolverManager::Job::StartNextDnsTransaction() {
 
   auto native_service = [&](uint32_t operation, [[maybe_unused]] RWords args) -> RWords {
     switch (operation) {
-      case 1: { DCHECK(dns_task_);DCHECK_EQ(dns_task_->secure(),!dispatched_);DCHECK(!dispatched_ || num_occupied_job_slots_==dns_task_->num_transactions_in_progress()+1);DCHECK_GE(dns_task_->num_additional_transactions_needed(),1);
-        return {}; }
+      case 1: {
+        DCHECK(dns_task_);
+        DCHECK_EQ(dns_task_->secure(), !dispatched_);
+        DCHECK(!dispatched_ ||
+               scheduling_->occupied_slots() ==
+                   dns_task_->num_transactions_in_progress() + 1);
+        DCHECK_GE(dns_task_->num_additional_transactions_needed(), 1);
+        return {};
+      }
       case 2: { dns_task_->StartNextTransaction();
         return {}; }
       default: NOTREACHED();
@@ -1086,8 +1193,10 @@ void HostResolverManager::Job::OnDnsTaskFailure(
       case 9: { KillDnsTask();
         return {}; }
       case 10: { return RWords::Bool(allow_fallback); }
-      case 11: { tasks_.clear();
-        return {}; }
+      case 11: {
+        scheduling_->clear_tasks();
+        return {};
+      }
       case 12: { RunNextTask();
         return {}; }
       default: NOTREACHED();
@@ -1162,9 +1271,15 @@ void HostResolverManager::Job::OnIntermediateTransactionsComplete(
   auto native_service = [&](uint32_t operation, [[maybe_unused]] RWords args) -> RWords {
     switch (operation) {
       case 1: { return RWords::Bool(dispatched_); }
-      case 2: { DCHECK_GE(num_occupied_job_slots_,dns_task_->num_transactions_in_progress());
-        return {}; }
-      case 3: { return RWords::Signed(static_cast<int64_t>(num_occupied_job_slots_)); }
+      case 2: {
+        DCHECK_GE(scheduling_->occupied_slots(),
+                  dns_task_->num_transactions_in_progress());
+        return {};
+      }
+      case 3: {
+        return RWords::Signed(
+            static_cast<int64_t>(scheduling_->occupied_slots()));
+      }
       case 4: { return RWords::Signed(static_cast<int64_t>(dns_task_->num_transactions_in_progress())); }
       case 5: { return RWords::Signed(static_cast<int64_t>(dns_task_->num_additional_transactions_needed())); }
       case 6: { dns_task_->StartNextTransaction();
@@ -1591,7 +1706,7 @@ RequestImpl* req=nullptr;ServiceEndpointRequestImpl* endpoint=nullptr;
 }
 
 RequestPriority HostResolverManager::Job::priority() const {
-  return priority_tracker_.highest_priority();
+  return static_cast<RequestPriority>(scheduling_->priority());
 }
 
 }  // namespace net

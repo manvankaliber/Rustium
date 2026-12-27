@@ -47,35 +47,21 @@
 #include "net/disk_cache/blockfile/disk_format.h"
 #include "net/disk_cache/blockfile/entry_impl.h"
 #include "net/disk_cache/blockfile/experiments.h"
+#include "net/disk_cache/cache_backend_eviction.rs.h"
 
 using base::Time;
 using base::TimeTicks;
-
-namespace {
-
-const int kCleanUpMargin = 1024 * 1024;
-const int kHighUse = 10;  // Reuse count to be on the HIGH_USE list.
-const int kTargetTime = 24 * 7;  // Time to be evicted (hours since last use).
-const int kMaxDelayedTrims = 60;
-
-int LowWaterAdjust(int high_water) {
-  if (high_water < kCleanUpMargin)
-    return 0;
-
-  return high_water - kCleanUpMargin;
-}
-
-bool FallingBehind(int current_size, int max_size) {
-  return current_size > max_size - kCleanUpMargin * 20;
-}
-
-}  // namespace
 
 namespace disk_cache {
 
 // The real initialization happens during Init(), init_ is the only member that
 // has to be initialized here.
-Eviction::Eviction() = default;
+struct Eviction::RustTrim {
+  rust::Box<eviction_policy::TrimState> policy =
+      eviction_policy::new_trim_state();
+};
+
+Eviction::Eviction() : trim_(std::make_unique<RustTrim>()) {}
 
 Eviction::~Eviction() = default;
 
@@ -85,15 +71,9 @@ void Eviction::Init(BackendImpl* backend) {
   backend_ = backend;
   rankings_ = &backend->rankings_;
   header_ = &backend_->data_->header;
-  max_size_ = LowWaterAdjust(backend_->max_size_);
-  index_size_ = backend->mask_ + 1;
+  trim_->policy->reset(backend_->max_size_, backend->mask_ + 1);
   new_eviction_ = backend->new_eviction_;
-  first_trim_ = true;
-  trimming_ = false;
-  delay_trim_ = false;
-  trim_delays_ = 0;
   init_ = true;
-  test_mode_ = false;
 }
 
 void Eviction::Stop() {
@@ -104,15 +84,16 @@ void Eviction::Stop() {
 
   // We want to stop further evictions, so let's pretend that we are busy from
   // this point on.
-  DCHECK(!trimming_);
-  trimming_ = true;
+  DCHECK(!trim_->policy->trimming());
+  trim_->policy->set_trimming(true);
   ptr_factory_.InvalidateWeakPtrs();
 }
 
 void Eviction::TrimCache(bool empty) {
   TRACE_EVENT0("disk_cache", "Eviction::TrimCache");
-  if (backend_->disabled_ || trimming_)
+  if (backend_->disabled_ || trim_->policy->trimming()) {
     return;
+  }
 
   if (!empty && !ShouldTrim())
     return PostDelayedTrim();
@@ -120,14 +101,13 @@ void Eviction::TrimCache(bool empty) {
   if (new_eviction_)
     return TrimCacheV2(empty);
 
-  trimming_ = true;
+  trim_->policy->set_trimming(true);
   TimeTicks start = TimeTicks::Now();
   Rankings::ScopedRankingsBlock node(rankings_);
   Rankings::ScopedRankingsBlock next(
       rankings_, rankings_->GetPrev(node.get(), Rankings::NO_USE));
   int deleted_entries = 0;
-  int target_size = empty ? 0 : max_size_;
-  while ((header_->num_bytes > target_size || test_mode_) && next.get()) {
+  while ((trim_->policy->wants_more(empty, header_->num_bytes)) && next.get()) {
     // The iterator could be invalidated within EvictEntry().
     if (!next->HasData())
       break;
@@ -137,14 +117,20 @@ void Eviction::TrimCache(bool empty) {
       // This entry is not being used by anybody.
       // Do NOT use node as an iterator after this point.
       rankings_->TrackRankingsBlock(node.get(), false);
-      if (EvictEntry(node.get(), empty, Rankings::NO_USE) && !test_mode_)
+      if (EvictEntry(node.get(), empty, Rankings::NO_USE) &&
+          !trim_->policy->test_mode()) {
         deleted_entries++;
+      }
 
-      if (!empty && test_mode_)
+      if (!empty && trim_->policy->test_mode()) {
         break;
+      }
     }
-    if (!empty && (deleted_entries > 20 ||
-                   (TimeTicks::Now() - start).InMilliseconds() > 20)) {
+    if (eviction_policy::over_work_budget(
+            empty, deleted_entries,
+            !empty && deleted_entries <= 20
+                ? (TimeTicks::Now() - start).InMilliseconds()
+                : 0)) {
       base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
           FROM_HERE, base::BindOnce(&Eviction::TrimCache,
                                     ptr_factory_.GetWeakPtr(), false));
@@ -152,7 +138,7 @@ void Eviction::TrimCache(bool empty) {
     }
   }
 
-  trimming_ = false;
+  trim_->policy->set_trimming(false);
   return;
 }
 
@@ -191,22 +177,20 @@ void Eviction::OnDestroyEntry(EntryImpl* entry) {
 }
 
 void Eviction::SetTestMode() {
-  test_mode_ = true;
+  trim_->policy->set_test_mode();
 }
 
 void Eviction::TrimDeletedList(bool empty) {
   TRACE_EVENT0("disk_cache", "Eviction::TrimDeletedList");
 
-  DCHECK(test_mode_ && new_eviction_);
+  DCHECK(trim_->policy->test_mode() && new_eviction_);
   TrimDeleted(empty);
 }
 
 void Eviction::PostDelayedTrim() {
-  // Prevent posting multiple tasks.
-  if (delay_trim_)
+  if (!trim_->policy->start_delay()) {
     return;
-  delay_trim_ = true;
-  trim_delays_++;
+  }
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
       FROM_HERE,
       base::BindOnce(&Eviction::DelayedTrim, ptr_factory_.GetWeakPtr()),
@@ -214,38 +198,26 @@ void Eviction::PostDelayedTrim() {
 }
 
 void Eviction::DelayedTrim() {
-  delay_trim_ = false;
-  if (trim_delays_ < kMaxDelayedTrims && backend_->IsLoaded())
+  if (trim_->policy->finish_delay() && backend_->IsLoaded()) {
     return PostDelayedTrim();
+  }
 
   TrimCache(false);
 }
 
 bool Eviction::ShouldTrim() {
-  if (!FallingBehind(header_->num_bytes, max_size_) &&
-      trim_delays_ < kMaxDelayedTrims && backend_->IsLoaded()) {
-    return false;
-  }
-
-  trim_delays_ = 0;
-  return true;
+  const bool defer =
+      trim_->policy->defer_possible(header_->num_bytes) && backend_->IsLoaded();
+  return trim_->policy->should_trim(defer);
 }
 
 bool Eviction::ShouldTrimDeleted() {
-  int index_load = header_->num_entries * 100 / index_size_;
-
-  // If the index is not loaded, the deleted list will tend to double the size
-  // of the other lists 3 lists (40% of the total). Otherwise, all lists will be
-  // about the same size.
-  int max_length = (index_load < 25) ? header_->num_entries * 2 / 5 :
-                                       header_->num_entries / 4;
-  return (!test_mode_ && header_->lru.sizes[Rankings::DELETED] > max_length);
+  return trim_->policy->should_trim_deleted(
+      header_->num_entries, header_->lru.sizes[Rankings::DELETED]);
 }
 
 void Eviction::ReportTrimTimes(EntryImpl* entry) {
-  if (first_trim_) {
-    first_trim_ = false;
-
+  if (trim_->policy->first_eviction()) {
     if (header_->lru.filled)
       return;
 
@@ -298,7 +270,7 @@ bool Eviction::EvictEntry(CacheRankingsBlock* node, bool empty,
 void Eviction::TrimCacheV2(bool empty) {
   TRACE_EVENT0("disk_cache", "Eviction::TrimCacheV2");
 
-  trimming_ = true;
+  trim_->policy->set_trimming(true);
   TimeTicks start = TimeTicks::Now();
 
   std::array<Rankings::ScopedRankingsBlock, kListsToSearch> next;
@@ -326,10 +298,9 @@ void Eviction::TrimCacheV2(bool empty) {
 
   Rankings::ScopedRankingsBlock node(rankings_);
   int deleted_entries = 0;
-  int target_size = empty ? 0 : max_size_;
 
   for (; list < kListsToSearch; list++) {
-    while ((header_->num_bytes > target_size || test_mode_) &&
+    while ((trim_->policy->wants_more(empty, header_->num_bytes)) &&
            next[list].get()) {
       // The iterator could be invalidated within EvictEntry().
       if (!next[list]->HasData())
@@ -365,11 +336,15 @@ void Eviction::TrimCacheV2(bool empty) {
         if (EvictEntry(node.get(), empty, static_cast<Rankings::List>(list)))
           deleted_entries++;
 
-        if (!empty && test_mode_)
+        if (!empty && trim_->policy->test_mode()) {
           break;
+        }
       }
-      if (!empty && (deleted_entries > 20 ||
-                     (TimeTicks::Now() - start).InMilliseconds() > 20)) {
+      if (eviction_policy::over_work_budget(
+              empty, deleted_entries,
+              !empty && deleted_entries <= 20
+                  ? (TimeTicks::Now() - start).InMilliseconds()
+                  : 0)) {
         base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
             FROM_HERE, base::BindOnce(&Eviction::TrimCache,
                                       ptr_factory_.GetWeakPtr(), false));
@@ -388,7 +363,7 @@ void Eviction::TrimCacheV2(bool empty) {
                                   ptr_factory_.GetWeakPtr(), empty));
   }
 
-  trimming_ = false;
+  trim_->policy->set_trimming(false);
   return;
 }
 
@@ -400,20 +375,18 @@ void Eviction::OnOpenEntryV2(EntryImpl* entry) {
   EntryStore* info = entry->entry()->Data();
   DCHECK_EQ(ENTRY_NORMAL, info->state);
 
-  if (info->reuse_count < std::numeric_limits<int32_t>::max()) {
-    info->reuse_count++;
-    entry->entry()->set_modified();
-
-    // We may need to move this to a new list.
-    if (1 == info->reuse_count) {
-      rankings_->Remove(entry->rankings(), Rankings::NO_USE, true);
-      rankings_->Insert(entry->rankings(), Rankings::LOW_USE);
-      entry->entry()->Store();
-    } else if (kHighUse == info->reuse_count) {
-      rankings_->Remove(entry->rankings(), Rankings::LOW_USE, true);
-      rankings_->Insert(entry->rankings(), Rankings::HIGH_USE);
-      entry->entry()->Store();
-    }
+  const auto update = eviction_policy::opened(info->reuse_count);
+  if (!update.modified) {
+    return;
+  }
+  info->reuse_count = update.count;
+  entry->entry()->set_modified();
+  if (update.old_list >= 0) {
+    rankings_->Remove(entry->rankings(),
+                      static_cast<Rankings::List>(update.old_list), true);
+    rankings_->Insert(entry->rankings(),
+                      static_cast<Rankings::List>(update.new_list));
+    entry->entry()->Store();
   }
 }
 
@@ -426,14 +399,10 @@ void Eviction::OnCreateEntryV2(EntryImpl* entry) {
       break;
     };
     case ENTRY_EVICTED: {
-      if (info->refetch_count < std::numeric_limits<int32_t>::max())
-        info->refetch_count++;
-
-      if (info->refetch_count > kHighUse && info->reuse_count < kHighUse) {
-        info->reuse_count = kHighUse;
-      } else {
-        info->reuse_count++;
-      }
+      const auto counts =
+          eviction_policy::refetched(info->reuse_count, info->refetch_count);
+      info->reuse_count = counts.reuse;
+      info->refetch_count = counts.refetch;
       info->state = ENTRY_NORMAL;
       entry->entry()->Store();
       rankings_->Remove(entry->rankings(), Rankings::DELETED, true);
@@ -475,13 +444,9 @@ Rankings::List Eviction::GetListForEntryV2(EntryImpl* entry) {
   EntryStore* info = entry->entry()->Data();
   DCHECK_EQ(ENTRY_NORMAL, info->state);
 
-  if (!info->reuse_count)
-    return Rankings::NO_USE;
-
-  if (info->reuse_count < kHighUse)
-    return Rankings::LOW_USE;
-
-  return Rankings::HIGH_USE;
+  static_assert(Rankings::NO_USE == 0 && Rankings::LOW_USE == 1 &&
+                Rankings::HIGH_USE == 2);
+  return static_cast<Rankings::List>(eviction_policy::rank(info->reuse_count));
 }
 
 // This is a minimal implementation that just discards the oldest nodes.
@@ -498,15 +463,18 @@ void Eviction::TrimDeleted(bool empty) {
   Rankings::ScopedRankingsBlock next(
     rankings_, rankings_->GetPrev(node.get(), Rankings::DELETED));
   int deleted_entries = 0;
-  while (next.get() &&
-         (empty || (deleted_entries < kMaxDeletedPerCall &&
-                    (TimeTicks::Now() - start).InMilliseconds() < 20))) {
+  while (next.get() && eviction_policy::wants_deleted_node(
+                           empty, deleted_entries,
+                           !empty && deleted_entries < kMaxDeletedPerCall
+                               ? (TimeTicks::Now() - start).InMilliseconds()
+                               : 0)) {
     node.reset(next.release());
     next.reset(rankings_->GetPrev(node.get(), Rankings::DELETED));
     if (RemoveDeletedNode(node.get()))
       deleted_entries++;
-    if (test_mode_)
+    if (trim_->policy->test_mode()) {
       break;
+    }
   }
 
   if (!empty && new_eviction_) {
@@ -541,33 +509,24 @@ bool Eviction::NodeIsOldEnough(CacheRankingsBlock* node, int list) {
   if (!node)
     return false;
 
-  // If possible, we want to keep entries on each list at least kTargetTime
-  // hours. Each successive list on the enumeration has 2x the target time of
-  // the previous list.
-  Time used = Time::FromInternalValue(node->Data()->last_used);
-  int multiplier = 1 << list;
-  return (Time::Now() - used).InHours() > kTargetTime * multiplier;
+  const Time used = Time::FromInternalValue(node->Data()->last_used);
+  return eviction_policy::old_enough((Time::Now() - used).InHours(), list);
 }
 
 int Eviction::SelectListByLength(
     std::array<Rankings::ScopedRankingsBlock, kListsToSearch>& next) {
-  int data_entries = header_->num_entries -
-                     header_->lru.sizes[Rankings::DELETED];
-  // Start by having each list to be roughly the same size.
-  if (header_->lru.sizes[0] > data_entries / 3)
-    return 0;
-
-  int list = (header_->lru.sizes[1] > data_entries / 3) ? 1 : 2;
-
-  // Make sure that frequently used items are kept for a minimum time; we know
-  // that this entry is not older than its current target, but it must be at
-  // least older than the target for list 0 (kTargetTime), as long as we don't
-  // exhaust list 0.
-  if (!NodeIsOldEnough(next[list].get(), 0) &&
-      header_->lru.sizes[0] > data_entries / 10)
-    list = 0;
-
-  return list;
+  const int entries = header_->num_entries;
+  const int deleted = header_->lru.sizes[Rankings::DELETED];
+  const int no_use = header_->lru.sizes[Rankings::NO_USE];
+  const int low_use = header_->lru.sizes[Rankings::LOW_USE];
+  const int candidate = eviction_policy::select_by_length(
+      entries, deleted, no_use, low_use, /*old_low=*/true, /*old_high=*/true);
+  if (candidate == Rankings::NO_USE) {
+    return candidate;
+  }
+  const bool old = NodeIsOldEnough(next[candidate].get(), 0);
+  return eviction_policy::select_by_length(entries, deleted, no_use, low_use,
+                                           old, old);
 }
 
 }  // namespace disk_cache

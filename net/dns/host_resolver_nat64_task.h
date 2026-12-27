@@ -62,24 +62,11 @@ class HostResolverNat64Task {
 
   SEQUENCE_CHECKER(sequence_checker_);
 
-  int DoResolve();
-  int DoResolveComplete(int result);
-  int DoSynthesizeToIpv6();
-
+  int StartProbe();
   void OnIOComplete(int result);
-  int DoLoop(int result);
-
-  enum class State {
-    kResolve,
-    kResolveComplete,
-    kSynthesizeToIpv6,
-    kStateNone,
-  };
-
-  State next_state_ = State::kStateNone;
+  std::unique_ptr<HostResolverInternalResult> MakeResult(int result) const;
 
   std::unique_ptr<HostResolver::ResolveHostRequest> request_ipv4onlyarpa_;
-  std::unique_ptr<HostResolverInternalResult> result_;
 
   base::WeakPtrFactory<HostResolverNat64Task> weak_ptr_factory_{this};
 };

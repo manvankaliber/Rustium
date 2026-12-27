@@ -13,7 +13,6 @@
 #include <string>
 #include <vector>
 
-#include "base/containers/linked_list.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/time/time.h"
@@ -27,7 +26,13 @@ namespace net {
 class NetLog;
 }
 
+#include "third_party/rust/cxx/v1/cxx.h"
+
 namespace disk_cache {
+
+namespace memory_entry {
+struct Streams;
+}  // namespace memory_entry
 
 class MemBackendImpl;
 
@@ -58,9 +63,7 @@ class MemBackendImpl;
 // region. The book keeping for filled region in a sparse entry is done by using
 // the variable |child_first_pos_|.
 
-class NET_EXPORT_PRIVATE MemEntryImpl final
-    : public Entry,
-      public base::UnsafeLinkNode<MemEntryImpl> {
+class NET_EXPORT_PRIVATE MemEntryImpl final : public Entry {
  public:
   enum class EntryType {
     kParent,
@@ -138,6 +141,8 @@ class NET_EXPORT_PRIVATE MemEntryImpl final
                MemEntryImpl* parent,
                net::NetLog* net_log);
 
+  friend class MemBackendImpl;
+
   using EntryMap = std::map<int64_t, raw_ptr<MemEntryImpl, CtnExperimental>>;
 
   static const int kNumStreams = 3;
@@ -172,8 +177,9 @@ class NET_EXPORT_PRIVATE MemEntryImpl final
   // Compact vectors to try to avoid over-allocation due to exponential growth.
   void Compact();
 
+  size_t index_id_ = 0;
   std::string key_;
-  std::array<std::vector<char>, kNumStreams> data_;  // User data.
+  rust::Box<memory_entry::Streams> streams_;
   uint32_t ref_count_ = 0;
 
   int64_t child_id_;     // The ID of a child entry.

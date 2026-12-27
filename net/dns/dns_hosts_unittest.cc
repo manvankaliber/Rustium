@@ -134,6 +134,22 @@ TEST(DnsHostsTest, HostsParser_Empty) {
   EXPECT_EQ(0u, hosts.size());
 }
 
+TEST(DnsHostsTest, InvalidAddressSkipsCarriageReturnAndKeepsCachedLiteral) {
+  DnsHosts hosts;
+  ParseHosts(
+      "127.0.0.1 old\r\n"
+      "invalid skipped\r127.0.0.1 also-skipped\n"
+      "127.0.0.1 next",
+      &hosts);
+  DnsHosts expected;
+  const ExpectedHostsEntry entries[] = {
+      {"old", ADDRESS_FAMILY_IPV4, "127.0.0.1"},
+      {"next", ADDRESS_FAMILY_IPV4, "127.0.0.1"},
+  };
+  PopulateExpectedHosts(entries, &expected);
+  EXPECT_EQ(hosts, expected);
+}
+
 TEST(DnsHostsTest, HostsParser_OnlyWhitespace) {
   DnsHosts hosts;
   ParseHosts(" ", &hosts);

@@ -12,6 +12,7 @@
 #include "net/base/features.h"
 #include "net/base/net_errors.h"
 #include "net/quic/address_utils.h"
+#include "net/quic/quic_packet_state.rs.h"
 #include "net/socket/diff_serv_code_point.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_clock.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_types.h"
@@ -43,10 +44,11 @@ QuicChromiumPacketReader::QuicChromiumPacketReader(
       visitor_(visitor),
       use_read_multiple_(
           base::FeatureList::IsEnabled(features::kQuicUseReadMultiple)),
+      state_(quic_packet_state::new_reader(
+          yield_after_packets,
+          quic::QuicTime::Infinite().ToDebuggingValue())),
       clock_(clock),
-      yield_after_packets_(yield_after_packets),
       yield_after_duration_(yield_after_duration),
-      yield_after_(quic::QuicTime::Infinite()),
       read_buffer_(base::MakeRefCounted<IOBufferWithSize>(
           use_read_multiple_ ? kNumPacketsToRead * kReadBufferSize
                              : kReadBufferSize)),
@@ -56,24 +58,25 @@ QuicChromiumPacketReader::~QuicChromiumPacketReader() = default;
 
 // Do not start a new read if the reader is already busy (either waiting
 // for a socket read to complete, or processing buffered packets from a
-// previous batch). During these states, `read_pending_` remains true to
+// previous batch). During these states, `the busy flag` remains true to
 // protect `read_buffer_` from being overwritten and corrupting
-// unprocessed packets in `pending_datagrams_`.
+// unprocessed packets in `the datagram queue`.
 // We can safely return because when the pending read or processing
 // completes, the loop will automatically resume and call StartReading()
 // again.
 void QuicChromiumPacketReader::StartReading() {
-  if (read_pending_) {
+  if (state_->busy()) {
     return;
   }
 
   for (;;) {
-
-    if (num_packets_read_ == 0)
-      yield_after_ = clock_->Now() + yield_after_duration_;
+    if (state_->needs_deadline()) {
+      state_->set_deadline(
+          (clock_->Now() + yield_after_duration_).ToDebuggingValue());
+    }
 
     CHECK(socket_);
-    read_pending_ = true;
+    state_->start_read();
 
     if (use_read_multiple_) {
       auto result = socket_->ReadMultiple(
@@ -84,7 +87,7 @@ void QuicChromiumPacketReader::StartReading() {
         // If the read is pending, reset the packet read count since we are
         // yielding the thread. The read loop will resume when the asynchronous
         // callback (OnReadMultipleComplete) is triggered.
-        num_packets_read_ = 0;
+        state_->reset_quantum();
         return;
       }
       // The read completed synchronously (either successfully or with a
@@ -101,7 +104,7 @@ void QuicChromiumPacketReader::StartReading() {
           base::BindOnce(&QuicChromiumPacketReader::OnReadComplete,
                          weak_factory_.GetWeakPtr()));
       if (rv == ERR_IO_PENDING) {
-        num_packets_read_ = 0;
+        state_->reset_quantum();
         return;
       }
 
@@ -132,23 +135,18 @@ static_assert(static_cast<EcnCodePoint>(quic::ECN_NOT_ECT) == ECN_NOT_ECT &&
                   static_cast<EcnCodePoint>(quic::ECN_CE) == ECN_CE,
               "Mismatch ECN codepoint values");
 bool QuicChromiumPacketReader::ProcessReadResult(int result) {
-  read_pending_ = false;
+  state_->end_read();
   if (result <= 0 && net_log_.IsCapturing()) {
     net_log_.AddEventWithIntParams(NetLogEventType::QUIC_READ_ERROR,
                                    "net_error", result);
   }
-  if (result == 0) {
-    // 0-length UDP packets are legal but useless, ignore them.
-    return true;
-  }
-  if (result == ERR_MSG_TOO_BIG) {
-    // This indicates that we received a UDP packet larger than our receive
-    // buffer, ignore it.
-    return true;
-  }
-  if (result < 0) {
-    // Report all other errors to the visitor.
-    return visitor_->OnReadError(result, socket_.get());
+  switch (quic_packet_state::single_read_result(result)) {
+    case quic_packet_state::ReadAction::Ignore:
+      return true;
+    case quic_packet_state::ReadAction::Error:
+      return visitor_->OnReadError(result, socket_.get());
+    case quic_packet_state::ReadAction::Packet:
+      break;
   }
 
   DscpAndEcn tos = socket_->GetLastTos();
@@ -172,12 +170,8 @@ bool QuicChromiumPacketReader::ProcessReadResult(int result) {
 }
 
 bool QuicChromiumPacketReader::ShouldYield() {
-  if (++num_packets_read_ > yield_after_packets_ ||
-      clock_->Now() > yield_after_) {
-    num_packets_read_ = 0;
-    return true;
-  }
-  return false;
+  return state_->count_packet() ||
+         state_->time_expired(clock_->Now().ToDebuggingValue());
 }
 
 void QuicChromiumPacketReader::OnReadComplete(int result) {
@@ -196,7 +190,7 @@ void QuicChromiumPacketReader::OnReadMultipleComplete(
 bool QuicChromiumPacketReader::ProcessReadMultipleResult(
     base::expected<DatagramsMetadata, Error> result) {
   if (!result.has_value()) {
-    read_pending_ = false;
+    state_->end_read();
     int error = result.error();
     if (net_log_.IsCapturing()) {
       net_log_.AddEventWithIntParams(NetLogEventType::QUIC_READ_ERROR,
@@ -222,8 +216,8 @@ bool QuicChromiumPacketReader::ProcessReadMultipleResult(
                                datagrams.size(), kNumPacketsToRead + 1);
   }
 
-  for (auto& datagram : datagrams) {
-    pending_datagrams_.push_back(std::move(datagram));
+  for (const auto& datagram : datagrams) {
+    state_->add_datagram({datagram.offset, datagram.length, datagram.tos});
   }
 
   return ProcessPendingPackets();
@@ -232,22 +226,23 @@ bool QuicChromiumPacketReader::ProcessReadMultipleResult(
 bool QuicChromiumPacketReader::ProcessPendingPackets() {
   base::WeakPtr<QuicChromiumPacketReader> weak_this =
       weak_factory_.GetWeakPtr();
-  while (!pending_datagrams_.empty()) {
-    if (num_packets_read_ == 0) {
-      yield_after_ = clock_->Now() + yield_after_duration_;
+  while (state_->has_datagram()) {
+    if (state_->needs_deadline()) {
+      state_->set_deadline(
+          (clock_->Now() + yield_after_duration_).ToDebuggingValue());
     }
 
-    DatagramMetadata datagram = pending_datagrams_.front();
-    pending_datagrams_.pop_front();
-    if (!ProcessSingleDatagram(datagram)) {
+    const auto datagram = state_->pop_datagram();
+    if (!ProcessSingleDatagram(
+            {datagram.offset, datagram.length, datagram.tos})) {
       // If `this` was destroyed during packet processing (which can happen
       // if `visitor_->OnPacket()` triggers session teardown or connection
       // closure), we must return immediately to avoid a use-after-free
-      // when accessing `pending_datagrams_` or other member variables.
+      // when accessing `the datagram queue` or other member variables.
       if (!weak_this) {
         return false;
       }
-      pending_datagrams_.clear();
+      state_->clear_datagrams();
       return false;
     }
 
@@ -262,7 +257,7 @@ bool QuicChromiumPacketReader::ProcessPendingPackets() {
   }
 
   // Reached when all packets in the current batch have been processed.
-  read_pending_ = false;
+  state_->end_read();
   return true;
 }
 

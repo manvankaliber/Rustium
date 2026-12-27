@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -3055,6 +3056,155 @@ TEST(HttpResponseHeadersTest, ImmutableOverridesPragmaNoCacheWhenEnabled) {
 
   EXPECT_EQ(base::Seconds(500), lifetimes.freshness);
   EXPECT_EQ(base::TimeDelta(), lifetimes.staleness);
+}
+
+TEST(HttpResponseHeadersTest,
+     RustParsingOffsetsSurviveMutationAndSerialization) {
+  // The iterator historically skips empty NUL-delimited lines rather than
+  // treating them as end-of-input. Quoted commas and empty list members must
+  // retain their offsets into the original raw buffer.
+  constexpr char kRaw[] =
+      "HTTP/1.1 999999999999999999999 fine\0"
+      "X-Test: a, \"b,\\\"c\",, z\0"
+      "Set-Cookie: x=1, y=2\0"
+      " bad: invalid\0bad@name: invalid\0\0"
+      "Last: ok\0\0";
+  auto headers = base::MakeRefCounted<HttpResponseHeaders>(
+      std::string_view(kRaw, sizeof(kRaw) - 1));
+  EXPECT_EQ(std::numeric_limits<int>::max(), headers->response_code());
+  EXPECT_EQ("fine", headers->GetStatusText());
+  EXPECT_FALSE(headers->HasHeader("bad"));
+  EXPECT_FALSE(headers->HasHeader("bad@name"));
+  EXPECT_TRUE(headers->HasHeader("last"));
+  size_t iter = 0;
+  EXPECT_EQ("a", headers->EnumerateHeader(&iter, "x-test"));
+  EXPECT_EQ("\"b,\\\"c\"", headers->EnumerateHeader(&iter, "x-test"));
+  EXPECT_EQ("", headers->EnumerateHeader(&iter, "x-test"));
+  EXPECT_EQ("z", headers->EnumerateHeader(&iter, "x-test"));
+  EXPECT_FALSE(headers->EnumerateHeader(&iter, "x-test"));
+  EXPECT_EQ("x=1, y=2", headers->EnumerateHeader(nullptr, "set-cookie"));
+  EXPECT_EQ("a, \"b,\\\"c\",, z", headers->GetNormalizedHeader("x-test"));
+
+  auto bytes = headers->SerializeForMojoIpc();
+  auto copy = base::MakeRefCounted<HttpResponseHeaders>(
+      std::string(bytes.begin(), bytes.end()));
+  EXPECT_FALSE(copy->HasHeader("set-cookie"));
+  EXPECT_EQ(headers->GetNormalizedHeader("x-test"),
+            copy->GetNormalizedHeader("x-test"));
+  EXPECT_TRUE(copy->HasHeader("last"));
+  copy->SetHeader("X-Test", "replacement");
+  EXPECT_EQ("replacement", copy->GetNormalizedHeader("x-test"));
+}
+
+TEST(HttpResponseHeadersBuilderTest, BytesAndListValuesAcrossInlineCapacity) {
+  for (size_t count : {16u, 17u, 40u, 41u}) {
+    SCOPED_TRACE(count);
+    HttpResponseHeaders::Builder builder({2, 0}, "201 OK");
+    std::string expected("HTTP/2.0 201 OK");
+    expected.push_back('\0');
+    for (size_t i = 0; i < count; ++i) {
+      builder.AddHeader("X-List", "\t\x80, \"a,b\", \xff ");
+      expected.append("X-List:\t\x80, \"a,b\", \xff ");
+      expected.push_back('\0');
+    }
+    expected.push_back('\0');
+    auto headers = builder.Build();
+    EXPECT_EQ(expected, headers->raw_headers());
+    size_t cursor = 0;
+    for (size_t i = 0; i < count; ++i) {
+      EXPECT_EQ("\x80", headers->EnumerateHeader(&cursor, "x-list"));
+      EXPECT_EQ("\"a,b\"", headers->EnumerateHeader(&cursor, "x-list"));
+      EXPECT_EQ("\xff", headers->EnumerateHeader(&cursor, "x-list"));
+    }
+    EXPECT_FALSE(headers->EnumerateHeader(&cursor, "x-list"));
+  }
+}
+
+TEST(HttpResponseHeadersTest, EditsPreserveBorrowedNamesAndValues) {
+  auto headers = base::MakeRefCounted<HttpResponseHeaders>(
+      HttpUtil::AssembleRawHeaders("HTTP/1.1 200 OK\nFrom: To\nTo: retained\n"
+                                   "Other: one, two\nTo: dropped\n\n"));
+  auto name = headers->EnumerateHeader(nullptr, "From");
+  auto value = headers->EnumerateHeader(nullptr, "To");
+  ASSERT_TRUE(name);
+  ASSERT_TRUE(value);
+  // Both arguments refer to storage invalidated by the edit.
+  headers->SetHeader(*name, *value);
+  EXPECT_EQ("retained", headers->GetNormalizedHeader("to"));
+  headers->RemoveHeaders({"from", "TO", "To", "Absent"});
+  EXPECT_EQ(
+      HttpUtil::AssembleRawHeaders("HTTP/1.1 200 OK\nOther: one, two\n\n"),
+      headers->raw_headers());
+  headers->RemoveHeaderLine("other", "one");
+  EXPECT_TRUE(headers->HasHeader("other"));
+  headers->RemoveHeaderLine("OTHER", "one, two");
+  EXPECT_FALSE(headers->HasHeader("other"));
+}
+
+TEST(HttpResponseHeadersTest, PersistCombinesFiltersAcrossLines) {
+  auto headers =
+      base::MakeRefCounted<HttpResponseHeaders>(HttpUtil::AssembleRawHeaders(
+          "HTTP/1.1 206 Partial Content\n"
+          "Cache-Control: no-cache=\" X-Transient , X-Other \", public\n"
+          "X-Transient: a\nx-other: b\nSet-Cookie: x=1\n"
+          "Content-Range: bytes 0-1/4\nConnection: keep-alive\n"
+          "Strict-Transport-Security: max-age=100\n"
+          "www-authenticate: Basic\nX-Keep: a, \"b,c\"\n\n"));
+  for (int mask = 0; mask < 64; ++mask) {
+    SCOPED_TRACE(mask);
+    base::Pickle pickle;
+    headers->Persist(&pickle, mask);
+    base::PickleIterator iterator(pickle);
+    auto parsed = base::MakeRefCounted<HttpResponseHeaders>(&iterator);
+    EXPECT_EQ(!(mask & HttpResponseHeaders::PERSIST_SANS_COOKIES),
+              parsed->HasHeader("Set-Cookie"));
+    EXPECT_EQ(!(mask & HttpResponseHeaders::PERSIST_SANS_CHALLENGES),
+              parsed->HasHeader("WWW-Authenticate"));
+    EXPECT_EQ(!(mask & HttpResponseHeaders::PERSIST_SANS_HOP_BY_HOP),
+              parsed->HasHeader("connection"));
+    EXPECT_EQ(!(mask & HttpResponseHeaders::PERSIST_SANS_NON_CACHEABLE),
+              parsed->HasHeader("X-Transient"));
+    EXPECT_EQ(!(mask & HttpResponseHeaders::PERSIST_SANS_NON_CACHEABLE),
+              parsed->HasHeader("X-Other"));
+    EXPECT_EQ(!(mask & HttpResponseHeaders::PERSIST_SANS_SECURITY_STATE),
+              parsed->HasHeader("Strict-Transport-Security"));
+    // The old filter used a mixed-case range key against lower-case names.
+    EXPECT_EQ("bytes 0-1/4", parsed->GetNormalizedHeader("Content-Range"));
+    EXPECT_EQ("a, \"b,c\"", parsed->GetNormalizedHeader("X-Keep"));
+  }
+}
+
+TEST(HttpResponseHeadersTest, RustReuseAndFreshnessPolicy) {
+  auto headers =
+      base::MakeRefCounted<HttpResponseHeaders>(HttpUtil::AssembleRawHeaders(
+          "HTTP/1.1 200 OK\n"
+          "Connection: unknown, close, keep-alive\n"
+          "Proxy-Connection: keep-alive\n"
+          "Cache-Control: max-age=invalid, max-age=30, max-age=40, "
+          "stale-while-revalidate=90\n\n"));
+  EXPECT_FALSE(headers->IsKeepAlive());
+  auto lifetimes = headers->GetFreshnessLifetimes(base::Time::Now());
+  EXPECT_EQ(base::Seconds(30), lifetimes.freshness);
+  EXPECT_EQ(base::Seconds(90), lifetimes.staleness);
+  headers->AddHeader("Cache-Control", "must-revalidate");
+  lifetimes = headers->GetFreshnessLifetimes(base::Time::Now());
+  EXPECT_EQ(base::Seconds(30), lifetimes.freshness);
+  EXPECT_EQ(base::TimeDelta(), lifetimes.staleness);
+  headers->AddHeader("Cache-Control", "no-store");
+  lifetimes = headers->GetFreshnessLifetimes(base::Time::Now());
+  EXPECT_EQ(base::TimeDelta(), lifetimes.freshness);
+  EXPECT_EQ(base::TimeDelta(), lifetimes.staleness);
+}
+
+TEST(HttpResponseHeadersTest, RustCurrentAgeHandlesSaturatedTimeDifferences) {
+  auto headers = base::MakeRefCounted<HttpResponseHeaders>(
+      HttpUtil::AssembleRawHeaders("HTTP/1.1 200 OK\nAge: 5\n\n"));
+  EXPECT_EQ(base::TimeDelta::Max(),
+            headers->GetCurrentAge(base::Time::Min(), base::Time::Max(),
+                                   base::Time::Max()));
+  EXPECT_EQ(base::TimeDelta(),
+            headers->GetCurrentAge(base::Time::Max(), base::Time::Min(),
+                                   base::Time::Min()));
 }
 
 }  // namespace

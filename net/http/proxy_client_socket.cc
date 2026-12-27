@@ -8,13 +8,13 @@
 #include <vector>
 
 #include "base/containers/span_rust.h"
-#include "base/strings/stringprintf.h"
 #include "net/base/host_port_pair.h"
 #include "net/base/net_errors.h"
 #include "net/http/http_auth_controller.h"
 #include "net/http/http_request_info.h"
 #include "net/http/http_response_headers.h"
 #include "net/http/http_response_info.h"
+#include "net/http/proxy_connect_state.rs.h"
 #include "net/http/proxy_tunnel.rs.h"
 #include "url/gurl.h"
 
@@ -34,8 +34,9 @@ void ProxyClientSocket::BuildTunnelRequest(
   // following the request-line.  Add "Proxy-Connection: keep-alive" for compat
   // with HTTP/1.0 proxies such as Squid (required for NTLM authentication).
   std::string host_and_port = endpoint.ToString();
-  *request_line =
-      base::StringPrintf("CONNECT %s HTTP/1.1\r\n", host_and_port.c_str());
+  const auto line = proxy_connect_state::request_line(
+      base::SpanToRustSlice(base::as_byte_span(host_and_port)));
+  *request_line = std::string(line.begin(), line.end());
   request_headers->SetHeader(HttpRequestHeaders::kHost, host_and_port);
   request_headers->SetHeader(HttpRequestHeaders::kProxyConnection,
                              "keep-alive");

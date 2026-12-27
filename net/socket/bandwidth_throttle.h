@@ -7,7 +7,8 @@
 
 #include <stdint.h>
 
-#include "base/containers/queue.h"
+#include <map>
+
 #include "base/functional/callback.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/scoped_refptr.h"
@@ -16,13 +17,13 @@
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "net/base/net_export.h"
-
-namespace base {
-template <typename T>
-class RefCountedData;
-}
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace socket_shaping {
+struct Bucket;
+}
 
 // A shared token-bucket bandwidth throttle. Multiple sockets draw from the
 // same throttle to simulate a single constrained network link.
@@ -74,7 +75,7 @@ class NET_EXPORT BandwidthThrottle
   // Movable RAII handle to a pending request. Destroying or explicitly
   // calling Cancel() removes the request from the throttle's queue and
   // prevents it from charging tokens. Cancellation is safe across
-  // throttle destruction: the cancellation flag is shared between the
+  // throttle destruction: the cancellation closure uses a weak pointer to the
   // throttle's queue entry and this handle via scoped_refptr.
   //
   // Default-constructed handles are no-op. CancellationHandles are
@@ -98,13 +99,7 @@ class NET_EXPORT BandwidthThrottle
 
    private:
     friend class BandwidthThrottle;
-    CancellationHandle(scoped_refptr<base::RefCountedData<bool>> canceled_flag,
-                       base::OnceClosure on_cancel);
-    scoped_refptr<base::RefCountedData<bool>> canceled_flag_;
-    // Invoked exactly once when this handle is cancelled (whether
-    // by an explicit Cancel() call or by destruction). Bound to a
-    // BandwidthThrottle::OnCancellationHandleCancelled method via WeakPtr so
-    // it's a no-op after the throttle has been destroyed.
+    explicit CancellationHandle(base::OnceClosure on_cancel);
     base::OnceClosure on_cancel_;
   };
 
@@ -146,62 +141,17 @@ class NET_EXPORT BandwidthThrottle
   friend class base::RefCounted<BandwidthThrottle>;
   ~BandwidthThrottle();
 
-  struct PendingRequest {
-    PendingRequest(int bytes,
-                   ThrottleCallback callback,
-                   scoped_refptr<base::RefCountedData<bool>> canceled_flag);
-    PendingRequest(PendingRequest&&);
-    PendingRequest& operator=(PendingRequest&&);
-    ~PendingRequest();
-
-    int bytes;
-    ThrottleCallback callback;
-    // `canceled_flag` is shared with the consumer's CancellationHandle. Since
-    // either one can outlive the other, it's a refptr to RefCountedData. When
-    // true, the throttle skips this request without charging tokens.
-    scoped_refptr<base::RefCountedData<bool>> canceled_flag;
-  };
-
   void CheckValidSequence() const;
-
-  // Refills tokens based on elapsed time since last refill.
-  void RefillTokens();
-
-  // Attempts to serve queued requests. Called after token refill or when a
-  // new request arrives.
-  void ProcessQueue();
-
-  // Pops cancelled entries from the front of the queue. Cancelled entries
-  // don't consume tokens, so we drop them before computing timing /
-  // charging tokens for subsequent live requests.
+  void OnCancellationHandleCancelled(uint64_t id);
   void DropCancelledFrontRequests();
-
-  // Invoked by a CancellationHandle's Cancel() / destructor. Re-evaluates the
-  // drain timer so a small successor isn't delayed by the wait that was
-  // sized for the now-cancelled head.
-  void OnCancellationHandleCancelled();
-
-  // Schedules the drain timer for the next pending request.
   void ScheduleDrainTimer();
-
-  // Timer callback for draining the queue.
   void OnDrainTimer();
 
-  const uint64_t throughput_bytes_per_sec_;
-  const double burst_size_;
-
-  double available_tokens_;
-  base::TimeTicks last_refill_time_;
-
-  base::queue<PendingRequest> pending_requests_;
+  rust::Box<socket_shaping::Bucket> bucket_;
+  // Native callbacks are associated with Rust-owned queue IDs. Move a
+  // callback out of the registry before destroying or invoking it.
+  std::map<uint64_t, ThrottleCallback> callbacks_;
   base::OneShotTimer drain_timer_;
-
-  // True while ProcessQueue() is iterating the queue. A re-entrant
-  // RequestBytes() from inside a callback enqueues normally but skips
-  // scheduling a fresh drain timer — ProcessQueue() will process the
-  // newly-enqueued request itself if tokens allow, or schedule a timer
-  // when it returns. Avoids posting a redundant zero-delay task.
-  bool processing_queue_ = false;
 
   // Binds on first use and CHECKs that all later calls use the same sequence.
   // This protects the mutable token bucket, request queue, and timer state,

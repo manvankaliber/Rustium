@@ -19,8 +19,14 @@
 #include "net/dns/dns_config.h"
 #include "net/dns/dns_hosts.h"
 #include "net/dns/serial_worker.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace dns_config_publish {
+struct State;
+enum class ReadAction : uint8_t;
+}  // namespace dns_config_publish
 
 // Service for reading system DNS settings, on demand or when signalled by
 // internal watchers and NetworkChangeNotifier. This object is not thread-safe
@@ -61,9 +67,7 @@ class NET_EXPORT_PRIVATE DnsConfigService {
   // network-stack-external notifications of DNS config changes.
   virtual void RefreshConfig();
 
-  void set_watch_failed_for_testing(bool watch_failed) {
-    watch_failed_ = watch_failed;
-  }
+  void set_watch_failed_for_testing(bool watch_failed);
 
   // Simulates a watcher trigger by calling OnConfigChanged().
   void TriggerOnConfigChangedForTesting(bool succeeded) {
@@ -192,7 +196,7 @@ class NET_EXPORT_PRIVATE DnsConfigService {
   void StartTimer();
   void OnTimeout();
   // Called when the config becomes complete. Stops the timer.
-  void OnCompleteConfig();
+  void ApplyRead(dns_config_publish::ReadAction action);
 
   // Hooks for Watcher change notifications. `succeeded` false to indicate that
   // there was an error watching for the change.
@@ -203,17 +207,8 @@ class NET_EXPORT_PRIVATE DnsConfigService {
 
   DnsConfig dns_config_;
 
-  // True if any of the necessary watchers failed. In that case, the service
-  // will communicate changes via OnTimeout, but will only send empty DnsConfig.
-  bool watch_failed_ = false;
-  // True after On*Read, before Invalidate*. Tells if the config is complete.
-  bool have_config_ = false;
-  bool have_hosts_ = false;
-  // True if receiver needs to be updated when the config becomes complete.
-  bool need_update_ = false;
-  // True if the last config sent was empty (instead of |dns_config_|).
-  // Set when |timer_| expires.
-  bool last_sent_empty_ = true;
+  // Tracks readiness, watcher failure and config withdrawal.
+  rust::Box<dns_config_publish::State> state_;
 
   const std::optional<base::TimeDelta> config_change_delay_;
   const base::FilePath hosts_file_path_;

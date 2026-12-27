@@ -31,6 +31,7 @@
 #include "net/base/net_errors.h"
 #include "net/base/network_change_notifier.h"
 #include "net/dns/dns_attempt.h"
+#include "net/dns/dns_network_servers.rs.h"
 #include "net/dns/dns_server_iterator.h"
 #include "net/dns/dns_session.h"
 #include "net/dns/dns_util.h"
@@ -136,7 +137,8 @@ std::unique_ptr<HostResolverCache> CreateHostResolverCache(
 
 ResolveContext::ServerStats::ServerStats(
     std::unique_ptr<base::SampleVector> buckets)
-    : rtt_histogram(std::move(buckets)) {}
+    : health(dns_server_state::new_health()),
+      rtt_histogram(std::move(buckets)) {}
 
 ResolveContext::ServerStats::ServerStats(ServerStats&&) = default;
 
@@ -227,9 +229,7 @@ void ResolveContext::RecordServerFailure(
   size_t num_available_doh_servers_before = NumAvailableDohServers(session);
 
   ServerStats* stats = GetServerStats(server_index, attempt_mode);
-  ++(stats->last_failure_count);
-  stats->last_failure = base::TimeTicks::Now();
-  stats->has_failed_previously = true;
+  stats->health->failure(base::TimeTicks::Now().ToInternalValue());
 
   size_t num_available_doh_servers_now = NumAvailableDohServers(session);
   if (num_available_doh_servers_now < num_available_doh_servers_before) {
@@ -252,10 +252,7 @@ void ResolveContext::RecordServerSuccess(
   bool doh_available_before = NumAvailableDohServers(session) > 0;
 
   ServerStats* stats = GetServerStats(server_index, attempt_mode);
-  stats->last_failure_count = 0;
-  stats->current_connection_success = true;
-  stats->last_failure = base::TimeTicks();
-  stats->last_success = base::TimeTicks::Now();
+  stats->health->success(base::TimeTicks::Now().ToInternalValue());
 
   // TODO(crbug.com/40106440): Consider figuring out some way to only for the
   // first context enabling DoH or the last context disabling DoH.
@@ -738,32 +735,21 @@ void ResolveContext::EmitDohAutoupgradeSuccessMetrics() {
   for (size_t i = 0; i < doh_server_stats_.size(); i++) {
     auto& entry = doh_server_stats_[i];
 
-    if (ServerStatsToDohAvailability(entry)) {
-      if (!entry.has_failed_previously) {
-        // Auto-upgrade successful and no prior failures.
+    switch (entry.health->upgrade_status(kAutomaticModeFailureLimit)) {
+      case dns_server_state::UpgradeStatus::Unused:
+        continue;
+      case dns_server_state::UpgradeStatus::Success:
         status = DohServerAutoupgradeStatus::kSuccessWithNoPriorFailures;
-      } else {
-        // Auto-upgrade successful but some prior failures.
+        break;
+      case dns_server_state::UpgradeStatus::SuccessAfterFailure:
         status = DohServerAutoupgradeStatus::kSuccessWithSomePriorFailures;
-      }
-    } else {
-      if (entry.last_success.is_null()) {
-        if (entry.last_failure.is_null()) {
-          // Skip entries that we've never attempted to use.
-          continue;
-        }
-
-        // Auto-upgrade failed and DoH requests have never worked. It's possible
-        // that an invalid DoH resolver config was provided by the user via
-        // enterprise policy (in which case this state will always be associated
-        // with the 'Other' provider_id), but it's also possible that there's an
-        // issue with the user's network configuration or the provider's
-        // infrastructure.
+        break;
+      case dns_server_state::UpgradeStatus::Failure:
         status = DohServerAutoupgradeStatus::kFailureWithNoPriorSuccesses;
-      } else {
-        // Auto-upgrade is failing currently but has worked in the past.
+        break;
+      case dns_server_state::UpgradeStatus::FailureAfterSuccess:
         status = DohServerAutoupgradeStatus::kFailureWithSomePriorSuccesses;
-      }
+        break;
     }
 
     std::string provider_id = GetDohProviderIdForUma(
@@ -795,8 +781,15 @@ bool ResolveContext::IsDohConfigFromFallbackDohNameservers() const {
 // static
 bool ResolveContext::ServerStatsToDohAvailability(
     const ResolveContext::ServerStats& stats) {
-  return stats.last_failure_count < kAutomaticModeFailureLimit &&
-         stats.current_connection_success;
+  return stats.health->available(kAutomaticModeFailureLimit);
+}
+
+int ResolveContext::platform_last_failure_count_for_testing() const {
+  return platform_server_stats_.health->failures();
+}
+
+bool ResolveContext::platform_current_connection_success_for_testing() const {
+  return platform_server_stats_.health->seen_success();
 }
 
 EchMode ResolveContext::GetEchMode(std::string_view host) const {

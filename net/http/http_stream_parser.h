@@ -214,8 +214,12 @@ class NET_EXPORT_PRIVATE HttpStreamParser final {
   // Check if buffers used to send the request are empty.
   bool SendRequestBuffersEmpty();
 
-  // Next state of the request, when the current one completes.
-  State io_state_ = STATE_NONE;
+  struct RustState;
+  State io_state() const;
+  void SetIOState(State state);
+  State TakeIOState();
+  // Declared first so Rust state outlives callbacks and native resources.
+  std::unique_ptr<RustState> rust_state_;
 
   const GURL url_;
   const std::string method_;
@@ -275,21 +279,8 @@ class NET_EXPORT_PRIVATE HttpStreamParser final {
   // corresponds to |LoadTimingInfo::first_early_hints_time|.
   base::TimeTicks first_early_hints_time_;
 
-  // Indicates the content length.  If this value is less than zero
-  // (and chunked_decoder_ is null), then we must read until the server
-  // closes the connection.
-  int64_t response_body_length_ = -1;
-
   // True if reading a keep-alive response. False if not, or if don't yet know.
   bool response_is_keep_alive_ = false;
-
-  // True if we've seen a response that has an HTTP status line. This is
-  // persistent across multiple response parsing. If we see a status line
-  // for a response, this will remain true forever.
-  bool has_seen_status_line_ = false;
-
-  // Keep track of the number of response body bytes read so far.
-  int64_t response_body_read_ = 0;
 
   // Helper if the data is chunked.
   std::unique_ptr<HttpChunkedDecoder> chunked_decoder_;
@@ -324,16 +315,9 @@ class NET_EXPORT_PRIVATE HttpStreamParser final {
   // Buffer used to send the request body. This points the same buffer as
   // |request_body_read_buf_| unless the data is chunked.
   scoped_refptr<SeekableIOBuffer> request_body_send_buf_;
-  bool sent_last_chunk_ = false;
-
-  // Whether the Content-Length was known and extra data was discarded.
-  bool discarded_extra_data_ = false;
 
   // Whether the response body should be truncated to the Content-Length.
   const bool truncate_to_content_length_enabled_;
-
-  // Error received when uploading the body, if any.
-  int upload_error_ = OK;
 
   MutableNetworkTrafficAnnotationTag traffic_annotation_;
 

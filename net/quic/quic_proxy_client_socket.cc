@@ -116,6 +116,8 @@ int QuicProxyClientSocket::Connect(CompletionOnceCallback callback) {
 }
 
 void QuicProxyClientSocket::Disconnect() {
+  // The auth and proxy delegate continuations may outlive the stream.
+  weak_factory_.InvalidateWeakPtrs();
   connect_callback_.Reset();
   read_callback_.Reset();
   read_buf_ = nullptr;
@@ -313,6 +315,11 @@ int QuicProxyClientSocket::DoLoop(int result) {
         SanitizeProxyAuth(response_);
         return HandleProxyAuthChallenge(auth_.get(), &response_, net_log_);
       case MultiplexedStep::Open:
+        // The stream can close while the proxy delegate validates the headers.
+        if (!stream_->IsOpen()) {
+          connect_step_ = MultiplexedStep::Disconnected;
+          return ERR_CONNECTION_CLOSED;
+        }
         return result;
       default:
         NOTREACHED() << "bad CONNECT step";

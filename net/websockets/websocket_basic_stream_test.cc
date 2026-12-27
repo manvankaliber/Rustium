@@ -1252,5 +1252,19 @@ TEST_F(WebSocketBasicStreamSwitchTest, CheckSwitch) {
             WebSocketBasicStream::BufferSize::kLarge);
 }
 
+// Throughput exactly at the threshold uses the large buffer; a one
+// microsecond slower sample switches back to the small buffer.
+TEST_F(WebSocketBasicStreamSwitchTest, ThresholdEqualityAndRollingSwitch) {
+  buffer_size_manager_.set_window_for_test(1);
+  buffer_size_manager_.OnRead(MicrosecondsFromStart(0));
+  buffer_size_manager_.OnReadComplete(MicrosecondsFromStart(1000), 1200);
+  EXPECT_EQ(buffer_size_manager_.buffer_size(),
+            WebSocketBasicStream::BufferSize::kLarge);
+  buffer_size_manager_.OnRead(MicrosecondsFromStart(2000));
+  buffer_size_manager_.OnReadComplete(MicrosecondsFromStart(3001), 1200);
+  EXPECT_EQ(buffer_size_manager_.buffer_size(),
+            WebSocketBasicStream::BufferSize::kSmall);
+}
+
 }  // namespace
 }  // namespace net

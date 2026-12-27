@@ -59,10 +59,16 @@ class FakeDelegate : public IPEndPointStateTracker::Delegate {
 
   bool HasEnoughTcpBasedAttemptsForSlowIPEndPoint(
       const IPEndPoint& ip_endpoint) override {
-    return false;
+    ++slow_checks_;
+    return saturated_ == ip_endpoint;
   }
 
+  void SetSaturated(const IPEndPoint& endpoint) { saturated_ = endpoint; }
+  size_t slow_checks() const { return slow_checks_; }
+
  private:
+  size_t slow_checks_ = 0;
+  std::optional<IPEndPoint> saturated_;
   std::unique_ptr<HostResolver::ServiceEndpointRequest>
       service_endpoint_request_;
 };
@@ -266,6 +272,58 @@ TEST_F(HttpStreamPoolIPEndPointStateTrackerTest, PreferNonSlowIPEndPoint) {
   EXPECT_THAT(tracker.GetIPEndPointToAttemptTcpBased(),
               Optional(ip_endpoint_v4));
   EXPECT_FALSE(tracker.GetState(ip_endpoint_v4).has_value());
+}
+
+TEST_F(HttpStreamPoolIPEndPointStateTrackerTest,
+       SaturatedSlowSuccessKeepsFirstPendingFallback) {
+  const auto pending = MakeIPEndPoint("2001:db8::1");
+  const auto other_pending = MakeIPEndPoint("2001:db8::2");
+  const auto succeeded = MakeIPEndPoint("192.0.2.1");
+  resolver()
+      .ConfigureDefaultResolution()
+      .add_endpoint(ServiceEndpointBuilder()
+                        .add_ip_endpoint(pending)
+                        .add_ip_endpoint(other_pending)
+                        .add_ip_endpoint(succeeded)
+                        .endpoint())
+      .CompleteStartSynchronously(OK);
+  auto delegate = CreateDelegate();
+  IPEndPointStateTracker tracker(delegate.get());
+  tracker.OnEndpointSlow(pending);
+  tracker.OnEndpointSlow(other_pending);
+  tracker.OnEndpointSlow(succeeded);
+  tracker.OnEndpointSlowSucceeded(succeeded);
+  delegate->SetSaturated(succeeded);
+  EXPECT_THAT(tracker.GetIPEndPointToAttemptTcpBased(), Optional(pending));
+  // The second pending endpoint cannot improve the first pending choice.
+  EXPECT_EQ(delegate->slow_checks(), 2u);
+  tracker.RemoveSlowAttemptingEndpoint();
+  EXPECT_FALSE(tracker.GetState(pending));
+  EXPECT_THAT(tracker.GetState(succeeded),
+              Optional(IPEndPointState::kSlowSucceeded));
+  EXPECT_THAT(tracker.GetIPEndPointToAttemptTcpBased(), Optional(pending));
+  EXPECT_EQ(delegate->slow_checks(), 2u);
+}
+
+TEST_F(HttpStreamPoolIPEndPointStateTrackerTest, ScopeAndPortArePartOfTheKey) {
+  resolver().ConfigureDefaultResolution().CompleteStartSynchronously(OK);
+  auto delegate = CreateDelegate();
+  IPEndPointStateTracker tracker(delegate.get());
+  const auto address = *IPAddress::FromIPLiteral("fe80::1");
+  const IPEndPoint first(address, 443, 1);
+  const IPEndPoint second(address, 443, 2);
+  const IPEndPoint alternate(address, 8443, 1);
+  tracker.OnEndpointFailed(first);
+  tracker.OnEndpointSlow(second);
+  tracker.OnEndpointSlowSucceeded(second);
+  tracker.OnEndpointSlow(alternate);
+  EXPECT_THAT(tracker.GetState(first), Optional(IPEndPointState::kFailed));
+  EXPECT_THAT(tracker.GetState(second),
+              Optional(IPEndPointState::kSlowSucceeded));
+  EXPECT_THAT(tracker.GetState(alternate),
+              Optional(IPEndPointState::kSlowAttempting));
+  EXPECT_FALSE(tracker.GetState(IPEndPoint(address, 443)));
+  EXPECT_EQ(tracker.GetInfoAsValue().size(), 3u);
 }
 
 // Tests that a slow-attempting endpoint is used as a last resort option.

@@ -55,6 +55,7 @@
 #include "net/log/net_log_event_type.h"
 #include "net/log/net_log_values.h"
 #include "net/net_buildflags.h"
+#include "net/socket/socket_tls.rs.h"
 #include "net/ssl/cert_compression.h"
 #include "net/ssl/openssl_ssl_util.h"
 #include "net/ssl/ssl_cert_request_info.h"
@@ -292,7 +293,7 @@ SSLClientSocketImpl::SSLClientSocketImpl(
     std::unique_ptr<StreamSocket> stream_socket,
     const HostPortPair& host_and_port,
     const SSLConfig& ssl_config)
-    : pending_read_error_(kSSLClientSocketNoPendingResult),
+    : session_(socket_tls::new_session()),
       context_(context),
       cert_verification_result_(kCertVerifyPending),
       stream_socket_(std::move(stream_socket)),
@@ -369,7 +370,7 @@ int SSLClientSocketImpl::Connect(CompletionOnceCallback callback) {
   //
   // TODO(davidben,mmenke): Remove this API feature. See
   // https://crbug.com/499289.
-  CHECK(!disconnected_);
+  CHECK(!session_->disconnected());
 
   net_log_.BeginEvent(NetLogEventType::SSL_CONNECT);
 
@@ -383,8 +384,8 @@ int SSLClientSocketImpl::Connect(CompletionOnceCallback callback) {
   // Set SSL to client mode. Handshake happens in the loop below.
   SSL_set_connect_state(ssl_.get());
 
-  next_handshake_state_ = STATE_HANDSHAKE;
-  rv = DoHandshakeLoop(OK);
+  session_->begin(false);
+  rv = RunHandshake();
   if (rv == ERR_IO_PENDING) {
     user_connect_callback_ = std::move(callback);
   } else {
@@ -395,7 +396,7 @@ int SSLClientSocketImpl::Connect(CompletionOnceCallback callback) {
 }
 
 void SSLClientSocketImpl::Disconnect() {
-  disconnected_ = true;
+  session_->disconnect();
 
   // Shut down anything that may call us back.
   cert_verifier_request_.reset();
@@ -418,21 +419,20 @@ void SSLClientSocketImpl::Disconnect() {
 // socket methods, there may only be one ConfirmHandshake operation in progress
 // at once.
 int SSLClientSocketImpl::ConfirmHandshake(CompletionOnceCallback callback) {
-  CHECK(completed_connect_);
-  CHECK(!in_confirm_handshake_);
+  CHECK(session_->connected());
+  CHECK(!session_->confirming());
   if (!SSL_in_early_data(ssl_.get())) {
     return OK;
   }
 
   net_log_.BeginEvent(NetLogEventType::SSL_CONFIRM_HANDSHAKE);
-  next_handshake_state_ = STATE_HANDSHAKE;
-  in_confirm_handshake_ = true;
-  int rv = DoHandshakeLoop(OK);
+  session_->begin(true);
+  int rv = RunHandshake();
   if (rv == ERR_IO_PENDING) {
     user_connect_callback_ = std::move(callback);
   } else {
     net_log_.EndEvent(NetLogEventType::SSL_CONFIRM_HANDSHAKE);
-    in_confirm_handshake_ = false;
+    session_->finish_confirmation();
   }
 
   return rv > OK ? OK : rv;
@@ -441,8 +441,9 @@ int SSLClientSocketImpl::ConfirmHandshake(CompletionOnceCallback callback) {
 bool SSLClientSocketImpl::IsConnected() const {
   // If the handshake has not yet completed or the socket has been explicitly
   // disconnected.
-  if (!completed_connect_ || disconnected_)
+  if (!session_->connected()) {
     return false;
+  }
   // If an asynchronous operation is still pending.
   if (user_read_buf_.get() || user_write_buf_.get())
     return true;
@@ -453,8 +454,9 @@ bool SSLClientSocketImpl::IsConnected() const {
 bool SSLClientSocketImpl::IsConnectedAndIdle() const {
   // If the handshake has not yet completed or the socket has been explicitly
   // disconnected.
-  if (!completed_connect_ || disconnected_)
+  if (!session_->connected()) {
     return false;
+  }
   // If an asynchronous operation is still pending.
   if (user_read_buf_.get() || user_write_buf_.get())
     return false;
@@ -485,7 +487,7 @@ const NetLogWithSource& SSLClientSocketImpl::NetLog() const {
 }
 
 bool SSLClientSocketImpl::WasEverUsed() const {
-  return was_ever_used_;
+  return session_->was_used();
 }
 
 NextProto SSLClientSocketImpl::GetNegotiatedProtocol() const {
@@ -607,8 +609,7 @@ int SSLClientSocketImpl::ReadIfReady(IOBuffer* buf,
   if (rv == ERR_IO_PENDING) {
     user_read_callback_ = std::move(callback);
   } else {
-    if (rv > 0)
-      was_ever_used_ = true;
+    session_->note_transfer(rv);
   }
   return rv;
 }
@@ -646,7 +647,7 @@ int SSLClientSocketImpl::Write(
   } else {
     if (rv > 0) {
       CHECK_LE(rv, buf_len);
-      was_ever_used_ = true;
+      session_->note_transfer(rv);
     }
     user_write_buf_ = nullptr;
     user_write_buf_len_ = 0;
@@ -895,8 +896,7 @@ int SSLClientSocketImpl::Init() {
 void SSLClientSocketImpl::DoReadCallback(int rv) {
   // Since Run may result in Read being called, clear |user_read_callback_|
   // up front.
-  if (rv > 0)
-    was_ever_used_ = true;
+  session_->note_transfer(rv);
   user_read_buf_ = nullptr;
   user_read_buf_len_ = 0;
   std::move(user_read_callback_).Run(rv);
@@ -905,8 +905,7 @@ void SSLClientSocketImpl::DoReadCallback(int rv) {
 void SSLClientSocketImpl::DoWriteCallback(int rv) {
   // Since Run may result in Write being called, clear |user_write_callback_|
   // up front.
-  if (rv > 0)
-    was_ever_used_ = true;
+  session_->note_transfer(rv);
   user_write_buf_ = nullptr;
   user_write_buf_len_ = 0;
   std::move(user_write_callback_).Run(rv);
@@ -925,12 +924,10 @@ int SSLClientSocketImpl::DoHandshake() {
     if (ssl_error == SSL_ERROR_WANT_PRIVATE_KEY_OPERATION) {
       DCHECK(client_private_key_);
       DCHECK_NE(kSSLClientSocketNoPendingResult, signature_result_);
-      next_handshake_state_ = STATE_HANDSHAKE;
       return ERR_IO_PENDING;
     }
     if (ssl_error == SSL_ERROR_WANT_CERTIFICATE_VERIFY) {
       DCHECK(cert_verifier_request_);
-      next_handshake_state_ = STATE_HANDSHAKE;
       return ERR_IO_PENDING;
     }
 
@@ -939,7 +936,6 @@ int SSLClientSocketImpl::DoHandshake() {
     MaybeClearEarlyDataCache(net_error);
     if (net_error == ERR_IO_PENDING) {
       // If not done, stay in this state
-      next_handshake_state_ = STATE_HANDSHAKE;
       return ERR_IO_PENDING;
     }
 
@@ -949,23 +945,10 @@ int SSLClientSocketImpl::DoHandshake() {
                        net_error, ssl_error, error_info);
   }
 
-  next_handshake_state_ = STATE_HANDSHAKE_COMPLETE;
   return net_error;
 }
 
-int SSLClientSocketImpl::DoHandshakeComplete(int result) {
-  if (result < 0)
-    return result;
-
-  if (in_confirm_handshake_) {
-    next_handshake_state_ = STATE_NONE;
-    return OK;
-  }
-
-  // If ECH overrode certificate verification to authenticate a fallback, using
-  // the socket for application data would bypass server authentication.
-  // BoringSSL will never complete the handshake in this case, so this should
-  // not happen.
+int SSLClientSocketImpl::DoHandshakeComplete() {
   CHECK(!used_ech_name_override_);
 
   const uint8_t* alpn_proto = nullptr;
@@ -992,30 +975,26 @@ int SSLClientSocketImpl::DoHandshakeComplete(int result) {
   // in server_cert_.
   CHECK(ok);
 
-  SSLHandshakeDetails details;
-  if (SSL_version(ssl_.get()) < TLS1_3_VERSION) {
-    if (SSL_session_reused(ssl_.get())) {
-      details = SSLHandshakeDetails::kTLS12Resume;
-    } else if (SSL_in_false_start(ssl_.get())) {
-      details = SSLHandshakeDetails::kTLS12FalseStart;
-    } else {
-      details = SSLHandshakeDetails::kTLS12Full;
-    }
-  } else {
-    bool used_hello_retry_request = SSL_used_hello_retry_request(ssl_.get());
-    if (SSL_in_early_data(ssl_.get())) {
-      DCHECK(!used_hello_retry_request);
-      details = SSLHandshakeDetails::kTLS13Early;
-    } else if (SSL_session_reused(ssl_.get())) {
-      details = used_hello_retry_request
-                    ? SSLHandshakeDetails::kTLS13ResumeWithHelloRetryRequest
-                    : SSLHandshakeDetails::kTLS13Resume;
-    } else {
-      details = used_hello_retry_request
-                    ? SSLHandshakeDetails::kTLS13FullWithHelloRetryRequest
-                    : SSLHandshakeDetails::kTLS13Full;
-    }
-  }
+  // The persisted values have holes for retired TLS 1.3 metrics.
+  static_assert(
+      static_cast<int>(SSLHandshakeDetails::kTLS12Full) == 0 &&
+      static_cast<int>(SSLHandshakeDetails::kTLS12Resume) == 1 &&
+      static_cast<int>(SSLHandshakeDetails::kTLS12FalseStart) == 2 &&
+      static_cast<int>(SSLHandshakeDetails::kTLS13Early) == 5 &&
+      static_cast<int>(SSLHandshakeDetails::kTLS13Full) == 6 &&
+      static_cast<int>(SSLHandshakeDetails::kTLS13Resume) == 7 &&
+      static_cast<int>(SSLHandshakeDetails::kTLS13FullWithHelloRetryRequest) ==
+          8 &&
+      static_cast<int>(
+          SSLHandshakeDetails::kTLS13ResumeWithHelloRetryRequest) == 9);
+  const bool tls13 = SSL_version(ssl_.get()) >= TLS1_3_VERSION;
+  const bool early = tls13 && SSL_in_early_data(ssl_.get());
+  const bool retry = tls13 && SSL_used_hello_retry_request(ssl_.get());
+  DCHECK(!early || !retry);
+  const auto details =
+      static_cast<SSLHandshakeDetails>(socket_tls::handshake_details(
+          tls13, SSL_session_reused(ssl_.get()),
+          !tls13 && SSL_in_false_start(ssl_.get()), early, retry));
   UMA_HISTOGRAM_ENUMERATION("Net.SSLHandshakeDetails", details);
 
   // Measure TLS connections that implement the renegotiation_info and EMS
@@ -1027,8 +1006,7 @@ int SSLClientSocketImpl::DoHandshakeComplete(int result) {
   base::UmaHistogramBoolean("Net.SSLExtendedMainSecretSupported",
                             SSL_get_extms_support(ssl_.get()));
 
-  completed_connect_ = true;
-  next_handshake_state_ = STATE_NONE;
+  session_->established();
 
   // Read from the transport immediately after the handshake, whether Read() is
   // called immediately or not. This serves several purposes:
@@ -1177,8 +1155,7 @@ ssl_verify_result_t SSLClientSocketImpl::VerifyCert() {
 
 void SSLClientSocketImpl::OnVerifyComplete(int result) {
   cert_verification_result_ = result;
-  // In handshake phase. The parameter to OnHandshakeIOComplete is unused.
-  OnHandshakeIOComplete(OK);
+  OnHandshakeIOComplete();
 }
 
 ssl_verify_result_t SSLClientSocketImpl::HandleVerifyResult() {
@@ -1260,15 +1237,15 @@ void SSLClientSocketImpl::DoConnectCallback(int rv) {
   }
 }
 
-void SSLClientSocketImpl::OnHandshakeIOComplete(int result) {
+void SSLClientSocketImpl::OnHandshakeIOComplete() {
   std::optional<base::ElapsedTimer> timer;
   if (base::ShouldRecordSubsampledMetric(0.001)) {
     timer.emplace();
   }
-  int rv = DoHandshakeLoop(result);
+  int rv = RunHandshake();
   if (rv != ERR_IO_PENDING) {
-    if (in_confirm_handshake_) {
-      in_confirm_handshake_ = false;
+    if (session_->confirming()) {
+      session_->finish_confirmation();
       net_log_.EndEvent(NetLogEventType::SSL_CONFIRM_HANDSHAKE);
     } else {
       LogConnectEndEvent(rv);
@@ -1282,47 +1259,30 @@ void SSLClientSocketImpl::OnHandshakeIOComplete(int result) {
   }
 }
 
-int SSLClientSocketImpl::DoHandshakeLoop(int last_io_result) {
+int SSLClientSocketImpl::RunHandshake() {
   TRACE_EVENT0(NetTracingCategory(), "SSLClientSocketImpl::DoHandshakeLoop");
-  int rv = last_io_result;
-  do {
-    // Default to STATE_NONE for next state.
-    // (This is a quirk carried over from the windows
-    // implementation.  It makes reading the logs a bit harder.)
-    // State handlers can and often do call GotoState just
-    // to stay in the current state.
-    State state = next_handshake_state_;
-    next_handshake_state_ = STATE_NONE;
-    switch (state) {
-      case STATE_HANDSHAKE:
-        rv = DoHandshake();
-        break;
-      case STATE_HANDSHAKE_COMPLETE:
-        rv = DoHandshakeComplete(rv);
-        break;
-      case STATE_NONE:
-      default:
-        NOTREACHED() << "unexpected state" << state;
-    }
-  } while (rv != ERR_IO_PENDING && next_handshake_state_ != STATE_NONE);
-  return rv;
+  session_->enter_handshake();
+  const int result = DoHandshake();
+  if (session_->handshake_result(result, false) ==
+      socket_tls::Handshake::FinishClient) {
+    return DoHandshakeComplete();
+  }
+  return result;
 }
 
 int SSLClientSocketImpl::DoPayloadRead(base::span<uint8_t> buf) {
   crypto::OpenSSLErrStackTracer err_tracer(FROM_HERE);
 
-  int rv;
-  if (pending_read_error_ != kSSLClientSocketNoPendingResult) {
-    rv = pending_read_error_;
-    pending_read_error_ = kSSLClientSocketNoPendingResult;
+  const auto saved = session_->take_deferred();
+  if (saved.present) {
+    const int rv = saved.value;
     if (rv == 0) {
       net_log_.AddByteTransferEvent(NetLogEventType::SSL_SOCKET_BYTES_RECEIVED,
                                     base::span<const uint8_t>());
     } else {
       NetLogOpenSSLError(net_log_, NetLogEventType::SSL_READ_ERROR, rv,
-                         pending_read_ssl_error_, pending_read_error_info_);
+                         saved.provider_error, pending_read_error_info_);
     }
-    pending_read_ssl_error_ = SSL_ERROR_NONE;
     pending_read_error_info_ = OpenSSLErrorInfo();
     return rv;
   }
@@ -1349,56 +1309,31 @@ int SSLClientSocketImpl::DoPayloadRead(base::span<uint8_t> buf) {
   // Although only the final SSL_read call may have failed, the failure needs to
   // processed immediately, while the information still available in OpenSSL's
   // error queue.
+  int error = OK;
   if (ssl_ret <= 0) {
-    pending_read_ssl_error_ = ssl_err;
-    if (pending_read_ssl_error_ == SSL_ERROR_ZERO_RETURN) {
-      pending_read_error_ = 0;
-    } else if (pending_read_ssl_error_ == SSL_ERROR_WANT_X509_LOOKUP &&
-               !send_client_cert_) {
-      pending_read_error_ = ERR_SSL_CLIENT_AUTH_CERT_NEEDED;
-    } else if (pending_read_ssl_error_ ==
-               SSL_ERROR_WANT_PRIVATE_KEY_OPERATION) {
+    if (ssl_err == SSL_ERROR_ZERO_RETURN) {
+      error = OK;
+    } else if (ssl_err == SSL_ERROR_WANT_X509_LOOKUP && !send_client_cert_) {
+      error = ERR_SSL_CLIENT_AUTH_CERT_NEEDED;
+    } else if (ssl_err == SSL_ERROR_WANT_PRIVATE_KEY_OPERATION) {
       DCHECK(client_private_key_);
       DCHECK_NE(kSSLClientSocketNoPendingResult, signature_result_);
-      pending_read_error_ = ERR_IO_PENDING;
+      error = ERR_IO_PENDING;
     } else {
-      pending_read_error_ = MapLastOpenSSLError(
-          pending_read_ssl_error_, err_tracer, &pending_read_error_info_);
-      MaybeClearEarlyDataCache(pending_read_error_);
+      error =
+          MapLastOpenSSLError(ssl_err, err_tracer, &pending_read_error_info_);
+      MaybeClearEarlyDataCache(error);
     }
-
-    // Many servers do not reliably send a close_notify alert when shutting down
-    // a connection, and instead terminate the TCP connection. This is reported
-    // as ERR_CONNECTION_CLOSED. Because of this, map the unclean shutdown to a
-    // graceful EOF, instead of treating it as an error as it should be.
-    if (pending_read_error_ == ERR_CONNECTION_CLOSED)
-      pending_read_error_ = 0;
   }
 
-  if (available_buffer.size() < buf.size()) {
-    // Return any bytes read to the caller. The error will be deferred to the
-    // next call of DoPayloadRead.
-    rv = buf.size() - available_buffer.size();
-
-    // Do not treat insufficient data as an error to return in the next call to
-    // DoPayloadRead() - instead, let the call fall through to check SSL_read()
-    // again. The transport may have data available by then.
-    if (pending_read_error_ == ERR_IO_PENDING)
-      pending_read_error_ = kSSLClientSocketNoPendingResult;
-  } else {
-    // No bytes were returned. Return the pending read error immediately.
-    DCHECK_NE(kSSLClientSocketNoPendingResult, pending_read_error_);
-    rv = pending_read_error_;
-    pending_read_error_ = kSSLClientSocketNoPendingResult;
-  }
-
+  const int rv = session_->finish_read(buf.size() - available_buffer.size(),
+                                       ssl_ret <= 0, error, ssl_err);
   if (rv >= 0) {
     net_log_.AddByteTransferEvent(NetLogEventType::SSL_SOCKET_BYTES_RECEIVED,
                                   buf.first(static_cast<size_t>(rv)));
   } else if (rv != ERR_IO_PENDING) {
-    NetLogOpenSSLError(net_log_, NetLogEventType::SSL_READ_ERROR, rv,
-                       pending_read_ssl_error_, pending_read_error_info_);
-    pending_read_ssl_error_ = SSL_ERROR_NONE;
+    NetLogOpenSSLError(net_log_, NetLogEventType::SSL_READ_ERROR, rv, ssl_err,
+                       pending_read_error_info_);
     pending_read_error_info_ = OpenSSLErrorInfo();
   }
   return rv;
@@ -1430,15 +1365,17 @@ int SSLClientSocketImpl::DoPayloadWrite() {
 }
 
 void SSLClientSocketImpl::DoPeek() {
-  if (!completed_connect_) {
+  const auto peek = [this] {
+    return session_->peek(ssl_config_.early_data_enabled,
+                          ssl_config_.disable_post_handshake_peek_for_testing);
+  };
+  using socket_tls::Peek;
+  const auto action = peek();
+  if (action == Peek::Skip) {
     return;
   }
-
   crypto::OpenSSLErrStackTracer err_tracer(FROM_HERE);
-
-  if (ssl_config_.early_data_enabled && !handled_early_data_result_) {
-    // |SSL_peek| will implicitly run |SSL_do_handshake| if needed, but run it
-    // manually to pick up the reject reason.
+  if (action == Peek::EarlyData) {
     int rv = SSL_do_handshake(ssl_.get());
     int ssl_err = SSL_get_error(ssl_.get(), rv);
     int err = rv > 0 ? OK : MapOpenSSLError(ssl_err, err_tracer);
@@ -1474,24 +1411,17 @@ void SSLClientSocketImpl::DoPeek() {
     // https://crbug.com/1066623.
     MaybeClearEarlyDataCache(err);
 
-    handled_early_data_result_ = true;
-
-    if (err != OK) {
-      peek_complete_ = true;
+    session_->early_data_result(err);
+    if (peek() != Peek::Payload) {
       return;
     }
-  }
-
-  if (ssl_config_.disable_post_handshake_peek_for_testing || peek_complete_) {
-    return;
   }
 
   char byte;
   int rv = SSL_peek(ssl_.get(), &byte, 1);
   int ssl_err = SSL_get_error(ssl_.get(), rv);
-  if (ssl_err != SSL_ERROR_WANT_READ && ssl_err != SSL_ERROR_WANT_WRITE) {
-    peek_complete_ = true;
-  }
+  session_->peek_result(ssl_err == SSL_ERROR_WANT_READ ||
+                        ssl_err == SSL_ERROR_WANT_WRITE);
 }
 
 void SSLClientSocketImpl::RetryAllOperations() {
@@ -1503,9 +1433,8 @@ void SSLClientSocketImpl::RetryAllOperations() {
   // happens, the other callbacks should not be invoked. Guard against this by
   // holding a WeakPtr to |this| and ensuring it's still valid.
   base::WeakPtr<SSLClientSocketImpl> guard(weak_factory_.GetWeakPtr());
-  if (next_handshake_state_ == STATE_HANDSHAKE) {
-    // In handshake phase. The parameter to OnHandshakeIOComplete is unused.
-    OnHandshakeIOComplete(OK);
+  if (session_->awaiting_handshake()) {
+    OnHandshakeIOComplete();
   }
 
   if (!guard.get())
@@ -1515,11 +1444,11 @@ void SSLClientSocketImpl::RetryAllOperations() {
 
   int rv_read = ERR_IO_PENDING;
   int rv_write = ERR_IO_PENDING;
-  if (user_read_buf_) {
+  const auto read =
+      socket_tls::read_ready(!!user_read_buf_, !user_read_callback_.is_null());
+  if (read == socket_tls::Ready::Read) {
     rv_read = DoPayloadRead(user_read_buf_->first(user_read_buf_len_));
-  } else if (!user_read_callback_.is_null()) {
-    // ReadIfReady() is called by the user. Skip DoPayloadRead() and just let
-    // the user know that read can be retried.
+  } else if (read == socket_tls::Ready::Notify) {
     rv_read = OK;
   }
 

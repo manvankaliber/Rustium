@@ -989,6 +989,28 @@ TEST_P(NoVarySearchCacheTest, SerializeDeserializeSimple) {
   EXPECT_TRUE(new_cache->IsTopLevelMapEmptyForTesting());
 }
 
+TEST_P(NoVarySearchCacheTest, ResizeAfterSnapshotUsesRestoredRecency) {
+  base::test::TaskEnvironment task_environment(
+      base::test::SingleThreadTaskEnvironment::TimeSource::MOCK_TIME);
+  Insert("a=1", "key-order");
+  task_environment.FastForwardBy(base::Seconds(1));
+  Insert("a=2", "key-order");
+  task_environment.FastForwardBy(base::Seconds(1));
+  Insert("a=3", "key-order");
+
+  auto restored = TestPickleRoundTrip(cache());
+  ASSERT_TRUE(restored);
+  auto oldest = restored->Lookup(TestRequest("a=1"));
+  ASSERT_TRUE(oldest);
+  restored->SetMaxSize(1);
+  EXPECT_EQ(restored->size(), 1u);
+  EXPECT_TRUE(restored->Lookup(TestRequest("a=1")));
+  EXPECT_FALSE(restored->Lookup(TestRequest("a=2")));
+  EXPECT_FALSE(restored->Lookup(TestRequest("a=3")));
+  restored->Erase(std::move(oldest->erase_handle));
+  EXPECT_EQ(restored->size(), 0u);
+}
+
 TEST_P(NoVarySearchCacheTest, SerializeDeserializeFull) {
   for (size_t i = 0; i < kMaxSize; ++i) {
     Insert(QueryWithIParameter(i), kVaryOnIParameter);

@@ -6,6 +6,7 @@
 #define NET_PROXY_RESOLUTION_PAC_FILE_FETCHER_IMPL_H_
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include <memory>
 #include <string>
@@ -106,7 +107,7 @@ class NET_EXPORT PacFileFetcherImpl : public PacFileFetcher,
   void ResetCurRequestState();
 
   // Callback for time-out task of request with id |id|.
-  void OnTimeout(int id);
+  void OnTimeout(uint64_t id);
 
   // The context used for making network requests.  Set to nullptr by
   // OnShutdown.
@@ -115,22 +116,16 @@ class NET_EXPORT PacFileFetcherImpl : public PacFileFetcher,
   // Buffer that URLRequest writes into.
   scoped_refptr<IOBuffer> buf_;
 
-  // The next ID to use for |cur_request_| (monotonically increasing).
-  int next_id_ = 0;
+  struct FetchStateImpl;
+  std::unique_ptr<FetchStateImpl> fetch_state_;
 
   // The current (in progress) request, or NULL.
   std::unique_ptr<URLRequest> cur_request_;
 
   // State for current request (only valid when |cur_request_| is not NULL):
 
-  // Unique ID for the current request.
-  int cur_request_id_ = 0;
-
   // Callback to invoke on completion of the fetch.
   CompletionOnceCallback callback_;
-
-  // Holds the error condition that was hit on the current request, or OK.
-  int result_code_ = OK;
 
   // Holds the bytes read so far. Will not exceed |max_response_bytes|.
   std::string bytes_read_so_far_;

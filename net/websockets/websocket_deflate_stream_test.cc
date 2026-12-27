@@ -1130,6 +1130,34 @@ TEST_F(WebSocketDeflateStreamTest, WriteControlFrameBetweenDataFrames) {
             ToString(frames_passed[1]));
 }
 
+// The compressor retains a fragmented message across separate WriteFrames
+// calls. A control frame may overtake the buffered compressed data.
+TEST_F(WebSocketDeflateStreamTest, FragmentedWriteAcrossCallsWithControl) {
+  std::vector<std::unique_ptr<WebSocketFrame>> first;
+  AppendTo(&first, WebSocketFrameHeader::kOpCodeText, kNoFlag, "Hel");
+  predictor_->AddFramesToBeInput(first);
+  EXPECT_THAT(deflate_stream_->WriteFrames(&first, CompletionOnceCallback()),
+              IsOk());
+  EXPECT_TRUE(first.empty());
+
+  std::vector<std::unique_ptr<WebSocketFrame>> second;
+  AppendTo(&second, WebSocketFrameHeader::kOpCodePing, kFinal);
+  AppendTo(&second, WebSocketFrameHeader::kOpCodeContinuation, kFinal, "lo");
+  predictor_->AddFramesToBeInput(second);
+  WriteFramesStub stub(predictor_, OK);
+  EXPECT_CALL(*mock_stream_, WriteFrames(&second, _))
+      .WillOnce(Invoke(&stub, &WriteFramesStub::Call));
+  ASSERT_THAT(deflate_stream_->WriteFrames(&second, CompletionOnceCallback()),
+              IsOk());
+  const auto& sent = *stub.frames();
+  ASSERT_EQ(2u, sent.size());
+  EXPECT_EQ(WebSocketFrameHeader::kOpCodePing, sent[0]->header.opcode);
+  EXPECT_EQ(WebSocketFrameHeader::kOpCodeText, sent[1]->header.opcode);
+  EXPECT_TRUE(sent[1]->header.final);
+  EXPECT_TRUE(sent[1]->header.reserved1);
+  EXPECT_EQ(std::string("\xf2\x48\xcd\xc9\xc9\x07\x00", 7), ToString(sent[1]));
+}
+
 TEST_F(WebSocketDeflateStreamTest, WriteEmptyMessage) {
   std::vector<std::unique_ptr<WebSocketFrame>> frames;
   AppendTo(&frames, WebSocketFrameHeader::kOpCodeText, kFinal);
@@ -1291,6 +1319,29 @@ TEST_F(WebSocketDeflateStreamTest, WriteMultipleMessages) {
   EXPECT_TRUE(frames_passed[1]->header.final);
   EXPECT_TRUE(frames_passed[1]->header.reserved1);
   EXPECT_EQ(std::string("\xf2\x00\x11\x00\x00", 5), ToString(frames_passed[1]));
+}
+
+// An empty compressed message must not leak input state into the next
+// message when no-context-takeover is negotiated.
+TEST_F(WebSocketDeflateStreamWithDoNotTakeOverContextTest,
+       ConsecutiveEmptyMessagesResetContext) {
+  std::vector<std::unique_ptr<WebSocketFrame>> frames;
+  AppendTo(&frames, WebSocketFrameHeader::kOpCodeText, kFinal);
+  AppendTo(&frames, WebSocketFrameHeader::kOpCodeBinary, kFinal);
+  predictor_->AddFramesToBeInput(frames);
+  WriteFramesStub stub(predictor_, OK);
+  EXPECT_CALL(*mock_stream_, WriteFrames(&frames, _))
+      .WillOnce(Invoke(&stub, &WriteFramesStub::Call));
+  ASSERT_THAT(deflate_stream_->WriteFrames(&frames, CompletionOnceCallback()),
+              IsOk());
+  const auto& sent = *stub.frames();
+  ASSERT_EQ(2u, sent.size());
+  EXPECT_EQ(WebSocketFrameHeader::kOpCodeText, sent[0]->header.opcode);
+  EXPECT_EQ(WebSocketFrameHeader::kOpCodeBinary, sent[1]->header.opcode);
+  EXPECT_TRUE(sent[0]->header.reserved1);
+  EXPECT_TRUE(sent[1]->header.reserved1);
+  EXPECT_EQ(std::string("\x00", 1), ToString(sent[0]));
+  EXPECT_EQ(std::string("\x00", 1), ToString(sent[1]));
 }
 
 TEST_F(WebSocketDeflateStreamWithDoNotTakeOverContextTest,

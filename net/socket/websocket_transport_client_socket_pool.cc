@@ -30,6 +30,7 @@
 #include "net/socket/socket_pool_policy_ffi.h"
 #include "net/socket/stream_socket_handle.h"
 #include "net/socket/websocket_endpoint_lock_manager.h"
+#include "net/socket/websocket_pool_state.rs.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 
 namespace net {
@@ -40,6 +41,10 @@ constexpr uint8_t kStalledQueuePriority = 0;
 
 }  // namespace
 
+struct WebSocketTransportClientSocketPool::RustState {
+  rust::Box<websocket_pool::State> core = websocket_pool::new_state();
+};
+
 WebSocketTransportClientSocketPool::WebSocketTransportClientSocketPool(
     size_t socket_soft_cap,
     const ProxyChain& proxy_chain,
@@ -48,7 +53,8 @@ WebSocketTransportClientSocketPool::WebSocketTransportClientSocketPool(
                        proxy_chain,
                        /*is_for_websockets=*/true,
                        common_connect_job_params,
-                       std::make_unique<ConnectJobFactory>()) {
+                       std::make_unique<ConnectJobFactory>()),
+      state_(std::make_unique<RustState>()) {
   DCHECK(common_connect_job_params->websocket_endpoint_lock_manager);
 }
 
@@ -56,7 +62,7 @@ WebSocketTransportClientSocketPool::~WebSocketTransportClientSocketPool() {
   // Clean up any pending connect jobs.
   FlushWithError(ERR_ABORTED, "");
   CHECK(pending_connects_.empty());
-  CHECK_EQ(0u, handed_out_socket_count_);
+  CHECK_EQ(0u, state_->core->handed_out());
   CHECK(stalled_request_queue_.empty());
   CHECK(stalled_request_map_.empty());
 }
@@ -177,10 +183,10 @@ void WebSocketTransportClientSocketPool::CancelRequest(
                   handle->group_generation());
   if (DeleteJob(handle)) {
     UpdateExpandabilityAfterRelease();
-    CHECK(!pending_callbacks_.contains(
+    CHECK(!state_->core->has_callback(
         reinterpret_cast<ClientSocketHandleID>(handle)));
   } else {
-    pending_callbacks_.erase(reinterpret_cast<ClientSocketHandleID>(handle));
+    state_->core->take_callback(reinterpret_cast<ClientSocketHandleID>(handle));
   }
 
   ActivateStalledRequest();
@@ -190,8 +196,7 @@ void WebSocketTransportClientSocketPool::ReleaseSocket(
     const GroupId& group_id,
     std::unique_ptr<StreamSocket> socket,
     int64_t generation) {
-  CHECK_GT(handed_out_socket_count_, 0u);
-  --handed_out_socket_count_;
+  CHECK(state_->core->release());
   UpdateExpandabilityAfterRelease();
 
   ActivateStalledRequest();
@@ -208,7 +213,7 @@ void WebSocketTransportClientSocketPool::FlushWithError(
   // ignore spurious calls to OnConnectJobComplete(). It is safe to ignore those
   // calls because this method will delete the jobs and call their callbacks
   // anyway.
-  flushing_ = true;
+  state_->core->set_flushing(true);
   for (auto it = pending_connects_.begin(); it != pending_connects_.end();) {
     InvokeUserCallbackLater(it->second->socket_handle(),
                             it->second->release_callback(), error);
@@ -227,7 +232,7 @@ void WebSocketTransportClientSocketPool::FlushWithError(
     flushed_requests.push_back(std::move(request));
   }
   flushed_requests.clear();
-  flushing_ = false;
+  state_->core->set_flushing(false);
   ResetExpandability();
 }
 
@@ -256,8 +261,10 @@ LoadState WebSocketTransportClientSocketPool::GetLoadState(
     const ClientSocketHandle* handle) const {
   if (stalled_request_map_.find(handle) != stalled_request_map_.end())
     return LOAD_STATE_WAITING_FOR_AVAILABLE_SOCKET;
-  if (pending_callbacks_.count(reinterpret_cast<ClientSocketHandleID>(handle)))
+  if (state_->core->has_callback(
+          reinterpret_cast<ClientSocketHandleID>(handle))) {
     return LOAD_STATE_CONNECTING;
+  }
   return LookupConnectJob(handle)->GetLoadState();
 }
 
@@ -269,7 +276,7 @@ base::Value WebSocketTransportClientSocketPool::GetInfoAsValue(
           .Set("name", name)
           .Set("type", type)
           .Set("handed_out_socket_count",
-               static_cast<int>(handed_out_socket_count_))
+               static_cast<int>(state_->core->handed_out()))
           .Set("connecting_socket_count",
                static_cast<int>(pending_connects_.size()))
           .Set("idle_socket_count", 0)
@@ -285,7 +292,7 @@ bool WebSocketTransportClientSocketPool::HasActiveSocket(
 }
 
 size_t WebSocketTransportClientSocketPool::SocketsInUse() const {
-  return pending_connects_.size() + handed_out_socket_count_;
+  return pending_connects_.size() + state_->core->handed_out();
 }
 
 bool WebSocketTransportClientSocketPool::IsStalled() const {
@@ -348,7 +355,7 @@ void WebSocketTransportClientSocketPool::OnConnectJobComplete(
   DCHECK_NE(ERR_IO_PENDING, result);
 
   // See comment in FlushWithError.
-  if (flushing_) {
+  if (state_->core->is_flushing()) {
     // Just delete the socket.
     std::unique_ptr<StreamSocket> socket =
         connect_job_delegate->connect_job()->PassSocket();
@@ -379,8 +386,7 @@ void WebSocketTransportClientSocketPool::InvokeUserCallbackLater(
     CompletionOnceCallback callback,
     int rv) {
   const auto handle_id = reinterpret_cast<ClientSocketHandleID>(handle);
-  CHECK(!pending_callbacks_.count(handle_id));
-  pending_callbacks_.insert(handle_id);
+  CHECK(state_->core->post_callback(handle_id));
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE,
       base::BindOnce(&WebSocketTransportClientSocketPool::InvokeUserCallback,
@@ -393,7 +399,7 @@ void WebSocketTransportClientSocketPool::InvokeUserCallback(
     base::WeakPtr<ClientSocketHandle> weak_handle,
     CompletionOnceCallback callback,
     int rv) {
-  if (pending_callbacks_.erase(handle_id)) {
+  if (state_->core->take_callback(handle_id)) {
     CHECK(weak_handle);
     std::move(callback).Run(rv);
   }
@@ -416,7 +422,7 @@ void WebSocketTransportClientSocketPool::HandOutSocket(
       NetLogEventType::SOCKET_POOL_BOUND_TO_SOCKET,
       handle->socket()->NetLog().source());
 
-  ++handed_out_socket_count_;
+  state_->core->handout();
 }
 
 void WebSocketTransportClientSocketPool::AddJob(

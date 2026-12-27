@@ -8,9 +8,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <vector>
-
-#include "base/containers/circular_deque.h"
 #include "base/containers/span.h"
 #include "base/functional/callback.h"
 #include "base/memory/weak_ptr.h"
@@ -18,8 +15,13 @@
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "net/base/net_export.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace socket_shaping {
+struct Buffer;
+}
 
 // An intermediate per-socket bottleneck buffer that models the propagation
 // delay (one-way latency) of a network link for one stream direction.
@@ -139,28 +141,16 @@ class NET_EXPORT BottleneckBuffer {
 
   // Returns the number of bytes currently buffered (including
   // not-yet-ready chunks).
-  size_t buffered_bytes() const {
-    CheckValidSequence();
-    return buffered_bytes_;
-  }
+  size_t buffered_bytes() const;
 
   // Returns true if the buffer has no data.
-  bool empty() const {
-    CheckValidSequence();
-    return buffered_bytes_ == 0;
-  }
+  bool empty() const;
 
   // Returns true if the buffer cannot accept more data.
-  bool full() const {
-    CheckValidSequence();
-    return buffered_bytes_ >= capacity_;
-  }
+  bool full() const;
 
   // Returns the number of bytes of free space.
-  size_t free_space() const {
-    CheckValidSequence();
-    return buffered_bytes_ < capacity_ ? capacity_ - buffered_bytes_ : 0;
-  }
+  size_t free_space() const;
 
   // Returns true if there is data ready to be pulled (latency elapsed).
   bool has_ready_data() const;
@@ -208,27 +198,9 @@ class NET_EXPORT BottleneckBuffer {
   // transitions to empty.
   void Reset();
 
-  size_t capacity() const {
-    CheckValidSequence();
-    return capacity_;
-  }
+  size_t capacity() const;
 
  private:
-  struct Chunk {
-    Chunk(std::vector<uint8_t> data, base::TimeTicks time_available);
-    Chunk(Chunk&&);
-    Chunk& operator=(Chunk&&);
-    ~Chunk();
-
-    std::vector<uint8_t> data;
-    // Offset into `data` for partially-consumed chunks.
-    size_t offset = 0;
-    // Earliest time this chunk can be drained.
-    base::TimeTicks time_available;
-
-    size_t remaining() const { return data.size() - offset; }
-  };
-
   void CheckValidSequence() const;
 
   // Schedules the drain timer for the next available chunk.
@@ -241,21 +213,12 @@ class NET_EXPORT BottleneckBuffer {
   void DispatchSpaceAvailable(uint64_t generation);
 
   const base::TimeDelta one_way_latency_;
-  const size_t capacity_;
-
-  // FIFO queue of buffered chunks.
-  base::circular_deque<Chunk> chunks_;
-  size_t buffered_bytes_ = 0;
+  rust::Box<socket_shaping::Buffer> buffer_;
 
   // Installed by SetCallbacks() before the buffer is driven. SetCallbacks()
   // rejects null, so once installed these are always callable.
   DataReadyCallback data_ready_cb_;
   SpaceAvailableCallback space_available_cb_;
-
-  // Generation counter for posted callbacks. Reset() increments
-  // `callback_generation_`, invalidating any in-flight dispatch* tasks
-  // tagged with an earlier generation.
-  uint64_t callback_generation_ = 0;
 
   base::OneShotTimer drain_timer_;
 

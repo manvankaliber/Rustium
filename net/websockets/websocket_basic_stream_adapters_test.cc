@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -23,6 +24,7 @@
 #include "base/strings/strcat.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/test/bind.h"
+#include "base/test/metrics/histogram_tester.h"
 #include "base/test/run_until.h"
 #include "base/time/default_tick_clock.h"
 #include "base/time/time.h"
@@ -42,6 +44,8 @@
 #include "net/dns/public/host_resolver_results.h"
 #include "net/dns/public/secure_dns_policy.h"
 #include "net/http/http_network_session.h"
+#include "net/http/http_request_info.h"
+#include "net/http/http_response_info.h"
 #include "net/http/transport_security_state.h"
 #include "net/log/net_log.h"
 #include "net/log/net_log_with_source.h"
@@ -109,6 +113,8 @@
 #include "net/third_party/quiche/src/quiche/quic/test_tools/quic_stream_peer.h"
 #include "net/third_party/quiche/src/quiche/quic/test_tools/quic_test_utils.h"
 #include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
+#include "net/websockets/websocket_http2_handshake_stream.h"
+#include "net/websockets/websocket_http3_handshake_stream.h"
 #include "net/websockets/websocket_test_util.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -412,6 +418,18 @@ TEST_F(WebSocketClientSocketHandleAdapterTest, AsyncReadAndWrite) {
   EXPECT_TRUE(data.AllWriteDataConsumed());
 }
 
+class RecordingHandshakeRequestAPI : public TestWebSocketStreamRequestAPI {
+ public:
+  void OnFailure(const std::string& message,
+                 int error,
+                 std::optional<int> response_code) override {
+    ++failures;
+    last_error = error;
+  }
+  int failures = 0;
+  int last_error = OK;
+};
+
 class MockDelegate : public WebSocketSpdyStreamAdapter::Delegate {
  public:
   ~MockDelegate() override = default;
@@ -471,6 +489,72 @@ class WebSocketSpdyStreamAdapterTest : public TestWithTaskEnvironment {
                                      LOWEST, NetLogWithSource());
   }
 
+  void RunHttp2Close(bool before_headers) {
+    base::HistogramTester histogram_tester;
+    auto headers = WebSocketHttp2Request("/", "www.example.org",
+                                         "http://origin.example.org", {});
+    spdy::SpdySerializedFrame sent(spdy_util_.ConstructSpdyHeaders(
+        1, std::move(headers), LOWEST, /*fin=*/false));
+    spdy::SpdySerializedFrame received(
+        spdy_util_.ConstructSpdyResponseHeaders(1, ResponseHeaders(), false));
+    std::vector<MockRead> reads;
+    reads.emplace_back(ASYNC, ERR_IO_PENDING, 1);
+    if (!before_headers) {
+      reads.push_back(CreateMockRead(received, 2));
+    }
+    reads.emplace_back(ASYNC, 0, before_headers ? 2 : 3);
+    MockWrite writes[] = {CreateMockWrite(sent, 0)};
+    SequencedSocketData data(reads, writes);
+    AddSocketData(&data);
+    AddSSLSocketData();
+    {
+      auto session = CreateSpdySession();
+      ASSERT_TRUE(session);
+      DummyConnectDelegate connect_delegate;
+      RecordingHandshakeRequestAPI request_api;
+      WebSocketHttp2HandshakeStream handshake(
+          session, &connect_delegate, {},
+          {"permessage-deflate; client_max_window_bits"}, &request_api, {});
+      HttpRequestInfo request_info;
+      request_info.url = GURL("wss://www.example.org/");
+      request_info.method = "GET";
+      request_info.traffic_annotation =
+          MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+      handshake.RegisterRequest(&request_info);
+      TestCompletionCallback initialize_callback;
+      ASSERT_THAT(handshake.InitializeStream(true, LOWEST, NetLogWithSource(),
+                                             initialize_callback.callback()),
+                  IsOk());
+      HttpResponseInfo response;
+      TestCompletionCallback send_callback;
+      ASSERT_THAT(handshake.SendRequest(WebSocketCommonTestHeaders(), &response,
+                                        send_callback.callback()),
+                  IsError(ERR_IO_PENDING));
+      ASSERT_THAT(send_callback.WaitForResult(), IsOk());
+      TestCompletionCallback read_callback;
+      ASSERT_THAT(handshake.ReadResponseHeaders(read_callback.callback()),
+                  IsError(ERR_IO_PENDING));
+      ASSERT_TRUE(base::test::RunUntil([&] { return data.IsPaused(); }));
+      data.Resume();
+      EXPECT_EQ(before_headers ? ERR_CONNECTION_CLOSED : OK,
+                read_callback.WaitForResult());
+      ASSERT_TRUE(
+          base::test::RunUntil([&] { return request_api.failures != 0; }));
+      EXPECT_EQ(1, request_api.failures);
+      EXPECT_EQ(ERR_CONNECTION_CLOSED, request_api.last_error);
+      EXPECT_THAT(handshake.ReadResponseHeaders(CompletionOnceCallback()),
+                  IsError(ERR_CONNECTION_CLOSED));
+    }
+    using HandshakeResult = WebSocketHandshakeStreamBase::HandshakeResult;
+    histogram_tester.ExpectUniqueSample(
+        "Net.WebSocket.HandshakeResult2",
+        static_cast<int>(before_headers ? HandshakeResult::HTTP2_FAILED
+                                        : HandshakeResult::HTTP2_CONNECTED),
+        1);
+    EXPECT_TRUE(data.AllReadDataConsumed());
+    EXPECT_TRUE(data.AllWriteDataConsumed());
+  }
+
   SpdyTestUtil spdy_util_;
   StrictMock<MockDelegate> mock_delegate_;
 
@@ -481,6 +565,14 @@ class WebSocketSpdyStreamAdapterTest : public TestWithTaskEnvironment {
   std::unique_ptr<HttpNetworkSession> session_;
   SSLSocketDataProvider ssl_;
 };
+
+TEST_F(WebSocketSpdyStreamAdapterTest, Http2CloseBeforeHeaders) {
+  RunHttp2Close(/*before_headers=*/true);
+}
+
+TEST_F(WebSocketSpdyStreamAdapterTest, Http2CloseAfterHeaders) {
+  RunHttp2Close(/*before_headers=*/false);
+}
 
 TEST_F(WebSocketSpdyStreamAdapterTest, Disconnect) {
   MockRead reads[] = {MockRead(ASYNC, ERR_IO_PENDING, 0),
@@ -893,6 +985,46 @@ TEST_F(WebSocketSpdyStreamAdapterTest, Read) {
   ASSERT_TRUE(base::test::RunUntil([&] {
     return data.AllReadDataConsumed() && data.AllWriteDataConsumed();
   }));
+}
+
+// Closing with buffered bytes defers the delegate until the final read has
+// returned. The deferred delegate is allowed to destroy the adapter itself.
+TEST_F(WebSocketSpdyStreamAdapterTest, DeferredCloseDelegateDestroysAdapter) {
+  auto response =
+      spdy_util_.ConstructSpdyResponseHeaders(1, ResponseHeaders(), false);
+  auto payload = spdy_util_.ConstructSpdyDataFrame(1, "abc", false);
+  MockRead reads[] = {CreateMockRead(response, 1), CreateMockRead(payload, 2),
+                      MockRead(ASYNC, 0, 3)};
+  auto request = spdy_util_.ConstructSpdyHeaders(1, RequestHeaders(),
+                                                 DEFAULT_PRIORITY, false);
+  MockWrite writes[] = {CreateMockWrite(request, 0)};
+  SequencedSocketData data(reads, writes);
+  AddSocketData(&data);
+  AddSSLSocketData();
+  EXPECT_CALL(mock_delegate_, OnHeadersSent());
+  EXPECT_CALL(mock_delegate_, OnHeadersReceived(_));
+  auto session = CreateSpdySession();
+  auto stream = CreateSpdyStream(session);
+  auto adapter = std::make_unique<WebSocketSpdyStreamAdapter>(
+      stream, &mock_delegate_, NetLogWithSource());
+  EXPECT_THAT(stream->SendRequestHeaders(RequestHeaders(), MORE_DATA_TO_SEND),
+              IsError(ERR_IO_PENDING));
+  ASSERT_TRUE(base::test::RunUntil([&] { return !session; }));
+  EXPECT_FALSE(stream);
+  bool notified = false;
+  EXPECT_CALL(mock_delegate_, OnClose(ERR_CONNECTION_CLOSED))
+      .WillOnce([&](int) {
+        notified = true;
+        adapter.reset();
+      });
+  auto buffer = base::MakeRefCounted<IOBufferWithSize>(3);
+  EXPECT_EQ(3, adapter->Read(buffer.get(), 3, CompletionOnceCallback()));
+  EXPECT_EQ("abc", std::string_view(buffer->data(), 3));
+  EXPECT_FALSE(notified);
+  ASSERT_TRUE(base::test::RunUntil([&] { return notified; }));
+  EXPECT_FALSE(adapter);
+  EXPECT_TRUE(data.AllReadDataConsumed());
+  EXPECT_TRUE(data.AllWriteDataConsumed());
 }
 
 TEST_F(WebSocketSpdyStreamAdapterTest, CallDelegateOnCloseShouldNotCrash) {
@@ -1673,6 +1805,144 @@ class WebSocketQuicStreamAdapterTest
         url::SchemeHostPort(url::kHttpsScheme, "mail.example.org", 80));
   }
 
+  // Exercise the HTTP/3 handshake over a real QUIC test session.
+  void RunHttp3Handshake(bool unsolicited_protocol) {
+    base::HistogramTester histogram_tester;
+    int packet_number = 1;
+    mock_quic_data_.AddWrite(SYNCHRONOUS,
+                             ConstructSettingsPacket(packet_number++));
+    quiche::HttpHeaderBlock request_headers = WebSocketHttp2Request(
+        "/", "www.example.org:444", "http://origin.example.org", {});
+    mock_quic_data_.AddWrite(
+        SYNCHRONOUS,
+        client_maker_.MakeRequestHeadersPacket(
+            packet_number++, client_data_stream_id1_, /*fin=*/false,
+            ConvertRequestPriorityToQuicPriority(LOWEST),
+            std::move(request_headers), nullptr));
+    WebSocketExtraHeaders extra_headers;
+    if (unsolicited_protocol) {
+      extra_headers.emplace_back("Sec-WebSocket-Protocol", "unrequested");
+    }
+    auto response_headers = WebSocketHttp2Response(extra_headers);
+    mock_quic_data_.AddRead(
+        ASYNC, server_maker_.MakeResponseHeadersPacket(
+                   /*packet_number=*/1, client_data_stream_id1_, /*fin=*/false,
+                   std::move(response_headers), nullptr));
+    mock_quic_data_.AddRead(SYNCHRONOUS, ERR_IO_PENDING);
+    mock_quic_data_.AddWrite(
+        SYNCHRONOUS, ConstructAckAndRstPacket(
+                         packet_number++, quic::QUIC_STREAM_CANCELLED, 1, 0));
+    Initialize();
+    {
+      DummyConnectDelegate connect_delegate;
+      TestWebSocketStreamRequestAPI request_api;
+      auto handle = session_->CreateHandle(
+          url::SchemeHostPort(url::kHttpsScheme, "mail.example.org", 80));
+      WebSocketHttp3HandshakeStream handshake(
+          std::move(handle), &connect_delegate, {},
+          {"permessage-deflate; client_max_window_bits"}, &request_api, {});
+      HttpRequestInfo request_info;
+      request_info.url = GURL("wss://www.example.org:444/");
+      request_info.method = "GET";
+      request_info.traffic_annotation =
+          MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+      handshake.RegisterRequest(&request_info);
+      TestCompletionCallback initialize_callback;
+      ASSERT_THAT(handshake.InitializeStream(true, LOWEST, NetLogWithSource(),
+                                             initialize_callback.callback()),
+                  IsOk());
+      HttpResponseInfo response;
+      TestCompletionCallback send_callback;
+      ASSERT_THAT(handshake.SendRequest(WebSocketCommonTestHeaders(), &response,
+                                        send_callback.callback()),
+                  IsOk());
+      TestCompletionCallback read_callback;
+      ASSERT_THAT(handshake.ReadResponseHeaders(read_callback.callback()),
+                  IsError(ERR_IO_PENDING));
+      session_->StartReading();
+      const int result = read_callback.WaitForResult();
+      EXPECT_EQ(unsolicited_protocol ? ERR_INVALID_RESPONSE : OK, result);
+      handshake.Close(/*not_reusable=*/true);
+    }
+    using HandshakeResult = WebSocketHandshakeStreamBase::HandshakeResult;
+    histogram_tester.ExpectUniqueSample(
+        "Net.WebSocket.HandshakeResult2",
+        static_cast<int>(unsolicited_protocol
+                             ? HandshakeResult::HTTP3_FAILED_SUBPROTO
+                             : HandshakeResult::HTTP3_CONNECTED),
+        1);
+  }
+
+  void RunHttp3Close(bool before_headers) {
+    base::HistogramTester histogram_tester;
+    int packet_number = 1;
+    mock_quic_data_.AddWrite(SYNCHRONOUS,
+                             ConstructSettingsPacket(packet_number++));
+    auto request_headers = WebSocketHttp2Request(
+        "/", "www.example.org:444", "http://origin.example.org", {});
+    mock_quic_data_.AddWrite(
+        SYNCHRONOUS, client_maker_.MakeRequestHeadersPacket(
+                         packet_number++, client_data_stream_id1_, false,
+                         ConvertRequestPriorityToQuicPriority(LOWEST),
+                         std::move(request_headers), nullptr));
+    int server_packet = 1;
+    if (!before_headers) {
+      auto response_headers = WebSocketHttp2Response({});
+      mock_quic_data_.AddRead(
+          ASYNC, server_maker_.MakeResponseHeadersPacket(
+                     server_packet++, client_data_stream_id1_, false,
+                     std::move(response_headers), nullptr));
+    }
+    mock_quic_data_.AddRead(
+        ASYNC, server_maker_.Packet(server_packet++)
+                   .AddConnectionCloseFrame(quic::QUIC_PEER_GOING_AWAY,
+                                            "Server shutting down")
+                   .Build());
+    Initialize();
+    {
+      DummyConnectDelegate connect_delegate;
+      RecordingHandshakeRequestAPI request_api;
+      auto handle = session_->CreateHandle(
+          url::SchemeHostPort(url::kHttpsScheme, "mail.example.org", 80));
+      WebSocketHttp3HandshakeStream handshake(
+          std::move(handle), &connect_delegate, {},
+          {"permessage-deflate; client_max_window_bits"}, &request_api, {});
+      HttpRequestInfo request_info;
+      request_info.url = GURL("wss://www.example.org:444/");
+      request_info.method = "GET";
+      request_info.traffic_annotation =
+          MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+      handshake.RegisterRequest(&request_info);
+      TestCompletionCallback initialize_callback;
+      ASSERT_THAT(handshake.InitializeStream(true, LOWEST, NetLogWithSource(),
+                                             initialize_callback.callback()),
+                  IsOk());
+      HttpResponseInfo response;
+      TestCompletionCallback send_callback;
+      ASSERT_THAT(handshake.SendRequest(WebSocketCommonTestHeaders(), &response,
+                                        send_callback.callback()),
+                  IsOk());
+      TestCompletionCallback read_callback;
+      ASSERT_THAT(handshake.ReadResponseHeaders(read_callback.callback()),
+                  IsError(ERR_IO_PENDING));
+      session_->StartReading();
+      EXPECT_EQ(before_headers ? ERR_QUIC_PROTOCOL_ERROR : OK,
+                read_callback.WaitForResult());
+      ASSERT_TRUE(
+          base::test::RunUntil([&] { return request_api.failures != 0; }));
+      EXPECT_EQ(1, request_api.failures);
+      EXPECT_EQ(ERR_QUIC_PROTOCOL_ERROR, request_api.last_error);
+      EXPECT_THAT(handshake.ReadResponseHeaders(CompletionOnceCallback()),
+                  IsError(ERR_QUIC_PROTOCOL_ERROR));
+    }
+    using HandshakeResult = WebSocketHandshakeStreamBase::HandshakeResult;
+    histogram_tester.ExpectUniqueSample(
+        "Net.WebSocket.HandshakeResult2",
+        static_cast<int>(before_headers ? HandshakeResult::HTTP3_FAILED
+                                        : HandshakeResult::HTTP3_CONNECTED),
+        1);
+  }
+
   const quic::ParsedQuicVersion version_;
   MockQuicData mock_quic_data_;
   StrictMock<MockQuicDelegate> mock_delegate_;
@@ -1738,6 +2008,23 @@ INSTANTIATE_TEST_SUITE_P(QuicVersion,
                          WebSocketQuicStreamAdapterTest,
                          ::testing::ValuesIn(AllSupportedQuicVersions()),
                          ::testing::PrintToStringParamName());
+
+TEST_P(WebSocketQuicStreamAdapterTest, Http3HandshakeAcceptsValidResponse) {
+  RunHttp3Handshake(/*unsolicited_protocol=*/false);
+}
+
+TEST_P(WebSocketQuicStreamAdapterTest,
+       Http3HandshakeRejectsUnsolicitedProtocol) {
+  RunHttp3Handshake(/*unsolicited_protocol=*/true);
+}
+
+TEST_P(WebSocketQuicStreamAdapterTest, Http3CloseBeforeHeaders) {
+  RunHttp3Close(/*before_headers=*/true);
+}
+
+TEST_P(WebSocketQuicStreamAdapterTest, Http3CloseAfterHeaders) {
+  RunHttp3Close(/*before_headers=*/false);
+}
 
 TEST_P(WebSocketQuicStreamAdapterTest, Disconnect) {
   int client_packet_number = 1;
@@ -4028,6 +4315,69 @@ TEST_P(WebSocketQuicStreamAdapterTest,
 // Tests that the adapter correctly handles being destroyed from within its own
 // write callback. This is a regression test to ensure OnClose() doesn't crash
 // when the write callback destroys the adapter (use-after-free prevention).
+// With read and write both pending, the read callback can delete the adapter
+// while OnClose holds the write callback. The write and delegate callbacks
+// must then be dropped, not invoked against the destroyed adapter.
+TEST_P(WebSocketQuicStreamAdapterTest,
+       ReadCloseDestroysAdapterWithWritePending) {
+  quic::test::QuicFlagSaver flag_saver;
+  SetQuicheFlag(quic_buffered_data_threshold, 1);
+  int packet_number = 1;
+  mock_quic_data_.AddWrite(SYNCHRONOUS,
+                           ConstructSettingsPacket(packet_number++));
+  mock_quic_data_.AddWrite(SYNCHRONOUS,
+                           client_maker_.MakeRequestHeadersPacket(
+                               packet_number++, client_data_stream_id1_, false,
+                               ConvertRequestPriorityToQuicPriority(LOWEST),
+                               RequestHeaders(), nullptr));
+  mock_quic_data_.AddRead(ASYNC, server_maker_.MakeResponseHeadersPacket(
+                                     1, client_data_stream_id1_, false,
+                                     WebSocketHttp2Response({}), nullptr));
+  mock_quic_data_.AddRead(ASYNC, ERR_IO_PENDING);
+  mock_quic_data_.AddWrite(
+      ASYNC, client_maker_.Packet(packet_number++)
+                 .AddAckFrame(1, 1, 1)
+                 .AddFrame(quic::QuicFrame(
+                     quic::QuicBlockedFrame(1, client_data_stream_id1_, 170)))
+                 .Build());
+  mock_quic_data_.AddRead(ASYNC, ERR_CONNECTION_CLOSED);
+  EXPECT_CALL(mock_delegate_, OnHeadersReceived(_));
+  Initialize();
+  TestWebSocketQuicStreamAdapterCompletionCallback creation;
+  auto adapter = GetQuicSessionHandle()->CreateWebSocketQuicStreamAdapter(
+      &mock_delegate_, creation.callback(), TRAFFIC_ANNOTATION_FOR_TESTS);
+  ASSERT_TRUE(adapter);
+  adapter->WriteHeaders(RequestHeaders(), false);
+  session_->StartReading();
+  ASSERT_TRUE(base::test::RunUntil(
+      [&] { return mock_quic_data_.GetSequencedSocketData()->IsPaused(); }));
+  quic::QuicStream* stream = session_->GetActiveStream(client_data_stream_id1_);
+  ASSERT_TRUE(stream);
+  quic::QuicStreamOffset offset =
+      quic::test::QuicStreamPeer::SendWindowOffset(stream) -
+      quic::test::QuicStreamPeer::SendWindowSize(stream);
+  quic::test::QuicStreamPeer::SetSendWindowOffset(stream, offset);
+
+  DeleterCallback read_callback(std::move(adapter));
+  auto read_buffer = base::MakeRefCounted<IOBufferWithSize>(1024);
+  EXPECT_THAT(read_callback.adapter()->Read(read_buffer.get(), 1024,
+                                            read_callback.callback()),
+              IsError(ERR_IO_PENDING));
+  auto write_buffer = base::MakeRefCounted<StringIOBuffer>("foo");
+  TestCompletionCallback write_callback;
+  EXPECT_THAT(read_callback.adapter()->Write(
+                  write_buffer.get(), write_buffer->size(), false,
+                  write_callback.callback(), TRAFFIC_ANNOTATION_FOR_TESTS),
+              IsError(ERR_IO_PENDING));
+  mock_quic_data_.Resume();
+  EXPECT_THAT(read_callback.WaitForResult(), IsError(ERR_QUIC_PROTOCOL_ERROR));
+  ASSERT_TRUE(base::test::RunUntil(
+      [&] { return !session_->connection()->connected(); }));
+  EXPECT_FALSE(write_callback.have_result());
+  EXPECT_TRUE(mock_quic_data_.AllReadDataConsumed());
+  EXPECT_TRUE(mock_quic_data_.AllWriteDataConsumed());
+}
+
 TEST_P(WebSocketQuicStreamAdapterTest, WriteCallbackDestroysAdapter) {
   // Set a very low buffer threshold. When combined with flow control blocking,
   // any buffered data will exceed this threshold and cause Write() to return

@@ -1052,8 +1052,15 @@ std::optional<HostCache::Entry> resolved; std::set<std::unique_ptr<HostResolverI
         return {}; }
       case 24: { StartBootstrapFollowup(job_key,cache,source_net_log);
         return {}; }
-      case 25: { host_results=ServeFromHosts(job_key.host.GetHostname(),job_key.query_types,job_key.flags & HOST_RESOLVER_DEFAULT_FAMILY_SET_DUE_TO_NO_IPV6,*out_tasks);
-        return {}; }
+      case 25: {
+        host_results = ServeFromHosts(
+            job_key.host.GetHostname(), job_key.query_types,
+            job_key.flags & HOST_RESOLVER_DEFAULT_FAMILY_SET_DUE_TO_NO_IPV6,
+            out_tasks->size(),
+            out_tasks->empty() ? std::nullopt
+                               : std::optional(out_tasks->front()));
+        return {};
+      }
       case 26: { return RWords::Unsigned(static_cast<uint64_t>(host_results.size())); }
       case 27: { return RWords::Bool((*std::next(host_results.begin(),args.a))->type()==HostResolverInternalResult::Type::kData); }
       case 28: { source_net_log.AddEvent(NetLogEventType::HOST_RESOLVER_MANAGER_HOSTS_HIT,[&]{return NetLogResults(host_results);});
@@ -1273,7 +1280,8 @@ std::set<std::unique_ptr<HostResolverInternalResult>>
 HostResolverManager::ServeFromHosts(std::string_view hostname,
                                     DnsQueryTypeSet query_types,
                                     bool default_family_due_to_no_ipv6,
-                                    const std::deque<TaskType>& tasks) {
+                                    size_t task_count,
+                                    std::optional<TaskType> first_task) {
   using RWords = DnsResolutionWords;
 
 const DnsHosts* hosts=nullptr;DnsHosts::const_iterator selected;std::string effective;std::unique_ptr<HostResolverInternalResult> ipv4,ipv6;std::set<std::unique_ptr<HostResolverInternalResult>> result;
@@ -1284,8 +1292,12 @@ const DnsHosts* hosts=nullptr;DnsHosts::const_iterator selected;std::string effe
         return {}; }
       case 2: { return RWords::Bool(dns_client_!=nullptr); }
       case 3: { return {.a=query_types.Has(DnsQueryType::A),.b=query_types.Has(DnsQueryType::AAAA)}; }
-      case 4: { return RWords::Unsigned(static_cast<uint64_t>(tasks.size())); }
-      case 5: { return RWords::Unsigned(static_cast<uint64_t>(tasks.front())); }
+      case 4: {
+        return RWords::Unsigned(static_cast<uint64_t>(task_count));
+      }
+      case 5: {
+        return RWords::Unsigned(static_cast<uint64_t>(first_task.value()));
+      }
       case 6: { hosts=dns_client_->GetHosts();
         return {}; }
       case 7: { return RWords::Bool(hosts!=nullptr); }
@@ -1307,8 +1319,11 @@ const DnsHosts* hosts=nullptr;DnsHosts::const_iterator selected;std::string effe
       case 19: { return RWords::Bool(ipv4->AsData().endpoints().at(args.a).address().IsLoopback()); }
       case 20: { CHECK(!ipv6);query_types.Put(DnsQueryType::AAAA);
         return {}; }
-      case 21: { result=ServeFromHosts(hostname,query_types,false,tasks);
-        return {}; }
+      case 21: {
+        result = ServeFromHosts(hostname, query_types, false, task_count,
+                                first_task);
+        return {};
+      }
       case 22: { return RWords::Bool(ipv6!=nullptr); }
       case 23: { result.insert(std::move(ipv6));
         return {}; }

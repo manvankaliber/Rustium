@@ -14,6 +14,7 @@
 #include "net/dns/mock_host_resolver.h"
 #include "net/http/http_auth_cache.h"
 #include "net/http/http_auth_challenge_tokenizer.h"
+#include "net/http/http_auth_handler_factory.h"
 #include "net/http/http_auth_handler_mock.h"
 #include "net/http/http_request_info.h"
 #include "net/http/http_response_headers.h"
@@ -140,6 +141,113 @@ TEST(HttpAuthControllerTest, PermanentErrors) {
   // of credentials.
   RunSingleRoundAuthTest(RUN_HANDLER_ASYNC, ERR_INVALID_AUTH_CREDENTIALS, OK,
                          SCHEME_IS_ENABLED);
+}
+
+TEST(HttpAuthControllerTest, TokenFailurePoliciesMatchForSyncAndAsync) {
+  base::test::TaskEnvironment task_environment;
+  for (auto mode : {RUN_HANDLER_SYNC, RUN_HANDLER_ASYNC}) {
+    for (int error : {ERR_INVALID_HANDLE, ERR_INVALID_AUTH_CREDENTIALS,
+                      ERR_MISSING_AUTH_CREDENTIALS}) {
+      RunSingleRoundAuthTest(mode, error, OK, SCHEME_IS_ENABLED);
+    }
+    for (int error :
+         {ERR_UNSUPPORTED_AUTH_SCHEME, ERR_UNEXPECTED_SECURITY_LIBRARY_STATUS,
+          ERR_UNDOCUMENTED_SECURITY_LIBRARY_STATUS,
+          ERR_MISCONFIGURED_AUTH_ENVIRONMENT}) {
+      RunSingleRoundAuthTest(mode, error, OK, SCHEME_IS_DISABLED);
+    }
+    RunSingleRoundAuthTest(mode, ERR_UNEXPECTED, ERR_UNEXPECTED,
+                           SCHEME_IS_ENABLED);
+  }
+}
+
+TEST(HttpAuthControllerTest, MissingCredentialsDisablesNonExplicitScheme) {
+  base::test::TaskEnvironment task_environment;
+  for (auto mode : {RUN_HANDLER_SYNC, RUN_HANDLER_ASYNC}) {
+    HttpAuthCache cache(false);
+    HttpAuthHandlerMock::Factory factory;
+    auto handler = std::make_unique<HttpAuthHandlerMock>();
+    handler->set_allows_default_credentials(true);
+    handler->set_allows_explicit_credentials(false);
+    handler->SetGenerateExpectation(mode == RUN_HANDLER_ASYNC,
+                                    ERR_MISSING_AUTH_CREDENTIALS);
+    factory.AddMockHandler(std::move(handler), HttpAuth::AUTH_PROXY);
+    factory.set_do_init_from_challenge(true);
+    MockHostResolver resolver;
+    auto controller = base::MakeRefCounted<HttpAuthController>(
+        HttpAuth::AUTH_PROXY, GURL("http://example.com"),
+        NetworkAnonymizationKey(), &cache, &factory, &resolver);
+    auto headers = HeadersFromString(
+        "HTTP/1.1 407\r\nProxy-Authenticate: MOCK foo\r\n\r\n");
+    SSLInfo ssl_info;
+    ASSERT_EQ(OK, controller->HandleAuthChallenge(headers, ssl_info, false,
+                                                  false, NetLogWithSource()));
+    ASSERT_TRUE(controller->HaveAuth());
+    HttpRequestInfo request;
+    request.method = "GET";
+    request.url = GURL("http://example.com");
+    TestCompletionCallback callback;
+    int rv = controller->MaybeGenerateAuthToken(
+        &request, ssl_info, callback.callback(), NetLogWithSource());
+    if (mode == RUN_HANDLER_ASYNC) {
+      ASSERT_EQ(ERR_IO_PENDING, rv);
+      rv = callback.WaitForResult();
+    }
+    EXPECT_EQ(OK, rv);
+    EXPECT_FALSE(controller->HaveAuthHandler());
+    EXPECT_TRUE(controller->IsAuthSchemeDisabled(HttpAuth::AUTH_SCHEME_MOCK));
+  }
+}
+
+TEST(HttpAuthControllerTest, UnsupportedChallengeBlocksOnlyTunnel) {
+  base::test::TaskEnvironment task_environment;
+  for (bool tunnel : {false, true}) {
+    HttpAuthCache cache(false);
+    auto factory = HttpAuthHandlerFactory::CreateDefault();
+    MockHostResolver resolver;
+    auto controller = base::MakeRefCounted<HttpAuthController>(
+        HttpAuth::AUTH_PROXY, GURL("http://example.com"),
+        NetworkAnonymizationKey(), &cache, factory.get(), &resolver);
+    auto headers = HeadersFromString(
+        "HTTP/1.1 407\r\nProxy-Authenticate: not-a-real-scheme foo\r\n\r\n");
+    EXPECT_EQ(tunnel ? ERR_PROXY_AUTH_UNSUPPORTED : OK,
+              controller->HandleAuthChallenge(headers, SSLInfo(), false, tunnel,
+                                              NetLogWithSource()));
+    EXPECT_FALSE(controller->HaveAuthHandler());
+    std::optional<AuthChallengeInfo> info;
+    controller->TakeAuthInfo(&info);
+    EXPECT_FALSE(info.has_value());
+  }
+}
+
+TEST(HttpAuthControllerTest, DestroyControllerCancelsPendingToken) {
+  base::test::TaskEnvironment task_environment;
+  HttpAuthCache cache(false);
+  HttpAuthHandlerMock::Factory factory;
+  auto handler = std::make_unique<HttpAuthHandlerMock>();
+  handler->SetGenerateExpectation(true, OK);
+  factory.AddMockHandler(std::move(handler), HttpAuth::AUTH_PROXY);
+  factory.set_do_init_from_challenge(true);
+  MockHostResolver resolver;
+  auto controller = base::MakeRefCounted<HttpAuthController>(
+      HttpAuth::AUTH_PROXY, GURL("http://example.com"),
+      NetworkAnonymizationKey(), &cache, &factory, &resolver);
+  auto headers =
+      HeadersFromString("HTTP/1.1 407\r\nProxy-Authenticate: MOCK foo\r\n\r\n");
+  SSLInfo ssl_info;
+  ASSERT_EQ(OK, controller->HandleAuthChallenge(headers, ssl_info, false, false,
+                                                NetLogWithSource()));
+  controller->ResetAuth(AuthCredentials());
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://example.com");
+  TestCompletionCallback callback;
+  ASSERT_EQ(ERR_IO_PENDING,
+            controller->MaybeGenerateAuthToken(
+                &request, ssl_info, callback.callback(), NetLogWithSource()));
+  controller.reset();
+  task_environment.RunUntilIdle();
+  EXPECT_FALSE(callback.have_result());
 }
 
 // Verify that the controller logs appropriate lifetime events.

@@ -34,6 +34,7 @@
 #include "net/websockets/websocket_deflate_stream.h"
 #include "net/websockets/websocket_handshake_constants.h"
 #include "net/websockets/websocket_handshake_request_info.h"
+#include "net/websockets/websocket_handshake_state.rs.h"
 #include "net/websockets/websocket_negotiation.rs.h"
 
 namespace net {
@@ -51,6 +52,11 @@ void LogMissingSessionAccess(std::string_view method_name) {
 
 }  // namespace
 
+struct WebSocketHttp3HandshakeStream::RustState {
+  rust::Box<websocket_handshake::MultiplexedState> core =
+      websocket_handshake::new_multiplexed_state();
+};
+
 WebSocketHttp3HandshakeStream::WebSocketHttp3HandshakeStream(
     std::unique_ptr<QuicChromiumClientSession::Handle> session,
     WebSocketStream::ConnectDelegate* connect_delegate,
@@ -58,7 +64,8 @@ WebSocketHttp3HandshakeStream::WebSocketHttp3HandshakeStream(
     std::vector<std::string> requested_extensions,
     WebSocketStreamRequestAPI* request,
     base::flat_set<std::string> dns_aliases)
-    : session_(std::move(session)),
+    : handshake_state_(std::make_unique<RustState>()),
+      session_(std::move(session)),
       connect_delegate_(connect_delegate),
       requested_sub_protocols_(std::move(requested_sub_protocols)),
       requested_extensions_(std::move(requested_extensions)),
@@ -161,12 +168,13 @@ int WebSocketHttp3HandshakeStream::SendRequest(
 
 int WebSocketHttp3HandshakeStream::ReadResponseHeaders(
     CompletionOnceCallback callback) {
-  if (stream_closed_) {
-    return stream_error_;
-  }
-
-  if (response_headers_complete_) {
-    return ValidateResponse();
+  switch (handshake_state_->core->read_headers()) {
+    case websocket_handshake::HeaderRead::Closed:
+      return handshake_state_->core->close_error();
+    case websocket_handshake::HeaderRead::Validate:
+      return ValidateResponse();
+    case websocket_handshake::HeaderRead::Wait:
+      break;
   }
 
   callback_ = std::move(callback);
@@ -185,8 +193,7 @@ int WebSocketHttp3HandshakeStream::ReadResponseBody(
 void WebSocketHttp3HandshakeStream::Close(bool not_reusable) {
   if (stream_adapter_) {
     stream_adapter_->Disconnect();
-    stream_closed_ = true;
-    stream_error_ = ERR_CONNECTION_CLOSED;
+    handshake_state_->core->closed(ERR_CONNECTION_CLOSED);
   }
   stream_adapter_.reset();
 }
@@ -328,10 +335,10 @@ void WebSocketHttp3HandshakeStream::OnHeadersSent() {
 
 void WebSocketHttp3HandshakeStream::OnHeadersReceived(
     const quiche::HttpHeaderBlock& response_headers) {
-  DCHECK(!response_headers_complete_);
+  DCHECK(!handshake_state_->core->headers_complete());
   DCHECK(http_response_info_);
 
-  response_headers_complete_ = true;
+  handshake_state_->core->received_headers();
 
   const int rv =
       SpdyHeadersToHttpResponse(response_headers, http_response_info_);
@@ -357,14 +364,13 @@ void WebSocketHttp3HandshakeStream::OnClose(int status) {
   DCHECK(stream_adapter_);
   DCHECK_GT(ERR_IO_PENDING, status);
 
-  stream_closed_ = true;
-  stream_error_ = status;
+  handshake_state_->core->closed(status);
 
   stream_adapter_.reset();
 
   // If response headers have already been received,
   // then ValidateResponse() sets `result_`.
-  if (!response_headers_complete_) {
+  if (!handshake_state_->core->headers_complete()) {
     result_ = HandshakeResult::HTTP3_FAILED;
   }
 

@@ -4,16 +4,14 @@
 
 #include "net/proxy_resolution/multi_threaded_proxy_resolver.h"
 
+#include <map>
 #include <memory>
 #include <utility>
-#include <vector>
 
-#include "base/containers/circular_deque.h"
 #include "base/functional/bind.h"
-#include "base/functional/callback_helpers.h"
 #include "base/location.h"
 #include "base/memory/raw_ptr.h"
-#include "base/strings/string_util.h"
+#include "base/memory/weak_ptr.h"
 #include "base/strings/stringprintf.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/threading/thread.h"
@@ -21,11 +19,11 @@
 #include "base/threading/thread_restrictions.h"
 #include "net/base/net_errors.h"
 #include "net/base/network_anonymization_key.h"
-#include "net/log/net_log.h"
 #include "net/log/net_log_event_type.h"
 #include "net/log/net_log_with_source.h"
 #include "net/proxy_resolution/proxy_info.h"
 #include "net/proxy_resolution/proxy_resolver.h"
+#include "net/proxy_resolution/proxy_scheduler.rs.h"
 
 namespace net {
 
@@ -55,7 +53,7 @@ class Executor : public base::RefCountedThreadSafe<Executor> {
   // signal when the executor is ready to receive work by calling
   // |coordinator->OnExecutorReady()|.
   // |thread_number| is an identifier used when naming the worker thread.
-  Executor(Coordinator* coordinator, int thread_number);
+  Executor(Coordinator* coordinator, size_t worker_id, int thread_number);
 
   // Submit a job to this executor.
   void StartJob(scoped_refptr<Job> job);
@@ -67,11 +65,9 @@ class Executor : public base::RefCountedThreadSafe<Executor> {
   // and resolver.
   void Destroy();
 
-  // Returns the outstanding job, or NULL.
-  Job* outstanding_job() const { return outstanding_job_.get(); }
-
   ProxyResolver* resolver() { return resolver_.get(); }
 
+  size_t worker_id() const { return worker_id_; }
   int thread_number() const { return thread_number_; }
 
   void set_resolver(std::unique_ptr<ProxyResolver> resolver) {
@@ -89,6 +85,7 @@ class Executor : public base::RefCountedThreadSafe<Executor> {
   ~Executor();
 
   raw_ptr<Coordinator> coordinator_;
+  const size_t worker_id_;
   const int thread_number_;
 
   // The currently active job for this executor (either a CreateProxyResolver or
@@ -133,28 +130,18 @@ class MultiThreadedProxyResolver : public ProxyResolver,
  private:
   class GetProxyForURLJob;
   class RequestImpl;
-  // FIFO queue of pending jobs waiting to be started.
-  // TODO(eroman): Make this priority queue.
-  using PendingJobsQueue = base::circular_deque<scoped_refptr<Job>>;
-  using ExecutorList = std::vector<scoped_refptr<Executor>>;
-
-  // Returns an idle worker thread which is ready to receive GetProxyForURL()
-  // requests. If all threads are occupied, returns NULL.
-  Executor* FindIdleExecutor();
-
-  // Creates a new worker thread, and appends it to |executors_|.
-  void AddNewExecutor();
-
-  // Starts the next job from |pending_jobs_| if possible.
   void OnExecutorReady(Executor* executor) override;
 
   const std::unique_ptr<ProxyResolverFactory> resolver_factory_;
-  const size_t max_num_threads_;
-  PendingJobsQueue pending_jobs_;
-  ExecutorList executors_;
   scoped_refptr<PacFileData> script_data_;
+  rust::Box<proxy_scheduler::Scheduler> scheduler_;
+  // Native objects retained by ID while Rust tracks their scheduling state.
+  std::map<size_t, scoped_refptr<Job>> queued_jobs_;
+  std::map<size_t, scoped_refptr<Executor>> workers_;
 
+  bool shutting_down_ = false;
   THREAD_CHECKER(thread_checker_);
+  base::WeakPtrFactory<MultiThreadedProxyResolver> weak_factory_{this};
 };
 
 // Job ---------------------------------------------
@@ -174,11 +161,8 @@ class Job : public base::RefCountedThreadSafe<Job> {
     return executor_;
   }
 
-  // Mark the job as having been cancelled.
-  virtual void Cancel() { was_cancelled_ = true; }
-
-  // Returns true if Cancel() has been called.
-  bool was_cancelled() const { return was_cancelled_; }
+  // Clear native references after the worker joins or the client cancels.
+  virtual void DetachClient() {}
 
   // This method is called when the job is inserted into a wait queue
   // because no executors were ready to accept it.
@@ -206,21 +190,6 @@ class Job : public base::RefCountedThreadSafe<Job> {
 
  private:
   raw_ptr<Executor> executor_ = nullptr;
-  bool was_cancelled_ = false;
-};
-
-class MultiThreadedProxyResolver::RequestImpl : public ProxyResolver::Request {
- public:
-  explicit RequestImpl(scoped_refptr<Job> job) : job_(std::move(job)) {}
-
-  ~RequestImpl() override { job_->Cancel(); }
-
-  LoadState GetLoadState() override {
-    return LOAD_STATE_RESOLVING_PROXY_FOR_URL;
-  }
-
- private:
-  scoped_refptr<Job> job_;
 };
 
 // CreateResolverJob -----------------------------------------------------------
@@ -247,21 +216,19 @@ class CreateResolverJob : public Job {
  protected:
   ~CreateResolverJob() override = default;
 
-  void Cancel() override {
+  void DetachClient() override {
     // Needed to prevent warnings danging warnings about `factory_`. The
     // executor ensures that the thread has joined, but there may still be a
     // pending RequestComplete() that still owns a reference to `this` after the
     // factory and executor have been destroyed.
     factory_ = nullptr;
-    Job::Cancel();
   }
 
  private:
   // Runs the completion callback on the origin thread.
   void RequestComplete(int result_code) {
-    // The task may have been cancelled after it was started.
-    if (!was_cancelled()) {
-      DCHECK(executor());
+    factory_ = nullptr;
+    if (executor() && result_code == OK) {
       executor()->set_resolver(std::move(resolver_));
     }
     OnJobCompleted();
@@ -278,12 +245,16 @@ class MultiThreadedProxyResolver::GetProxyForURLJob : public Job {
  public:
   // |url|         -- the URL of the query.
   // |results|     -- the structure to fill with proxy resolve results.
-  GetProxyForURLJob(const GURL& url,
+  GetProxyForURLJob(base::WeakPtr<MultiThreadedProxyResolver> owner,
+                    size_t id,
+                    const GURL& url,
                     const NetworkAnonymizationKey& network_anonymization_key,
                     ProxyInfo* results,
                     CompletionOnceCallback callback,
                     const NetLogWithSource& net_log)
-      : callback_(std::move(callback)),
+      : owner_(std::move(owner)),
+        id_(id),
+        callback_(std::move(callback)),
         results_(results),
         net_log_(net_log),
         url_(url),
@@ -291,7 +262,13 @@ class MultiThreadedProxyResolver::GetProxyForURLJob : public Job {
     DCHECK(callback_);
   }
 
-  NetLogWithSource* net_log() { return &net_log_; }
+  void CancelRequest() {
+    DetachClient();
+    if (owner_) {
+      DCHECK_CALLED_ON_VALID_THREAD(owner_->thread_checker_);
+      owner_->scheduler_->cancel(id_);
+    }
+  }
 
   void WaitingForThread() override {
     was_waiting_for_thread_ = true;
@@ -323,13 +300,12 @@ class MultiThreadedProxyResolver::GetProxyForURLJob : public Job {
         FROM_HERE, base::BindOnce(&GetProxyForURLJob::QueryComplete, this, rv));
   }
 
-  void Cancel() override {
+  void DetachClient() override {
     // Needed to prevent warnings danging warnings about `results_`. The
     // executor ensures that the thread has joined, but there may still be a
     // pending QueryComplete() that still owns a reference to `this` after the
     // factory and executor have been destroyed.
     results_ = nullptr;
-    Job::Cancel();
   }
 
  protected:
@@ -339,15 +315,18 @@ class MultiThreadedProxyResolver::GetProxyForURLJob : public Job {
   // Runs the completion callback on the origin thread.
   void QueryComplete(int result_code) {
     // The Job may have been cancelled after it was started.
-    if (!was_cancelled()) {
+    if (owner_ && owner_->scheduler_->should_deliver(id_)) {
       if (result_code >= OK) {  // Note: unit-tests use values > 0.
         results_->Use(results_buf_);
       }
+      results_ = nullptr;
       std::move(callback_).Run(result_code);
     }
     OnJobCompleted();
   }
 
+  base::WeakPtr<MultiThreadedProxyResolver> owner_;
+  const size_t id_;
   CompletionOnceCallback callback_;
 
   // Must only be used on the "origin" thread.
@@ -365,10 +344,29 @@ class MultiThreadedProxyResolver::GetProxyForURLJob : public Job {
   bool was_waiting_for_thread_ = false;
 };
 
+class MultiThreadedProxyResolver::RequestImpl : public ProxyResolver::Request {
+ public:
+  explicit RequestImpl(scoped_refptr<GetProxyForURLJob> job)
+      : job_(std::move(job)) {}
+
+  ~RequestImpl() override { job_->CancelRequest(); }
+
+  LoadState GetLoadState() override {
+    return LOAD_STATE_RESOLVING_PROXY_FOR_URL;
+  }
+
+ private:
+  scoped_refptr<GetProxyForURLJob> job_;
+};
+
 // Executor ----------------------------------------
 
-Executor::Executor(Executor::Coordinator* coordinator, int thread_number)
-    : coordinator_(coordinator), thread_number_(thread_number) {
+Executor::Executor(Executor::Coordinator* coordinator,
+                   size_t worker_id,
+                   int thread_number)
+    : coordinator_(coordinator),
+      worker_id_(worker_id),
+      thread_number_(thread_number) {
   DCHECK(coordinator);
   // Start up the thread.
   thread_ = std::make_unique<base::Thread>(
@@ -391,7 +389,10 @@ void Executor::StartJob(scoped_refptr<Job> job) {
 }
 
 void Executor::OnJobCompleted(Job* job) {
+  // The coordinator may retire this executor while handling completion.
+  scoped_refptr<Executor> keep_alive(this);
   DCHECK_EQ(job, outstanding_job_.get());
+  job->set_executor(nullptr);
   outstanding_job_ = nullptr;
   coordinator_->OnExecutorReady(this);
 }
@@ -410,7 +411,7 @@ void Executor::Destroy() {
 
   // Cancel any outstanding job.
   if (outstanding_job_.get()) {
-    outstanding_job_->Cancel();
+    outstanding_job_->DetachClient();
     // Orphan the job (since this executor may be deleted soon).
     outstanding_job_->set_executor(nullptr);
   }
@@ -441,20 +442,25 @@ MultiThreadedProxyResolver::MultiThreadedProxyResolver(
     const scoped_refptr<PacFileData>& script_data,
     scoped_refptr<Executor> executor)
     : resolver_factory_(std::move(resolver_factory)),
-      max_num_threads_(max_num_threads),
-      script_data_(script_data) {
+      script_data_(script_data),
+      scheduler_(proxy_scheduler::new_scheduler(max_num_threads)) {
   DCHECK(script_data_);
   executor->set_coordinator(this);
-  executors_.push_back(executor);
+  const size_t worker_id = executor->worker_id();
+  workers_.emplace(worker_id, std::move(executor));
 }
 
 MultiThreadedProxyResolver::~MultiThreadedProxyResolver() {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-  // We will cancel all outstanding requests.
-  pending_jobs_.clear();
-
-  for (auto& executor : executors_) {
-    executor->Destroy();
+  shutting_down_ = true;
+  weak_factory_.InvalidateWeakPtrs();
+  const auto shutdown = scheduler_->shutdown();
+  for (size_t job : shutdown.pending) {
+    auto entry = queued_jobs_.extract(job);
+    entry.mapped()->DetachClient();
+  }
+  for (size_t worker : shutdown.workers) {
+    workers_.at(worker)->Destroy();
   }
 }
 
@@ -468,64 +474,73 @@ int MultiThreadedProxyResolver::GetProxyForURL(
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
   DCHECK(!callback.is_null());
 
+  // Releasing a queued callback during teardown can submit another request.
+  // The scheduler has already drained its workers at that point.
+  if (shutting_down_) {
+    return ERR_CONTEXT_SHUT_DOWN;
+  }
+  const size_t id = scheduler_->reserve_job();
   auto job = base::MakeRefCounted<GetProxyForURLJob>(
-      url, network_anonymization_key, results, std::move(callback), net_log);
+      weak_factory_.GetWeakPtr(), id, url, network_anonymization_key, results,
+      std::move(callback), net_log);
 
   // Completion will be notified through |callback|, unless the caller cancels
   // the request using |request|.
   if (request)
     *request = std::make_unique<RequestImpl>(job);
 
-  // If there is an executor that is ready to run this request, submit it!
-  Executor* executor = FindIdleExecutor();
-  if (executor) {
-    DCHECK_EQ(0u, pending_jobs_.size());
-    executor->StartJob(job);
-    return ERR_IO_PENDING;
+  const auto submission = scheduler_->submit(id);
+  switch (submission.kind) {
+    case proxy_scheduler::SubmitKind::Dispatch:
+      workers_.at(submission.worker)->StartJob(std::move(job));
+      break;
+    case proxy_scheduler::SubmitKind::Queue:
+      job->WaitingForThread();
+      queued_jobs_.emplace(id, std::move(job));
+      break;
+    case proxy_scheduler::SubmitKind::Provision: {
+      job->WaitingForThread();
+      queued_jobs_.emplace(id, std::move(job));
+      auto worker = base::MakeRefCounted<Executor>(this, submission.worker,
+                                                   submission.thread_number);
+      worker->StartJob(base::MakeRefCounted<CreateResolverJob>(
+          script_data_, resolver_factory_.get()));
+      workers_.emplace(submission.worker, std::move(worker));
+      break;
+    }
   }
-
-  // Otherwise queue this request. (We will schedule it to a thread once one
-  // becomes available).
-  job->WaitingForThread();
-  pending_jobs_.push_back(job);
-
-  // If we haven't already reached the thread limit, provision a new thread to
-  // drain the requests more quickly.
-  if (executors_.size() < max_num_threads_)
-    AddNewExecutor();
 
   return ERR_IO_PENDING;
 }
 
-Executor* MultiThreadedProxyResolver::FindIdleExecutor() {
-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-  for (auto& executor : executors_) {
-    if (!executor->outstanding_job())
-      return executor.get();
-  }
-  return nullptr;
-}
-
-void MultiThreadedProxyResolver::AddNewExecutor() {
-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-  DCHECK_LT(executors_.size(), max_num_threads_);
-  // The "thread number" is used to give the thread a unique name.
-  int thread_number = executors_.size();
-
-  auto executor = base::MakeRefCounted<Executor>(this, thread_number);
-  executor->StartJob(base::MakeRefCounted<CreateResolverJob>(
-      script_data_, resolver_factory_.get()));
-  executors_.push_back(std::move(executor));
-}
-
 void MultiThreadedProxyResolver::OnExecutorReady(Executor* executor) {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-  while (!pending_jobs_.empty()) {
-    scoped_refptr<Job> job = pending_jobs_.front();
-    pending_jobs_.pop_front();
-    if (!job->was_cancelled()) {
-      executor->StartJob(std::move(job));
-      return;
+  if (shutting_down_) {
+    return;
+  }
+  const size_t worker = executor->worker_id();
+  auto completion = scheduler_->worker_ready(worker, executor->resolver());
+  auto weak_this = weak_factory_.GetWeakPtr();
+  for (;;) {
+    switch (completion.kind) {
+      case proxy_scheduler::CompletionKind::Idle:
+        return;
+      case proxy_scheduler::CompletionKind::Retire:
+        executor->Destroy();
+        workers_.erase(worker);
+        return;
+      case proxy_scheduler::CompletionKind::Dispatch:
+        executor->StartJob(
+            std::move(queued_jobs_.extract(completion.job).mapped()));
+        return;
+      case proxy_scheduler::CompletionKind::Discard:
+        // A cancelled payload's destructor may reenter the resolver.
+        queued_jobs_.extract(completion.job);
+        if (!weak_this) {
+          return;
+        }
+        completion = scheduler_->take_next(worker);
+        break;
     }
   }
 }
@@ -547,7 +562,7 @@ class MultiThreadedProxyResolverFactory::Job
         resolver_factory_(std::move(resolver_factory)),
         max_num_threads_(max_num_threads),
         script_data_(script_data),
-        executor_(base::MakeRefCounted<Executor>(this, 0)),
+        executor_(base::MakeRefCounted<Executor>(this, 0, 0)),
         callback_(std::move(callback)) {
     executor_->StartJob(base::MakeRefCounted<CreateResolverJob>(
         script_data_, resolver_factory_.get()));

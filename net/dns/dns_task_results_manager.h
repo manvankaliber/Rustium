@@ -5,10 +5,8 @@
 #ifndef NET_DNS_DNS_TASK_RESULTS_MANAGER_H_
 #define NET_DNS_DNS_TASK_RESULTS_MANAGER_H_
 
-#include <map>
 #include <memory>
 #include <string>
-#include <variant>
 #include <vector>
 
 #include "base/containers/flat_set.h"
@@ -22,9 +20,14 @@
 #include "net/dns/public/dns_query_type.h"
 #include "net/dns/public/host_resolver_results.h"
 #include "net/log/net_log_with_source.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 #include "url/scheme_host_port.h"
 
 namespace net {
+
+namespace dns_service_endpoints {
+struct Results;
+}
 
 // Presence of address hints in HTTPS records.
 //
@@ -107,31 +110,11 @@ class NET_EXPORT_PRIVATE DnsTaskResultsManager {
   }
 
  private:
-  struct PerDomainResult;
-
-  PerDomainResult& GetOrCreatePerDomainResult(const std::string& domain_name);
-
   void OnAaaaResolutionTimedout();
-
   void UpdateEndpoints();
-
-  // Stops the resolution delay timer if running and records the NetLog event.
-  // Returns true if the timer was running.
   bool MaybeStopResolutionDelayTimer();
-
-  // Address hints are usable only while the corresponding address family's
-  // query is expected and its response has not arrived yet.
   bool Ipv4HintsUsable() const;
   bool Ipv6HintsUsable() const;
-
-  // True when any per domain result has hint endpoints for the family,
-  // regardless of usability.
-  bool HasIpv4HintEndpoints() const;
-  bool HasIpv6HintEndpoints() const;
-
-  // Checks all per domain results and return true when there is at least one
-  // valid address or usable IPv4 hint.
-  bool HasIpv4Addresses() const;
 
   void RecordResolutionDelayResult(bool timedout);
 
@@ -148,27 +131,13 @@ class NET_EXPORT_PRIVATE DnsTaskResultsManager {
 
   std::vector<ServiceEndpoint> current_endpoints_;
 
-  bool is_metadata_ready_ = false;
-
-  // True when the A DNS transaction completes (including NODATA / empty
-  // results).
-  bool a_response_received_ = false;
-
-  // True when the AAAA DNS transaction completes (including NODATA / empty
-  // results).
-  bool aaaa_response_received_ = false;
-
   base::flat_set<std::string> aliases_;
-
-  std::map</*domain_name=*/std::string, std::unique_ptr<PerDomainResult>>
-      per_domain_results_;
+  rust::Box<dns_service_endpoints::Results> results_;
+  // Native metadata is retained by index while Rust owns address assembly.
+  std::vector<ConnectionEndpointMetadata> metadata_;
 
   base::TimeTicks resolution_delay_start_time_;
   base::OneShotTimer resolution_delay_timer_;
-
-  // True when the AAAA resolution delay timer times out, meaning we stop
-  // waiting for an AAAA response and allow intermediate endpoint updates.
-  bool aaaa_resolution_delay_timed_out_ = false;
 };
 
 }  // namespace net

@@ -66,58 +66,13 @@ class NET_EXPORT_PRIVATE WebSocketInflater {
   scoped_refptr<IOBufferWithSize> GetOutput(size_t size);
 
   // Returns the size of the current inflated output.
-  size_t CurrentOutputSize() const { return output_buffer_.Size(); }
+  size_t CurrentOutputSize() const;
 
   static constexpr size_t kDefaultBufferCapacity = 512;
   static constexpr size_t kDefaultInputIOBufferCapacity = 512;
 
  private:
-  // Ring buffer with fixed capacity.
-  class NET_EXPORT_PRIVATE OutputBuffer {
-   public:
-    explicit OutputBuffer(size_t capacity);
-    ~OutputBuffer();
-
-    size_t Size() const;
-    // Returns a span representing the writable tail area.
-    // A user can push data to the queue by writing the data to
-    // the area returned by this function and calling AdvanceTail.
-    base::span<uint8_t> GetTail();
-    void Read(base::span<uint8_t> dest);
-    void AdvanceTail(size_t advance);
-
-   private:
-    void AdvanceHead(size_t advance);
-
-    const size_t capacity_;
-    std::vector<uint8_t> buffer_;
-    size_t head_ = 0;
-    size_t tail_ = 0;
-  };
-
-  class InputQueue {
-   public:
-    // `capacity` is used for the capacity of each IOBuffer in this queue.
-    // this queue itself can grow without limit.
-    explicit InputQueue(size_t capacity);
-    ~InputQueue();
-
-    // Returns a span representing the first component of unconsumed data
-    base::span<const uint8_t> Top();
-    bool IsEmpty() const { return buffers_.empty(); }
-    void Push(base::span<const uint8_t> data);
-    // Consumes the topmost `size` bytes.
-    // `size` must be less than or equal to the first buffer size.
-    void Consume(size_t size);
-
-   private:
-    void TakeAndPushToLastBuffer(base::span<const uint8_t>& data);
-
-    const size_t capacity_;
-    size_t head_of_first_buffer_ = 0;
-    size_t tail_of_last_buffer_ = 0;
-    base::circular_deque<scoped_refptr<IOBufferWithSize>> buffers_;
-  };
+  struct RustState;
 
   int InflateWithFlush(base::span<const uint8_t> next_in);
   int Inflate(base::span<const uint8_t> next_in, int flush);
@@ -125,8 +80,7 @@ class NET_EXPORT_PRIVATE WebSocketInflater {
   int InflateChokedInput();
 
   std::unique_ptr<z_stream_s> stream_;
-  InputQueue input_queue_;
-  OutputBuffer output_buffer_;
+  std::unique_ptr<RustState> state_;
 };
 
 }  // namespace net

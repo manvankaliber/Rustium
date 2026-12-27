@@ -129,6 +129,9 @@ int SpdyProxyClientSocket::Connect(CompletionOnceCallback callback) {
 }
 
 void SpdyProxyClientSocket::Disconnect() {
+  // Cancel pending auth and proxy delegate continuations before closing the
+  // stream or discarding the connect callback.
+  weak_factory_.InvalidateWeakPtrs();
   read_buffer_queue_.Clear();
   user_buffer_ = nullptr;
   user_buffer_len_ = 0;
@@ -590,6 +593,10 @@ void SpdyProxyClientSocket::OnClose(int status) {
   const bool connecting = connect_step_ != MultiplexedStep::Disconnected &&
                           connect_step_ != MultiplexedStep::Open &&
                           connect_step_ != MultiplexedStep::Closed;
+  if (connecting) {
+    // The delegate may still be holding a CONNECT continuation.
+    weak_factory_.InvalidateWeakPtrs();
+  }
   if (connect_step_ == MultiplexedStep::Open) {
     connect_step_ = MultiplexedStep::Closed;
   } else {

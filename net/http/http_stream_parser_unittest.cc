@@ -2453,6 +2453,112 @@ TEST(HttpStreamParser, ReceiveOneByteAtATime) {
             get_runner.ReadBody(kResponseBody.size(), read_lengths));
 }
 
+TEST(HttpStreamParser, MergedBodyThresholdIncludesHeaderBytes) {
+  const std::string payload = "x";
+  std::vector<std::unique_ptr<UploadElementReader>> elements;
+  elements.push_back(
+      std::make_unique<UploadBytesElementReader>(base::as_byte_span(payload)));
+  ElementsUploadDataStream body(std::move(elements), 0);
+  ASSERT_THAT(body.Init(CompletionOnceCallback(), NetLogWithSource()), IsOk());
+  EXPECT_TRUE(HttpStreamParser::ShouldMergeRequestHeadersAndBody(
+      std::string(1399, 'h'), &body));
+  EXPECT_FALSE(HttpStreamParser::ShouldMergeRequestHeadersAndBody(
+      std::string(1400, 'h'), &body));
+}
+
+TEST(HttpStreamParser, UploadResetRetainsEarlyHintsAndArbitratesFinalStatus) {
+  base::test::TaskEnvironment task_environment;
+  for (int status : {200, 403}) {
+    SCOPED_TRACE(status);
+    const std::string wire = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 " +
+                             std::to_string(status) +
+                             " Response\r\nContent-Length: 0\r\n\r\n";
+    MockWrite writes[] = {
+        MockWrite(SYNCHRONOUS, 0,
+                  "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"),
+        MockWrite(SYNCHRONOUS, ERR_CONNECTION_RESET, 1),
+    };
+    MockRead reads[] = {MockRead(SYNCHRONOUS, 2, wire)};
+    SequencedSocketData data(reads, writes);
+    auto socket = CreateConnectedSocket(&data);
+    ChunkedUploadDataStream upload(0);
+    upload.AppendData(base::byte_span_from_cstring("body"), true);
+    ASSERT_THAT(
+        upload.Init(TestCompletionCallback().callback(), NetLogWithSource()),
+        IsOk());
+    auto read_buffer = base::MakeRefCounted<GrowableIOBuffer>();
+    HttpStreamParser parser(socket.get(), false, GURL("http://localhost"),
+                            "POST", &upload, read_buffer.get(),
+                            NetLogWithSource());
+    HttpRequestHeaders headers;
+    headers.SetHeader("Transfer-Encoding", "chunked");
+    HttpResponseInfo response;
+    TestCompletionCallback callback;
+    ASSERT_THAT(parser.SendRequest("POST / HTTP/1.1\r\n", headers,
+                                   TRAFFIC_ANNOTATION_FOR_TESTS, &response,
+                                   callback.callback()),
+                IsOk());
+    ASSERT_THAT(parser.ReadResponseHeaders(callback.callback()), IsOk());
+    ASSERT_TRUE(response.headers);
+    EXPECT_EQ(103, response.headers->response_code());
+    EXPECT_FALSE(parser.first_early_hints_time().is_null());
+    int result = parser.ReadResponseHeaders(callback.callback());
+    if (status == 403) {
+      EXPECT_THAT(result, IsOk());
+      ASSERT_TRUE(response.headers);
+      EXPECT_EQ(403, response.headers->response_code());
+    } else {
+      EXPECT_THAT(result, IsError(ERR_CONNECTION_RESET));
+      EXPECT_FALSE(response.headers);
+    }
+  }
+}
+
+TEST(HttpStreamParser, BufferedMultipleInformationalResponsesAndBody) {
+  SimpleGetRunner runner;
+  runner.AddInitialData(
+      "HTTP/1.1 103 Early Hints\r\n\r\n"
+      "HTTP/1.1 100 Continue\r\n\r\n"
+      "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata");
+  runner.SetupParserAndSendRequest();
+  runner.ReadHeaders();
+  ASSERT_TRUE(runner.response_info()->headers);
+  EXPECT_EQ(103, runner.response_info()->headers->response_code());
+  EXPECT_FALSE(runner.parser()->first_early_hints_time().is_null());
+  runner.ReadHeaders();
+  ASSERT_TRUE(runner.response_info()->headers);
+  EXPECT_EQ(100, runner.response_info()->headers->response_code());
+  runner.ReadHeaders();
+  ASSERT_TRUE(runner.response_info()->headers);
+  EXPECT_EQ(200, runner.response_info()->headers->response_code());
+  int read_lengths[] = {4, 0};
+  EXPECT_EQ("data", runner.ReadBody(8, read_lengths));
+  EXPECT_TRUE(runner.parser()->IsResponseBodyComplete());
+  EXPECT_TRUE(runner.parser()->CanReuseConnection());
+}
+
+TEST(HttpStreamParser, EmptyResponseDistinguishesReusedSocket) {
+  for (bool reused : {false, true}) {
+    SCOPED_TRACE(reused);
+    MockWrite writes[] = {MockWrite(SYNCHRONOUS, 0, "GET / HTTP/1.1\r\n\r\n")};
+    MockRead reads[] = {MockRead(SYNCHRONOUS, 0, 1)};
+    SequencedSocketData data(reads, writes);
+    auto socket = CreateConnectedSocket(&data);
+    auto read_buffer = base::MakeRefCounted<GrowableIOBuffer>();
+    HttpStreamParser parser(socket.get(), reused, GURL("http://localhost"),
+                            "GET", nullptr, read_buffer.get(),
+                            NetLogWithSource());
+    HttpResponseInfo response;
+    TestCompletionCallback callback;
+    ASSERT_THAT(parser.SendRequest("GET / HTTP/1.1\r\n", HttpRequestHeaders(),
+                                   TRAFFIC_ANNOTATION_FOR_TESTS, &response,
+                                   callback.callback()),
+                IsOk());
+    EXPECT_THAT(parser.ReadResponseHeaders(callback.callback()),
+                IsError(reused ? ERR_CONNECTION_CLOSED : ERR_EMPTY_RESPONSE));
+  }
+}
+
 }  // namespace
 
 }  // namespace net

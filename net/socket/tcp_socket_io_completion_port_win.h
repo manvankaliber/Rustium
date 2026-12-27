@@ -11,8 +11,12 @@
 #include "net/base/net_export.h"
 #include "net/log/net_log_with_source.h"
 #include "net/socket/tcp_socket_win.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+namespace socket_windows {
+struct CompletionPort;
+}  // namespace socket_windows
 
 class NetLog;
 struct NetLogSource;
@@ -139,12 +143,7 @@ class NET_EXPORT TcpSocketIoCompletionPortWin : public TCPSocketWin {
 
   CoreImpl& GetCoreImpl();
 
-  // Number of read operations waiting for an I/O completion packet.
-  int num_pending_reads_ = 0;
-
-  // Whether queuing a completion packet is skipped when an operation on
-  // `socket_` succeeds immediately.
-  bool skip_completion_port_on_success_ = false;
+  rust::Box<socket_windows::CompletionPort> port_;
 };
 
 }  // namespace net

@@ -7,52 +7,86 @@
 
 #include "net/http/http_util.h"
 
-#include <algorithm>
 #include <array>
-#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
-#include "base/check_op.h"
-#include "base/compiler_specific.h"
+#include "base/check.h"
 #include "base/containers/span_rust.h"
-#include "base/dcheck_is_on.h"
-#include "base/strings/strcat.h"
-#include "base/strings/string_number_conversions.h"
-#include "base/strings/string_tokenizer.h"
-#include "base/strings/string_util.h"
-#include "base/strings/string_view_util.h"
-#include "base/strings/stringprintf.h"
 #include "base/time/time.h"
-#include "net/base/features.h"
 #include "net/base/mime_type_rust_adapter.h"
 #include "net/base/mime_util.h"
 #include "net/base/parse_number.h"
 #include "net/base/url_util.h"
+#include "net/http/http_fields.rs.h"
 #include "net/http/http_framing.rs.h"
 #include "net/http/http_preferences.rs.h"
 #include "net/http/http_range_ffi.h"
 #include "net/http/http_response_headers.h"
-#include "net/http/response_parse.rs.h"
 #include "url/gurl.h"
 
 namespace net {
-
 namespace {
 
-template <typename ConstIterator>
-void TrimLWSImplementation(ConstIterator* begin, ConstIterator* end) {
-  // leading whitespace
-  while (*begin < *end && HttpUtil::IsLWS((*begin)[0])) {
-    ++(*begin);
-  }
+rust::Slice<const uint8_t> Bytes(std::string_view input) {
+  return base::SpanToRustSlice(base::as_byte_span(input));
+}
 
-  // trailing whitespace
-  while (*begin < *end && HttpUtil::IsLWS((*end)[-1])) {
-    --(*end);
+std::string CopyBytes(const rust::Vec<uint8_t>& bytes) {
+  return bytes.empty() ? std::string()
+                       : std::string(bytes.begin(), bytes.end());
+}
+
+std::string_view View(std::string_view input, http_fields::Bounds bounds) {
+  return input.substr(bounds.begin, bounds.end - bounds.begin);
+}
+
+bool ParseCodings(std::string_view input,
+                  bool accept,
+                  std::set<std::string>* result) {
+  DCHECK(result);
+  auto parsed = http_fields::parse_codings(Bytes(input), accept);
+  if (parsed.replace) {
+    result->clear();
+    for (const auto& coding : parsed.entries) {
+      result->insert(CopyBytes(coding.bytes));
+    }
   }
+  return parsed.valid;
+}
+
+bool HasValidator(HttpVersion version,
+                  std::optional<std::string_view> etag,
+                  std::optional<std::string_view> modified,
+                  std::optional<std::string_view> date,
+                  bool strong) {
+  const auto action =
+      http_fields::validator(version.major_value(), version.minor_value(),
+                             Bytes(etag.value_or("")), strong);
+  switch (action) {
+    case http_fields::Validator::None:
+      return false;
+    case http_fields::Validator::Present:
+      return true;
+    case http_fields::Validator::CheckModified:
+      break;
+  }
+  // Keep the platform's permissive date parser and saturated time arithmetic.
+  base::Time last_modified;
+  if (!modified ||
+      !base::Time::FromString(std::string(*modified).c_str(), &last_modified)) {
+    return false;
+  }
+  if (!strong) {
+    return true;
+  }
+  base::Time response_date;
+  return date &&
+         base::Time::FromString(std::string(*date).c_str(), &response_date) &&
+         http_fields::strong_date_validator(
+             (response_date - last_modified).InMicroseconds());
 }
 
 }  // namespace
@@ -62,11 +96,10 @@ void TrimLWSImplementation(ConstIterator* begin, ConstIterator* end) {
 std::string HttpUtil::GenerateRequestLine(std::string_view method,
                                           const GURL& url,
                                           bool is_for_get_to_http_proxy) {
-  static constexpr char kSuffix[] = " HTTP/1.1\r\n";
   const std::string path = is_for_get_to_http_proxy
                                ? HttpUtil::SpecForRequest(url)
                                : url.PathForRequest();
-  return base::StrCat({method, " ", path, kSuffix});
+  return CopyBytes(http_fields::request_line(Bytes(method), Bytes(path)));
 }
 
 // static
@@ -207,45 +240,23 @@ bool HttpUtil::ParseRetryAfterHeader(const std::string& retry_after_string,
 
 // static
 std::string HttpUtil::TimeFormatHTTP(base::Time time) {
-  static constexpr std::array<char[4], 7> kWeekdayName = {
-      "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-  static constexpr std::array<char[4], 12> kMonthName = {
-      "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-  base::Time::Exploded exploded;
-  time.UTCExplode(&exploded);
-  return base::StringPrintf(
-      "%s, %02d %s %04d %02d:%02d:%02d GMT", kWeekdayName[exploded.day_of_week],
-      exploded.day_of_month, kMonthName[exploded.month - 1], exploded.year,
-      exploded.hour, exploded.minute, exploded.second);
+  base::Time::Exploded fields;
+  time.UTCExplode(&fields);
+  return std::string(http_fields::http_date(
+      fields.year, fields.month, fields.day_of_week, fields.day_of_month,
+      fields.hour, fields.minute, fields.second));
 }
-
-namespace {
-
-rust::Slice<const uint8_t> HeaderBytes(std::string_view input) {
-  return base::SpanToRustSlice(base::as_byte_span(input));
-}
-
-std::string HeaderString(const rust::Vec<uint8_t>& bytes) {
-  return std::string(bytes.begin(), bytes.end());
-}
-
-bool IsQuote(char c) {
-  return c == '"';
-}
-
-}  // namespace
 
 bool HttpUtil::IsMethodSafe(std::string_view method) {
-  return http_framing::is_safe_method(HeaderBytes(method));
+  return http_fields::safe_method(Bytes(method));
 }
 
 bool HttpUtil::IsMethodIdempotent(std::string_view method) {
-  return http_framing::is_idempotent(HeaderBytes(method));
+  return http_fields::idempotent_method(Bytes(method));
 }
 
 bool HttpUtil::IsSafeHeader(std::string_view name, std::string_view value) {
-  return http_framing::is_safe_header(HeaderBytes(name), HeaderBytes(value));
+  return http_fields::safe_header(Bytes(name), Bytes(value));
 }
 
 bool HttpUtil::IsValidHeaderName(std::string_view name) {
@@ -253,69 +264,67 @@ bool HttpUtil::IsValidHeaderName(std::string_view name) {
 }
 
 bool HttpUtil::IsValidHeaderValue(std::string_view value) {
-  return http_framing::valid_value(HeaderBytes(value));
+  return http_fields::valid_value(Bytes(value));
 }
 
 bool HttpUtil::IsNonCoalescingHeader(std::string_view name) {
-  return response_parse::is_non_coalescing(HeaderBytes(name));
+  return http_fields::non_coalescing(Bytes(name));
 }
 
 void HttpUtil::TrimLWS(std::string::const_iterator* begin,
                        std::string::const_iterator* end) {
-  TrimLWSImplementation(begin, end);
+  if (*begin >= *end) {
+    return;
+  }
+  const std::string_view input(*begin, *end);
+  const auto bounds = http_fields::trim(Bytes(input), 0, input.size());
+  *end = *begin + bounds.end;
+  *begin += bounds.begin;
 }
 
-// static
-std::string_view HttpUtil::TrimLWS(std::string_view string) {
-  size_t begin_offset = 0;
-  size_t end_offset = string.size();
-  TrimLWS(string, begin_offset, end_offset);
-  return string.substr(begin_offset, end_offset - begin_offset);
+std::string_view HttpUtil::TrimLWS(std::string_view input) {
+  return View(input, http_fields::trim(Bytes(input), 0, input.size()));
 }
 
-// static
-void HttpUtil::TrimLWS(std::string_view string,
-                       size_t& begin_offset,
-                       size_t& end_offset) {
-  // Leading whitespace
-  while (begin_offset < end_offset && HttpUtil::IsLWS(string[begin_offset])) {
-    ++begin_offset;
+void HttpUtil::TrimLWS(std::string_view input, size_t& begin, size_t& end) {
+  if (begin >= end) {
+    return;
   }
-
-  // Trailing whitespace
-  while (begin_offset < end_offset && HttpUtil::IsLWS(string[end_offset - 1])) {
-    --end_offset;
-  }
+  // Builders may still be initializing other bytes in the backing allocation.
+  const auto initialized = input.substr(begin, end - begin);
+  const auto bounds =
+      http_fields::trim(Bytes(initialized), 0, initialized.size());
+  end = begin + bounds.end;
+  begin += bounds.begin;
 }
 
 bool HttpUtil::IsTokenChar(char c) {
-  return response_parse::is_token_byte(static_cast<uint8_t>(c));
+  return http_fields::token_byte(static_cast<uint8_t>(c));
 }
 
-bool HttpUtil::IsToken(std::string_view string) {
-  return http_framing::is_token(HeaderBytes(string), false);
+bool HttpUtil::IsToken(std::string_view input) {
+  return http_fields::is_token(Bytes(input));
 }
 
-bool HttpUtil::IsParmName(std::string_view str) {
-  return http_framing::is_token(HeaderBytes(str), true);
+bool HttpUtil::IsParmName(std::string_view input) {
+  return http_fields::is_parm_name(Bytes(input));
 }
 
-std::string HttpUtil::Unquote(std::string_view str) {
-  const auto decoded = http_framing::unquote(HeaderBytes(str), false);
-  return decoded.valid ? HeaderString(decoded.bytes) : std::string(str);
+std::string HttpUtil::Unquote(std::string_view input) {
+  const auto decoded = http_fields::unquote(Bytes(input), false);
+  return decoded.valid ? CopyBytes(decoded.bytes) : std::string(input);
 }
 
-bool HttpUtil::StrictUnquote(std::string_view str, std::string* out) {
-  const auto decoded = http_framing::unquote(HeaderBytes(str), true);
-  if (!decoded.valid) {
-    return false;
+bool HttpUtil::StrictUnquote(std::string_view input, std::string* out) {
+  const auto decoded = http_fields::unquote(Bytes(input), true);
+  if (decoded.valid) {
+    *out = CopyBytes(decoded.bytes);
   }
-  *out = HeaderString(decoded.bytes);
-  return true;
+  return decoded.valid;
 }
 
-std::string HttpUtil::Quote(std::string_view str) {
-  return HeaderString(http_framing::quote(HeaderBytes(str)));
+std::string HttpUtil::Quote(std::string_view input) {
+  return CopyBytes(http_fields::quote(Bytes(input)));
 }
 
 size_t HttpUtil::LocateStartOfStatusLine(base::span<const uint8_t> buf) {
@@ -332,29 +341,28 @@ size_t HttpUtil::LocateEndOfHeaders(base::span<const uint8_t> buf, size_t i) {
 }
 
 std::string HttpUtil::AssembleRawHeaders(std::string_view input) {
-  return HeaderString(http_framing::assemble_headers(HeaderBytes(input)));
+  return CopyBytes(http_fields::assemble(Bytes(input)));
 }
 
 std::string HttpUtil::ConvertHeadersBackToHTTPResponse(const std::string& str) {
-  return HeaderString(http_framing::wire_headers(HeaderBytes(str)));
+  return CopyBytes(http_fields::disassemble(Bytes(str)));
 }
 
 std::string HttpUtil::ExpandLanguageList(std::string_view language_prefs) {
   const auto expanded = http_preferences::expand_language_list(
-      HeaderBytes(language_prefs), DCHECK_IS_ON());
+      Bytes(language_prefs), DCHECK_IS_ON());
   if constexpr (DCHECK_IS_ON()) {
     for (const auto& violation : expanded.violations) {
       DCHECK(!violation.has_semicolon_or_space);
       DCHECK(!violation.has_non_ascii);
     }
   }
-  return HeaderString(expanded.bytes);
+  return CopyBytes(expanded.bytes);
 }
 
 std::string HttpUtil::GenerateAcceptLanguageHeader(
     std::string_view raw_language_list) {
-  return HeaderString(http_preferences::generate_accept_language(
-      HeaderBytes(raw_language_list)));
+  return CopyBytes(http_fields::language_header(Bytes(raw_language_list)));
 }
 
 bool HttpUtil::HasStrongValidators(
@@ -362,61 +370,16 @@ bool HttpUtil::HasStrongValidators(
     std::optional<std::string_view> etag_header,
     std::optional<std::string_view> last_modified_header,
     std::optional<std::string_view> date_header) {
-  if (version < HttpVersion(1, 1)) {
-    return false;
-  }
-
-  if (etag_header && !etag_header->empty()) {
-    size_t slash = etag_header->find('/');
-    if (slash == std::string_view::npos || slash == 0) {
-      return true;
-    }
-
-    std::string_view trimmed_etag = TrimLWS(etag_header->substr(0, slash));
-    if (!base::EqualsCaseInsensitiveASCII(trimmed_etag, "w")) {
-      return true;
-    }
-  }
-
-  base::Time last_modified;
-  if (!last_modified_header ||
-      !base::Time::FromString(std::string(*last_modified_header).c_str(),
-                              &last_modified)) {
-    return false;
-  }
-
-  base::Time date;
-  if (!date_header ||
-      !base::Time::FromString(std::string(*date_header).c_str(), &date)) {
-    return false;
-  }
-
-  // Last-Modified is implicitly weak unless it is at least 60 seconds before
-  // the Date value.
-  return ((date - last_modified).InSeconds() >= 60);
+  return HasValidator(version, etag_header, last_modified_header, date_header,
+                      true);
 }
 
 bool HttpUtil::HasValidators(
     HttpVersion version,
     std::optional<std::string_view> etag_header,
     std::optional<std::string_view> last_modified_header) {
-  if (version < HttpVersion(1, 0)) {
-    return false;
-  }
-
-  base::Time last_modified;
-  // Have to construct a C-style string here, since that's what
-  // base::Time::FromString requires.
-  if (last_modified_header &&
-      base::Time::FromString(std::string(*last_modified_header).c_str(),
-                             &last_modified)) {
-    return true;
-  }
-
-  // It is OK to consider an empty string in etag_header to be a missing header
-  // since valid ETags are always quoted-strings (see RFC 2616 3.11) and thus
-  // empty ETags aren't empty strings (i.e., an empty ETag might be "\"\"").
-  return version >= HttpVersion(1, 1) && etag_header && !etag_header->empty();
+  return HasValidator(version, etag_header, last_modified_header, std::nullopt,
+                      false);
 }
 
 // Functions for histogram initialization.  The code 0 is put in the map to
@@ -454,66 +417,23 @@ int HttpUtil::MapStatusCodeForHistogram(int code) {
   return 0;
 }
 
-// BNF from section 4.2 of RFC 2616:
-//
-//   message-header = field-name ":" [ field-value ]
-//   field-name     = token
-//   field-value    = *( field-content | LWS )
-//   field-content  = <the OCTETs making up the field-value
-//                     and consisting of either *TEXT or combinations
-//                     of token, separators, and quoted-string>
-//
-
 HttpUtil::HeadersIterator::HeadersIterator(std::string_view headers,
                                            const std::string& line_delimiter)
-    : headers_(headers),
-      // It's important to use `headers_` here rather than `headers`, since
-      // subtracting two string_view::iterators from each other is not
-      // guaranteed to work, if they're from different string_views, even if one
-      // is a copy of the other. Note that StringViewTokenizer uses iterators to
-      // the passed in string_view, rather than a copying it.
-      lines_(headers_, line_delimiter) {}
+    : headers_(headers), delimiters_(line_delimiter) {}
 
 HttpUtil::HeadersIterator::~HeadersIterator() = default;
 
 bool HttpUtil::HeadersIterator::GetNext() {
-  while (lines_.GetNext()) {
-    // Since `tokenizer_` was constructed using `headers_`, this is subtracting
-    // iterators for the exact same string_view, rather than to two copies of
-    // the same string_view, so is safe.
-    name_begin_ = lines_.token_begin() - headers_.begin();
-    values_end_ = lines_.token_end() - headers_.begin();
-
-    // Colon index, relative to start of line.
-    size_t colon = lines_.token().find(':');
-    if (colon == std::string_view::npos) {
-      continue;  // skip malformed header
-    }
-    // Adjust colon to be relative to start of headers.
-    colon += name_begin_;
-
-    name_end_ = colon;
-
-    // If the name starts with LWS, it is an invalid line.
-    // Leading LWS implies a line continuation, and these should have
-    // already been joined by AssembleRawHeaders().
-    if (name_begin_ == name_end_ || IsLWS(headers_[name_begin_])) {
-      continue;
-    }
-
-    TrimLWS(headers_, name_begin_, name_end_);
-    CHECK_LT(name_begin_, name_end_);
-    if (!IsToken(headers_.substr(name_begin_, name_end_ - name_begin_))) {
-      continue;  // skip malformed header
-    }
-
-    values_begin_ = colon + 1;
-    TrimLWS(headers_, values_begin_, values_end_);
-
-    // if we got a header name, then we are done.
-    return true;
+  const auto field =
+      http_fields::read_header(Bytes(headers_), Bytes(delimiters_), cursor_);
+  if (!field.found) {
+    return false;
   }
-  return false;
+  name_begin_ = field.name.begin;
+  name_end_ = field.name.end;
+  values_begin_ = field.value.begin;
+  values_end_ = field.value.end;
+  return true;
 }
 
 HttpUtil::ValuesIterator::ValuesIterator(std::string_view values,
@@ -521,39 +441,21 @@ HttpUtil::ValuesIterator::ValuesIterator(std::string_view values,
                                          bool ignore_empty_values)
     : values_(values),
       ignore_empty_values_(ignore_empty_values),
-      // It's important to use `values_` here rather than `value`, since
-      // subtracting two string_view::iterators from each other is not
-      // guaranteed to work, if they're from different string_views, even if one
-      // is a copy of the other. Note that StringViewTokenizer uses iterators to
-      // the passed in string_view, rather than a copying it.
-      tokenizer_(values_, std::string(1, delimiter)) {
-  tokenizer_.set_quote_chars("\"");
-  // Could set this unconditionally, since code below has to check for empty
-  // values after trimming, anyways, but may provide a minor performance
-  // improvement.
-  if (!ignore_empty_values_) {
-    tokenizer_.set_options(base::StringTokenizer::RETURN_EMPTY_TOKENS);
-  }
-}
+      delimiter_(delimiter) {}
 
 HttpUtil::ValuesIterator::ValuesIterator(const ValuesIterator& other) = default;
-
 HttpUtil::ValuesIterator::~ValuesIterator() = default;
 
 bool HttpUtil::ValuesIterator::GetNext() {
-  while (tokenizer_.GetNext()) {
-    // Since `tokenizer_` was constructed using `values_`, this is subtracting
-    // iterators for the exact same string_view, rather than to two copies of
-    // the same string_view, so is safe.
-    value_begin_ = tokenizer_.token_begin() - values_.begin();
-    value_end_ = tokenizer_.token_end() - values_.begin();
-    TrimLWS(values_, value_begin_, value_end_);
-
-    if (!ignore_empty_values_ || value_begin_ != value_end_) {
-      return true;
-    }
+  const auto bounds =
+      http_fields::read_value(Bytes(values_), static_cast<uint8_t>(delimiter_),
+                              ignore_empty_values_, cursor_);
+  if (bounds.begin == std::string_view::npos) {
+    return false;
   }
-  return false;
+  value_begin_ = bounds.begin;
+  value_end_ = bounds.end;
+  return true;
 }
 
 HttpUtil::NameValuePairsIterator::NameValuePairsIterator(std::string_view value,
@@ -569,134 +471,43 @@ HttpUtil::NameValuePairsIterator::NameValuePairsIterator(
 
 HttpUtil::NameValuePairsIterator::~NameValuePairsIterator() = default;
 
-// We expect properties to be formatted as one of:
-//   name="value"
-//   name='value'
-//   name='\'value\''
-//   name=value
-//   name = value
-//   name (if values_optional_ is true)
-// Due to buggy implementations found in some embedded devices, we also
-// accept values with missing close quotemark (http://crbug.com/39836):
-//   name="value
 bool HttpUtil::NameValuePairsIterator::GetNext() {
   CHECK(valid_);
-  // Not an error, but nothing left to do.
   if (props_.GetNext()) {
-    // State only becomes invalid if there's another element, but parsing it
-    // fails.
     valid_ = ParseNameValuePair(props_.value());
     if (valid_) {
       return true;
     }
   }
-
-  // Clear all fields when returning false, regardless of whether `valid` is
-  // true or not, since any populated data is no longer valid.
-  name_ = std::string_view();
-  value_ = std::string_view();
+  name_ = {};
+  value_ = {};
   unquoted_value_.clear();
   value_is_quoted_ = false;
   return false;
 }
 
 bool HttpUtil::NameValuePairsIterator::ParseNameValuePair(
-    std::string_view name_value_pair) {
-  // Scan for the equals sign.
-  const size_t equals = name_value_pair.find('=');
-  if (equals == 0) {
-    return false;  // Malformed, no name
+    std::string_view input) {
+  const auto param = http_fields::parse_parameter(
+      Bytes(input), values_optional_, strict_quotes_);
+  if (!param.valid) {
+    return false;
   }
-  const bool has_value = (equals != std::string_view::npos);
-  if (!has_value && !values_optional_) {
-    return false;  // Malformed, no equals sign and values are required
-  }
-
-  // Make `name_` everything up until the equals sign.
-  name_ = TrimLWS(name_value_pair.substr(0, equals));
-  // Clear rest of state.
-  value_ = std::string_view();
-  value_is_quoted_ = false;
-  unquoted_value_.clear();
-
-  // If there is a value, do additional checking and calculate the value.
-  if (has_value) {
-    // Check that no quote appears before the equals sign.
-    if (std::ranges::any_of(name_, IsQuote)) {
-      return false;
-    }
-
-    // Value consists of everything after the equals sign, with whitespace
-    // trimmed.
-    value_ = TrimLWS(name_value_pair.substr(equals + 1));
-    if (value_.empty()) {
-      // Malformed; value is empty
-      return false;
-    }
-  }
-
-  if (has_value && IsQuote(value_.front())) {
-    value_is_quoted_ = true;
-
-    if (strict_quotes_) {
-      return HttpUtil::StrictUnquote(value_, &unquoted_value_);
-    }
-
-    // Trim surrounding quotemarks off the value
-    if (value_.front() != value_.back() || value_.size() == 1) {
-      // NOTE: This is not as graceful as it sounds:
-      // * quoted-pairs will no longer be unquoted
-      //   (["\"hello] should give ["hello]).
-      // * Does not detect when the final quote is escaped
-      //   (["value\"] should give [value"])
-      value_is_quoted_ = false;
-      value_ = value_.substr(1);  // Gracefully recover from mismatching quotes.
-    } else {
-      // Do not store iterators into this. See declaration of `unquoted_value_`.
-      unquoted_value_ = HttpUtil::Unquote(value_);
-    }
-  }
-
+  name_ = View(input, param.name);
+  value_ = param.has_value ? View(input, param.raw) : std::string_view();
+  value_is_quoted_ = param.quoted;
+  unquoted_value_ = CopyBytes(param.decoded);
   return true;
 }
 
-namespace {
-
-bool ParseEncodingList(std::string_view input,
-                       bool accept,
-                       std::set<std::string>* encodings) {
-  DCHECK(encodings);
-  const auto parsed =
-      http_preferences::parse_encodings(HeaderBytes(input), accept);
-  if (!parsed.replace) {
-    return false;
-  }
-
-  encodings->clear();
-  std::string_view bytes;
-  if (!parsed.bytes.empty()) {
-    // SAFETY: The view covers exactly the live Rust vector's bytes.
-    bytes = UNSAFE_BUFFERS(
-        std::string_view(reinterpret_cast<const char*>(parsed.bytes.data()),
-                         parsed.bytes.size()));
-  }
-  for (size_t length : parsed.lengths) {
-    encodings->emplace(bytes.substr(0, length));
-    bytes.remove_prefix(length);
-  }
-  return parsed.valid;
-}
-
-}  // namespace
-
 bool HttpUtil::ParseAcceptEncoding(const std::string& accept_encoding,
                                    std::set<std::string>* allowed_encodings) {
-  return ParseEncodingList(accept_encoding, true, allowed_encodings);
+  return ParseCodings(accept_encoding, true, allowed_encodings);
 }
 
 bool HttpUtil::ParseContentEncoding(const std::string& content_encoding,
                                     std::set<std::string>* used_encodings) {
-  return ParseEncodingList(content_encoding, false, used_encodings);
+  return ParseCodings(content_encoding, false, used_encodings);
 }
 
 bool HttpUtil::HeadersContainMultipleCopiesOfField(

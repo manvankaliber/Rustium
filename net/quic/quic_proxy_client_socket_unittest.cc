@@ -399,6 +399,102 @@ TEST_P(QuicProxyClientSocketTest,
   ASSERT_EQ(proxy_delegate_->on_tunnel_headers_received_call_count(), 1u);
 }
 
+TEST_P(QuicProxyClientSocketTest, DisconnectWhileProxyDelegateHeadersPending) {
+  proxy_delegate_ = std::make_unique<TestProxyDelegate>();
+  proxy_delegate_->MakeOnTunnelHeadersReceivedCompleteAsync();
+
+  int packet_number = 1;
+  mock_quic_data_.AddWrite(SYNCHRONOUS,
+                           ConstructSettingsPacket(packet_number++));
+  mock_quic_data_.AddWrite(SYNCHRONOUS,
+                           ConstructConnectRequestPacket(packet_number++));
+  mock_quic_data_.AddRead(
+      ASYNC, ConstructServerConnectReplyPacket(
+                 /*packet_number=*/1, !kFin, /*header_length=*/nullptr));
+  mock_quic_data_.AddReadPauseForever();
+  mock_quic_data_.AddWrite(
+      SYNCHRONOUS, ConstructAckAndRstPacket(packet_number++,
+                                            quic::QUIC_STREAM_CANCELLED, 1, 1));
+
+  InitializeSession();
+  InitializeClientSocket();
+
+  ASSERT_FALSE(sock_->IsConnected());
+
+  TestCompletionCallback callback;
+  ASSERT_THAT(sock_->Connect(callback.callback()),
+              test::IsError(ERR_IO_PENDING));
+
+  // This should let Connect run until the ERR_IO_PENDING returned by
+  // OnTunnelHeadersReceived.
+  proxy_delegate_->WaitForOnTunnelHeadersReceivedAsyncCompletion();
+  ASSERT_EQ(proxy_delegate_->on_before_tunnel_request_call_count(), 1u);
+  ASSERT_EQ(proxy_delegate_->on_tunnel_headers_received_call_count(), 1u);
+  ASSERT_FALSE(callback.have_result());
+
+  sock_->Disconnect();
+  proxy_delegate_->ResumeOnTunnelHeadersReceived();
+  base::RunLoop().RunUntilIdle();
+  EXPECT_FALSE(callback.have_result());
+  EXPECT_FALSE(sock_->IsConnected());
+}
+
+TEST_P(QuicProxyClientSocketTest, CloseWhileProxyDelegateHeadersPending) {
+  proxy_delegate_ = std::make_unique<TestProxyDelegate>();
+  proxy_delegate_->MakeOnTunnelHeadersReceivedCompleteAsync();
+
+  int packet_number = 1;
+  mock_quic_data_.AddWrite(SYNCHRONOUS,
+                           ConstructSettingsPacket(packet_number++));
+  mock_quic_data_.AddWrite(SYNCHRONOUS,
+                           ConstructConnectRequestPacket(packet_number++));
+  mock_quic_data_.AddRead(ASYNC, ConstructServerConnectReplyPacket(1, !kFin));
+  mock_quic_data_.AddReadPauseForever();
+
+  InitializeSession();
+  InitializeClientSocket();
+
+  TestCompletionCallback callback;
+  ASSERT_EQ(ERR_IO_PENDING, sock_->Connect(callback.callback()));
+  proxy_delegate_->WaitForOnTunnelHeadersReceivedAsyncCompletion();
+  ASSERT_FALSE(callback.have_result());
+
+  session_->CloseSessionOnError(ERR_CONNECTION_CLOSED,
+                                quic::QUIC_INTERNAL_ERROR,
+                                quic::ConnectionCloseBehavior::SILENT_CLOSE);
+  proxy_delegate_->ResumeOnTunnelHeadersReceived();
+  EXPECT_EQ(ERR_CONNECTION_CLOSED, callback.WaitForResult());
+  EXPECT_FALSE(sock_->IsConnected());
+}
+
+TEST_P(QuicProxyClientSocketTest,
+       ProxyDelegateOnTunnelHeadersReceivedFailsSynchronously) {
+  proxy_delegate_ = std::make_unique<TestProxyDelegate>();
+  proxy_delegate_->MakeOnTunnelHeadersReceivedFail(
+      ERR_TUNNEL_CONNECTION_FAILED);
+
+  int packet_number = 1;
+  mock_quic_data_.AddWrite(SYNCHRONOUS,
+                           ConstructSettingsPacket(packet_number++));
+  mock_quic_data_.AddWrite(SYNCHRONOUS,
+                           ConstructConnectRequestPacket(packet_number++));
+  mock_quic_data_.AddRead(ASYNC, ConstructServerConnectReplyPacket(
+                                     1, !kFin, /*header_length=*/nullptr));
+  mock_quic_data_.AddReadPauseForever();
+  mock_quic_data_.AddWrite(
+      SYNCHRONOUS, ConstructAckAndRstPacket(packet_number++,
+                                            quic::QUIC_STREAM_CANCELLED, 1, 1));
+  InitializeSession();
+  InitializeClientSocket();
+  TestCompletionCallback callback;
+  ASSERT_THAT(sock_->Connect(callback.callback()),
+              test::IsError(ERR_IO_PENDING));
+  EXPECT_EQ(ERR_TUNNEL_CONNECTION_FAILED, callback.WaitForResult());
+  EXPECT_EQ(1u, proxy_delegate_->on_before_tunnel_request_call_count());
+  EXPECT_EQ(1u, proxy_delegate_->on_tunnel_headers_received_call_count());
+  EXPECT_FALSE(sock_->IsConnected());
+}
+
 TEST_P(QuicProxyClientSocketTest, ConnectWithAuthRequested) {
   int packet_number = 1;
   mock_quic_data_.AddWrite(SYNCHRONOUS,

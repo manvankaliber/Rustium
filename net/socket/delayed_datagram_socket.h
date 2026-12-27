@@ -6,9 +6,9 @@
 #define NET_SOCKET_DELAYED_DATAGRAM_SOCKET_H_
 
 #include <cstdint>
+#include <map>
 #include <memory>
 
-#include "base/containers/circular_deque.h"
 #include "base/containers/span.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
@@ -29,12 +29,12 @@
 
 namespace net {
 
+namespace delayed_datagram {
+struct State;
+}
+
 class IOBuffer;
 class IPEndPoint;
-
-namespace delayed_datagram_socket {
-struct Pipeline;
-}  // namespace delayed_datagram_socket
 
 // A DatagramClientSocket wrapper that introduces socket-level network delay.
 // Wraps an existing DatagramClientSocket and adds configurable latency and
@@ -189,135 +189,58 @@ class NET_EXPORT DelayedDatagramSocket : public DatagramClientSocket {
   void UnregisterQuicConnectionClosePayload() override;
 
  private:
-  // Constructed on Write().
-  struct PendingSend {
-    PendingSend();
-    PendingSend(PendingSend&&);
-    PendingSend& operator=(PendingSend&&);
-    ~PendingSend();
-
-    scoped_refptr<IOBuffer> data;
-    int data_len = 0;
+  // Native-only payload attached to a send owned by the Rust scheduler.
+  struct SendMetadata {
     MutableNetworkTrafficAnnotationTag annotation;
-    // Sender-side metadata snapshotted at Write() time so each packet
-    // hits the wire with the state the application had configured when it
-    // issued the write - not whatever state happens to be current when
-    // the delayed wire send fires.
-    //
-    // `dscp`/`ecn` are the *resolved* effective TOS at Write() time (any
-    // NO_CHANGE sentinel is resolved against the running effective state,
-    // so these are concrete values). `apply_tos` is true only once the
-    // application has configured TOS at least once; vanilla packets leave
-    // it false so DrainOneWireSend skips SetTos.
-    bool apply_tos = false;
-    DiffServCodePoint dscp = DSCP_DEFAULT;
-    EcnCodePoint ecn = ECN_DEFAULT;
-    bool msg_confirm = false;
-    SocketTag socket_tag;
+    SocketTag tag;
+    BandwidthThrottle::CancellationHandle throttle_request;
   };
 
+  // Async-connect completion trampoline: records the connected state on an OK
+  // result, then runs the consumer's callback.
   void OnConnectComplete(CompletionOnceCallback callback, int result);
 
-  // ---- Read pipeline ----
-  // Pump the read-ahead loop: while there's room in the receive queue, no
-  // inner read is already in flight, and the download throttle isn't
-  // queueing a previous packet, issue inner Reads and process their
-  // results inline. Loops so that a burst of synchronous inner Reads
-  // doesn't recursively grow the stack.
   void EnsureInnerReadInFlight() VALID_CONTEXT_REQUIRED(sequence_checker_);
-  // Async-completion entry for an inner Read. Processes the result and
-  // re-enters the pump.
   void OnInnerReadComplete(int result);
   void ProcessInnerReadResult(int result)
       VALID_CONTEXT_REQUIRED(sequence_checker_);
   void OnDownloadThrottleGranted();
-  void ArmDeliverTimer(int64_t delay_us);
   void TryDeliverNextPacket();
-  void OnDeliverTimer();
-  // WeakPtr-bound trampoline that holds the caller's IOBuffer ref until
-  // the callback fires (matching the Socket contract) and self-cancels
-  // after Close()/dtor.
+  void StartDeliveryTimer(int64_t delay_us)
+      VALID_CONTEXT_REQUIRED(sequence_checker_);
+  // Keep the caller's IOBuffer alive until the weak callback runs or is
+  // dropped.
   void DispatchPendingCompletion(scoped_refptr<IOBuffer> keep_alive,
                                  CompletionOnceCallback callback,
                                  int result);
-  // Delivers or drops the front datagram, then resumes read-ahead.
   int CopyFrontPacketInto(IOBuffer* dest_buffer, int dest_len)
       VALID_CONTEXT_REQUIRED(sequence_checker_);
 
-  // ---- Write pipeline ----
   void ScheduleNextWireSend() VALID_CONTEXT_REQUIRED(sequence_checker_);
-  // Marks the next queued datagram granted and schedules its wire send.
-  void OnUploadThrottleGranted();
-  void OnSendTimer();
-  void DrainOneWireSend() VALID_CONTEXT_REQUIRED(sequence_checker_);
+  void OnUploadThrottleGranted(size_t id);
+  void DrainOneWireSend();
   void OnInnerWireSendComplete(int result);
 
   const std::unique_ptr<DatagramClientSocket> wrapped_socket_;
-  // Shared bandwidth throttles, one per direction. Non-null iff the
-  // corresponding throughput is finite (CHECKed in the constructor),
-  // and may be shared with sibling DelayedStreamSocket /
-  // DelayedDatagramSocket instances to coordinate one simulated link.
   const scoped_refptr<BandwidthThrottle> download_throttle_;
   const scoped_refptr<BandwidthThrottle> upload_throttle_;
-
-  rust::Box<delayed_datagram_socket::Pipeline> pipeline_
-      GUARDED_BY_CONTEXT(sequence_checker_);
   const scoped_refptr<IOBuffer> inner_read_buffer_;
+  rust::Box<delayed_datagram::State> state_
+      GUARDED_BY_CONTEXT(sequence_checker_);
 
-  // Pending Read state. `pending_read_buffer_` holds the caller's IOBuffer
-  // for the duration of ERR_IO_PENDING, satisfying the Socket buffer-
-  // reference contract.
   scoped_refptr<IOBuffer> pending_read_buffer_
       GUARDED_BY_CONTEXT(sequence_checker_);
   int pending_read_buffer_len_ GUARDED_BY_CONTEXT(sequence_checker_) = 0;
   CompletionOnceCallback pending_read_callback_
       GUARDED_BY_CONTEXT(sequence_checker_);
   base::OneShotTimer deliver_timer_ GUARDED_BY_CONTEXT(sequence_checker_);
-
-  // In-flight `download_throttle_->RequestBytes()` request. Held so that
-  // Close()/dtor cancels the request and releases its tokens back to
-  // sibling sockets sharing the link, instead of leaving the throttle to
-  // charge the tokens for a packet we will never deliver.
   BandwidthThrottle::CancellationHandle download_throttle_request_
       GUARDED_BY_CONTEXT(sequence_checker_);
-  // Per-socket sender-side state the application can set at any time. Each
-  // Write() snapshots these into PendingSend so the eventual wire send uses
-  // whatever was configured at the call site, not whatever state is current
-  // when the delayed wire send fires.
-  //
-  // TOS is tracked as a resolved *effective* value: SetTos(dscp, ecn) with a
-  // NO_CHANGE sentinel leaves the corresponding effective component
-  // unchanged, so a partial sentinel (e.g. SetTos(DSCP_NO_CHANGE, ecn)) is
-  // resolved against the running effective state rather than against
-  // whatever the inner socket happens to have at drain time.
-  // `tos_configured_` stays false until the app configures TOS at least
-  // once, so vanilla packets skip SetTos.
-  bool tos_configured_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
-  DiffServCodePoint effective_dscp_ GUARDED_BY_CONTEXT(sequence_checker_) =
-      DSCP_DEFAULT;
-  EcnCodePoint effective_ecn_ GUARDED_BY_CONTEXT(sequence_checker_) =
-      ECN_DEFAULT;
-  bool current_msg_confirm_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
-  SocketTag current_socket_tag_ GUARDED_BY_CONTEXT(sequence_checker_);
 
-  // Native payloads and metadata for Rust's scheduled datagrams, in FIFO order.
-  base::circular_deque<PendingSend> send_queue_
+  SocketTag current_socket_tag_ GUARDED_BY_CONTEXT(sequence_checker_);
+  std::map<size_t, SendMetadata> send_metadata_
       GUARDED_BY_CONTEXT(sequence_checker_);
   base::OneShotTimer send_timer_ GUARDED_BY_CONTEXT(sequence_checker_);
-
-  // In-flight `upload_throttle_->RequestBytes()` requests, FIFO-ordered to
-  // match `send_queue_`'s front-to-back order. We issue one request per
-  // Write() at submission time so all queued packets compete for the
-  // shared link's tokens in parallel - the throttle's internal FIFO
-  // serializes admissions at the link rate, modelling the bottleneck.
-  // Issuing serially (one at a time, waiting for each inner Write to
-  // finish) would incorrectly add a full half-RTT between every
-  // consecutive write. Holding the handles keeps the requests alive
-  // until they're admitted; dropping a handle cancels its request, so on
-  // Close we destroy the whole deque to release outstanding tokens back
-  // to sibling sockets on the same throttle.
-  base::circular_deque<BandwidthThrottle::CancellationHandle>
-      pending_upload_throttle_requests_ GUARDED_BY_CONTEXT(sequence_checker_);
 
   // Emulates ReadMultiple() by delegating to Read(); see crbug.com/515333601.
   ReadMultipleEmulator read_multiple_emulator_

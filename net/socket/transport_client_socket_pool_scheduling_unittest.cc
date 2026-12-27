@@ -12,6 +12,7 @@
 #include "net/base/net_errors.h"
 #include "net/socket/transport_client_socket_pool_scheduling_ffi.h"
 #include "net/socket/transport_client_socket_pool_scheduling_original.h"
+#include "net/socket/transport_pool.rs.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace net {
@@ -175,6 +176,35 @@ TEST(TransportSchedulingPolicyTest, DifferentialPreconnectRequestResults) {
   }
 }
 
+TEST(TransportSchedulingPolicyTest, BatchAgainstFrozenRequestLoop) {
+  // Every three-attempt sequence. The group may start partially occupied.
+  constexpr int kResults[] = {OK, ERR_IO_PENDING, ERR_CONNECTION_FAILED,
+                              ERR_PRECONNECT_MAX_SOCKET_LIMIT, 1};
+  for (int first : kResults) {
+    for (int second : kResults) {
+      for (int third : kResults) {
+        for (size_t occupied = 0; occupied <= 3; ++occupied) {
+          std::vector<int> results{first, second, third};
+          results.resize(3 - occupied);
+          const auto expected = transport_oracle::RequestSockets(3, results);
+          auto batch = transport_pool::start_batch(5, 3);
+          for (int result : results) {
+            ASSERT_TRUE(batch.needs_attempt(occupied + batch.attempts));
+            if (!batch.record(result)) {
+              break;
+            }
+          }
+          const auto actual = batch.finish();
+          EXPECT_EQ(batch.attempts, expected.attempted);
+          EXPECT_EQ(actual.log_result, expected.log_result);
+          EXPECT_EQ(actual.return_result, expected.return_result);
+          EXPECT_EQ(actual.barrier_fill_count, expected.barrier_fill_count);
+        }
+      }
+    }
+  }
+}
+
 using CompletionAction = PreconnectCompletionAction;
 
 struct PreconnectObservations {
@@ -218,6 +248,18 @@ TEST(TransportSchedulingPolicyTest, DifferentialPreconnectCompletion) {
               group_exists, idle_socket_count, init_result, false, {}};
           const bool success =
               transport_oracle::OnPreconnectComplete(true, results, original);
+          using transport_pool::Propagation;
+          auto decision = transport_pool::propagate_results(
+              true, rust::Slice<const int32_t>(results));
+          if (decision == Propagation::CheckGroup) {
+            decision = transport_pool::inspect_group(
+                group_exists ? idle_socket_count : 0);
+          }
+          if (decision == Propagation::Acquire) {
+            decision = transport_pool::acquired(init_result);
+          }
+          EXPECT_EQ(decision,
+                    success ? Propagation::Succeed : Propagation::Fail);
           auto action = PreconnectCompletionStep(
               CompletionAction::kCheckPropagationEnabled, true);
           ASSERT_EQ(action, CompletionAction::kCombineResults);

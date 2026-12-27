@@ -8,104 +8,47 @@
 #include <cstdint>
 
 #include "base/check.h"
+#include "net/quic/quic_stream_state.rs.h"
 
 namespace net {
 
-WebTransportSendStatsTracker::WebTransportSendStatsTracker() = default;
+WebTransportSendStatsTracker::WebTransportSendStatsTracker()
+    : state_(quic_stream_state::new_send_stats()) {}
 WebTransportSendStatsTracker::~WebTransportSendStatsTracker() = default;
 
 void WebTransportSendStatsTracker::RegisterStream(
-    quic::QuicStreamId stream_id,
+    quic::QuicStreamId id,
     quic::QuicStreamOffset application_data_offset) {
-  const bool inserted =
-      streams_.try_emplace(stream_id, application_data_offset).second;
-  CHECK(inserted);
+  CHECK(state_->add_stream(id, application_data_offset));
 }
 
-void WebTransportSendStatsTracker::RecordSent(quic::QuicStreamId stream_id,
+void WebTransportSendStatsTracker::RecordSent(quic::QuicStreamId id,
                                               quic::QuicStreamOffset offset,
-                                              quic::QuicByteCount data_length) {
-  if (data_length == 0) {
-    return;
-  }
-
-  const auto stream_it = streams_.find(stream_id);
-  if (stream_it == streams_.end()) {
-    return;
-  }
-
-  StreamState& state = stream_it->second;
-  const quic::QuicStreamOffset end = offset + data_length;
-  state.sent_end_offset = std::max(state.sent_end_offset, end);
+                                              quic::QuicByteCount length) {
+  state_->sent(id, offset, length);
 }
 
 void WebTransportSendStatsTracker::RecordAcknowledged(
-    quic::QuicStreamId stream_id,
+    quic::QuicStreamId id,
     quic::QuicStreamOffset offset,
-    quic::QuicByteCount data_length) {
-  if (data_length == 0) {
-    return;
-  }
-
-  const auto stream_it = streams_.find(stream_id);
-  if (stream_it == streams_.end()) {
-    return;
-  }
-
-  StreamState& state = stream_it->second;
-  const quic::QuicStreamOffset end = offset + data_length;
-  if (end <= state.acknowledged_prefix_end) {
-    return;
-  }
-  state.out_of_order_acknowledged.Add(
-      std::max(offset, state.acknowledged_prefix_end), end);
-
-  const auto acknowledged =
-      state.out_of_order_acknowledged.Find(state.acknowledged_prefix_end);
-  if (acknowledged == state.out_of_order_acknowledged.end()) {
-    return;
-  }
-
-  state.acknowledged_prefix_end = acknowledged->max();
-  // Retain only ranges beyond the contiguous prefix, bounding memory to
-  // unresolved out-of-order acknowledgements.
-  state.out_of_order_acknowledged.TrimLessThan(state.acknowledged_prefix_end);
+    quic::QuicByteCount length) {
+  state_->acknowledged(id, offset, length);
 }
 
-void WebTransportSendStatsTracker::UnregisterStream(
-    quic::QuicStreamId stream_id) {
-  streams_.erase(stream_id);
+void WebTransportSendStatsTracker::UnregisterStream(quic::QuicStreamId id) {
+  state_->remove(id);
 }
 
 std::optional<WebTransportSendStreamStats>
-WebTransportSendStatsTracker::GetStats(quic::QuicStreamId stream_id) const {
-  const auto stream_it = streams_.find(stream_id);
-  if (stream_it == streams_.end()) {
+WebTransportSendStatsTracker::GetStats(quic::QuicStreamId id) const {
+  const auto stats = state_->get_stats(id);
+  if (!stats.found) {
     return std::nullopt;
   }
-
-  const StreamState& state = stream_it->second;
-  const uint64_t bytes_sent =
-      state.sent_end_offset < state.application_data_offset
-          ? 0
-          : state.sent_end_offset - state.application_data_offset;
-  const uint64_t bytes_acknowledged =
-      std::min(bytes_sent,
-               state.acknowledged_prefix_end - state.application_data_offset);
-
   return WebTransportSendStreamStats{
-      .bytes_sent = bytes_sent,
-      .bytes_acknowledged = bytes_acknowledged,
+      .bytes_sent = stats.sent,
+      .bytes_acknowledged = stats.acknowledged,
   };
 }
-
-WebTransportSendStatsTracker::StreamState::StreamState(
-    quic::QuicStreamOffset application_data_offset)
-    : application_data_offset(application_data_offset),
-      acknowledged_prefix_end(application_data_offset) {}
-WebTransportSendStatsTracker::StreamState::StreamState(StreamState&&) = default;
-WebTransportSendStatsTracker::StreamState&
-WebTransportSendStatsTracker::StreamState::operator=(StreamState&&) = default;
-WebTransportSendStatsTracker::StreamState::~StreamState() = default;
 
 }  // namespace net

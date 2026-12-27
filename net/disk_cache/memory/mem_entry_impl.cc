@@ -9,6 +9,8 @@
 #include <utility>
 
 #include "base/check_op.h"
+#include "base/compiler_specific.h"
+#include "base/containers/span_rust.h"
 #include "base/format_macros.h"
 #include "base/functional/bind.h"
 #include "base/numerics/safe_math.h"
@@ -18,6 +20,7 @@
 #include "net/base/interval.h"
 #include "net/base/io_buffer.h"
 #include "net/base/net_errors.h"
+#include "net/disk_cache/cache_backend_memory.rs.h"
 #include "net/disk_cache/memory/mem_backend_impl.h"
 #include "net/disk_cache/net_log_parameters.h"
 #include "net/log/net_log_event_type.h"
@@ -117,10 +120,8 @@ bool MemEntryImpl::InUse() const {
 }
 
 int MemEntryImpl::GetStorageSize() const {
-  int storage_size = static_cast<int32_t>(key_.size());
-  for (const auto& i : data_)
-    storage_size += i.size();
-  return storage_size;
+  return static_cast<int32_t>(key_.size() +
+                              static_cast<uint32_t>(streams_->total_bytes()));
 }
 
 void MemEntryImpl::UpdateStateOnUse() {
@@ -173,7 +174,7 @@ Time MemEntryImpl::GetLastUsed() const {
 int64_t MemEntryImpl::GetDataSize(int index) const {
   if (index < 0 || index >= kNumStreams)
     return 0;
-  return data_[index].size();
+  return streams_->bytes(index);
 }
 
 int MemEntryImpl::ReadData(int index,
@@ -359,11 +360,12 @@ MemEntryImpl::MemEntryImpl(base::WeakPtr<MemBackendImpl> backend,
                            MemEntryImpl* parent,
                            net::NetLog* net_log)
     : key_(key),
+      streams_(memory_entry::new_streams()),
       child_id_(child_id),
       parent_(parent),
       last_used_(MemBackendImpl::Now(backend)),
       backend_(backend) {
-  backend_->OnEntryInserted(this);
+  index_id_ = backend_->OnEntryInserted(this);
   net_log_ = net::NetLogWithSource::Make(
       net_log, net::NetLogSourceType::MEMORY_CACHE_ENTRY);
   net_log_.BeginEvent(net::NetLogEventType::DISK_CACHE_MEM_ENTRY_IMPL,
@@ -396,105 +398,48 @@ int MemEntryImpl::InternalReadData(int index, int offset, IOBuffer* buf,
                                    int buf_len) {
   DCHECK(type() == EntryType::kParent || index == kSparseData);
 
-  if (index < 0 || index >= kNumStreams || offset < 0 || buf_len < 0) {
-    return net::ERR_INVALID_ARGUMENT;
+  const int count = streams_->read_len(index, offset, buf_len);
+  if (count <= 0) {
+    return count;
   }
-
-  int entry_size = data_[index].size();
-  if (offset >= entry_size || !buf_len) {
-    return 0;
-  }
-  unsigned u_offset = static_cast<unsigned>(offset);
-
-  int end_offset;
-  if (!base::CheckAdd(offset, buf_len).AssignIfValid(&end_offset) ||
-      end_offset > entry_size)
-    buf_len = entry_size - offset;
 
   UpdateStateOnUse();
+  const auto available = streams_->read_bytes(index, offset, count);
+  // SAFETY: Rust returns a borrowed slice of count initialized bytes, and
+  // there are no callbacks or mutations before this copy.
   buf->span().copy_prefix_from(
-      base::as_byte_span(data_[index])
-          .subspan(u_offset, base::checked_cast<size_t>(buf_len)));
-  return buf_len;
+      UNSAFE_BUFFERS(base::span(available.data(), available.size())));
+  return count;
 }
 
 int MemEntryImpl::InternalWriteData(int index, int offset, IOBuffer* buf,
                                     int buf_len, bool truncate) {
   DCHECK(type() == EntryType::kParent || index == kSparseData);
-  if (!backend_)
+  if (!backend_) {
     return net::ERR_INSUFFICIENT_RESOURCES;
-
-  if (index < 0 || index >= kNumStreams)
-    return net::ERR_INVALID_ARGUMENT;
-
-  if (offset < 0 || buf_len < 0)
-    return net::ERR_INVALID_ARGUMENT;
-
-  if (!buf && buf_len != 0) {
-    return net::ERR_INVALID_ARGUMENT;
   }
 
-  unsigned u_offset = static_cast<unsigned>(offset);
-  unsigned u_buf_len = static_cast<unsigned>(buf_len);
-
-  const int max_file_size = backend_->MaxFileSize();
-
-  int end_offset;
-  if (offset > max_file_size || buf_len > max_file_size ||
-      !base::CheckAdd(offset, buf_len).AssignIfValid(&end_offset) ||
-      end_offset > max_file_size) {
-    return net::ERR_FAILED;
+  const int valid = memory_entry::validate_write(
+      index, offset, buf_len, backend_->MaxFileSize(), buf != nullptr);
+  if (valid < 0) {
+    return valid;
   }
 
-  // Trim to the portion of the buffer we're actually asked to work on.
-  // We need to be careful here since `buf` may be null if the length is 0;
-  // this may still affect the file if it gets truncated or extended.
-  base::span<uint8_t> to_write;
+  base::span<const uint8_t> source;
   if (buf) {
-    to_write = buf->first(u_buf_len);
+    source = buf->first(buf_len);
   }
-
-  std::vector<char>& data = data_[index];
-  const int old_data_size = base::checked_cast<int>(data.size());
-
-  // Overwrite any data that fits inside the existing file.
-  if (u_offset < data.size() && !to_write.empty()) {
-    auto overwrite_chunk =
-        to_write.first(std::min(data.size() - u_offset, to_write.size()));
-    base::as_writable_byte_span(data).subspan(u_offset).copy_prefix_from(
-        overwrite_chunk);
-  }
-
-  const int delta = end_offset - old_data_size;
-  if (truncate && delta < 0) {
-    // We permit reducing the size even if the storage size has been exceeded,
-    // since it can only improve the situation. See https://crbug.com/331839344.
+  const auto input = base::SpanToRustSlice(source);
+  const int delta = streams_->overwrite(index, offset, input, truncate);
+  if (delta != 0) {
     backend_->ModifyStorageSize(delta);
-    data.resize(end_offset);
-  } else if (delta > 0) {
-    backend_->ModifyStorageSize(delta);
-    if (backend_->HasExceededStorageSize()) {
+    if (delta > 0 && backend_->HasExceededStorageSize()) {
       backend_->ModifyStorageSize(-delta);
       return net::ERR_INSUFFICIENT_RESOURCES;
     }
-
-    // Zero fill any hole.
-    int current_size = old_data_size;
-    if (current_size < offset) {
-      data.resize(offset);
-      current_size = offset;
-    }
-    // Append any data after the old end of the file.
-    if (end_offset > current_size) {
-      auto append_chunk =
-          to_write.subspan(base::checked_cast<size_t>(current_size - offset));
-
-      data.insert(data.end(), append_chunk.begin(), append_chunk.end());
-    }
+    streams_->resize_after_overwrite(index, offset, input);
   }
-
   UpdateStateOnUse();
-
   return buf_len;
 }
 
@@ -702,8 +647,7 @@ net::Interval<uint64_t> MemEntryImpl::ChildInterval(
 
 void MemEntryImpl::Compact() {
   // Stream 0 should already be fine since it's written out in a single WriteData().
-  data_[1].shrink_to_fit();
-  data_[2].shrink_to_fit();
+  streams_->compact_body();
 }
 
 }  // namespace disk_cache

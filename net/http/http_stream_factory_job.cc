@@ -37,6 +37,7 @@
 #include "net/http/http_network_session.h"
 #include "net/http/http_server_properties.h"
 #include "net/http/http_stream_factory.h"
+#include "net/http/http_stream_factory_race.rs.h"
 #include "net/http/proxy_fallback.h"
 #include "net/log/net_log.h"
 #include "net/log/net_log_event_type.h"
@@ -559,80 +560,69 @@ void HttpStreamFactory::Job::OnIOComplete(int result) {
 void HttpStreamFactory::Job::RunLoop(int result) {
   result = DoLoop(result);
 
-  if (result == ERR_IO_PENDING) {
+  using stream_factory::JobCompletion;
+  const auto completion = stream_factory::job_completion(
+      result, is_preconnect(), IsCertificateError(result), is_websocket_,
+      result == OK && !is_preconnect() && !is_websocket_ &&
+          stream_type_ == HttpStreamRequest::BIDIRECTIONAL_STREAM,
+      !!bidirectional_stream_impl_);
+  if (completion == JobCompletion::Pending) {
     return;
   }
 
-  // Stop watching for new SpdySessions, to avoid receiving a new SPDY session
-  // while doing anything other than waiting to establish a connection.
+  // Stop watching for SPDY sessions before any completion is delivered.
   spdy_session_request_.reset();
-
-  // Record histograms which are required for the end of session creation.
   RecordCompletionHistograms(result);
 
-  using factory_job_policy::Completion;
-  const bool preconnect = is_preconnect();
-  switch (factory_job_policy::completion(
-      preconnect, !preconnect && IsCertificateError(result),
-      result == ERR_SSL_CLIENT_AUTH_CERT_NEEDED, result == OK, is_websocket_,
-      stream_type_ == HttpStreamRequest::BIDIRECTIONAL_STREAM,
-      bidirectional_stream_impl_ != nullptr)) {
-    case Completion::Preconnect:
-      TaskRunner(priority_)->PostTask(
-          FROM_HERE, base::BindOnce(&Job::OnPreconnectsComplete,
-                                    ptr_factory_.GetWeakPtr(), result));
-      return;
-    case Completion::CertificateError: {
+  auto weak_this = ptr_factory_.GetWeakPtr();
+  base::OnceClosure callback;
+  switch (completion) {
+    case JobCompletion::Pending:
+      NOTREACHED();
+    case JobCompletion::Preconnect:
+      callback = base::BindOnce(&Job::OnPreconnectsComplete, weak_this, result);
+      break;
+    case JobCompletion::Certificate: {
       SSLInfo ssl_info;
       GetSSLInfo(&ssl_info);
       next_state_ = STATE_WAITING_USER_ACTION;
-      TaskRunner(priority_)->PostTask(
-          FROM_HERE,
-          base::BindOnce(&Job::OnCertificateErrorCallback,
-                         ptr_factory_.GetWeakPtr(), result, ssl_info));
-      return;
+      callback = base::BindOnce(&Job::OnCertificateErrorCallback, weak_this,
+                                result, ssl_info);
+      break;
     }
-    case Completion::ClientAuth:
-      TaskRunner(priority_)->PostTask(
-          FROM_HERE,
-          base::BindOnce(
-              &Job::OnNeedsClientAuthCallback, ptr_factory_.GetWeakPtr(),
-              base::RetainedRef(connection_->ssl_cert_request_info())));
-      return;
-    case Completion::WebSocket:
+    case JobCompletion::ClientAuth:
+      callback = base::BindOnce(
+          &Job::OnNeedsClientAuthCallback, weak_this,
+          base::RetainedRef(connection_->ssl_cert_request_info()));
+      break;
+    case JobCompletion::Failed:
+      callback =
+          base::BindOnce(&Job::OnStreamFailedCallback, weak_this, result);
+      break;
+    case JobCompletion::MissingBidirectional:
+      next_state_ = STATE_DONE;
+      callback =
+          base::BindOnce(&Job::OnStreamFailedCallback, weak_this, ERR_FAILED);
+      break;
+    case JobCompletion::WebSocket:
       next_state_ = STATE_DONE;
       DCHECK(websocket_stream_);
-      TaskRunner(priority_)->PostTask(
-          FROM_HERE,
-          base::BindOnce(&Job::OnWebSocketHandshakeStreamReadyCallback,
-                         ptr_factory_.GetWeakPtr()));
-      return;
-    case Completion::Bidirectional:
+      callback = base::BindOnce(&Job::OnWebSocketHandshakeStreamReadyCallback,
+                                weak_this);
+      break;
+    case JobCompletion::Bidirectional:
       next_state_ = STATE_DONE;
-      TaskRunner(priority_)->PostTask(
-          FROM_HERE,
-          base::BindOnce(&Job::OnBidirectionalStreamImplReadyCallback,
-                         ptr_factory_.GetWeakPtr()));
-      return;
-    case Completion::MissingBidirectional:
+      callback = base::BindOnce(&Job::OnBidirectionalStreamImplReadyCallback,
+                                weak_this);
+      break;
+    case JobCompletion::Stream:
       next_state_ = STATE_DONE;
-      result = ERR_FAILED;
-      [[fallthrough]];
-    case Completion::Failed:
-      TaskRunner(priority_)->PostTask(
-          FROM_HERE, base::BindOnce(&Job::OnStreamFailedCallback,
-                                    ptr_factory_.GetWeakPtr(), result));
-      return;
-    case Completion::Http:
-      next_state_ = STATE_DONE;
-      DCHECK(stream_.get());
-      TaskRunner(priority_)->PostTask(
-          FROM_HERE,
-          base::BindOnce(&Job::OnStreamReadyCallback, ptr_factory_.GetWeakPtr(),
-                         base::TimeTicks::Now()));
-      return;
+      DCHECK(stream_);
+      callback = base::BindOnce(&Job::OnStreamReadyCallback, weak_this,
+                                base::TimeTicks::Now());
+      break;
   }
-  NOTREACHED();
+  TaskRunner(priority_)->PostTask(FROM_HERE, std::move(callback));
 }
 
 int HttpStreamFactory::Job::DoLoop(int result) {

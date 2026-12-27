@@ -1178,6 +1178,20 @@ TEST_P(WebSocketTransportClientSocketPoolTest,
   EXPECT_EQ(kMaxSockets + 2, GetOrderOfRequest(kMaxSockets + 2));
 }
 
+// A flushed callback is posted, so cancellation before the task runs must
+// suppress only that callback while other flushed requests still complete.
+TEST_P(WebSocketTransportClientSocketPoolTest,
+       CancelOnePostedFlushCallbackLeavesOtherCallbackIntact) {
+  ASSERT_THAT(StartRequest(kDefaultPriority), IsError(ERR_IO_PENDING));
+  ASSERT_THAT(StartRequest(kDefaultPriority), IsError(ERR_IO_PENDING));
+  pool_.FlushWithError(ERR_FAILED, "test flush");
+  request(0)->handle()->Reset();
+  RunUntilIdle();
+  EXPECT_FALSE(request(0)->have_result());
+  ASSERT_TRUE(request(1)->have_result());
+  EXPECT_THAT(request(1)->WaitForResult(), IsError(ERR_FAILED));
+}
+
 TEST_P(WebSocketTransportClientSocketPoolTest,
        AfterFlushWithErrorCanMakeNewConnections) {
   for (int i = 0; i < kMaxSockets + 1; ++i) {

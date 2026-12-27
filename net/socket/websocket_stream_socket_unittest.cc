@@ -131,5 +131,49 @@ TEST_P(WebSocketStreamSocketTest, TwoSockets) {
   EXPECT_FALSE(lock_manager_.IsEmpty());
 }
 
+TEST_P(WebSocketStreamSocketTest, DisconnectWhileQueuedThenReconnect) {
+  auto holder = CreateSocket(MockConnect(SYNCHRONOUS, OK));
+  base::test::TestFuture<int> first;
+  ASSERT_THAT(holder->Connect(first.GetCallback()), test::IsOk());
+  base::test::TestFuture<int> duplicate;
+  EXPECT_THAT(holder->Connect(duplicate.GetCallback()), test::IsOk());
+  auto waiter = CreateSocket(MockConnect(io_mode(), connect_result()));
+  base::test::TestFuture<int> cancelled;
+  ASSERT_THAT(waiter->Connect(cancelled.GetCallback()),
+              test::IsError(ERR_IO_PENDING));
+  waiter->Disconnect();
+  waiter->Disconnect();
+  holder->Disconnect();
+  FastForwardBy(base::Minutes(1));
+  EXPECT_TRUE(lock_manager_.IsEmpty());
+  EXPECT_FALSE(waiter->IsConnected());
+  EXPECT_FALSE(cancelled.IsReady());
+  EXPECT_FALSE(duplicate.IsReady());
+
+  base::test::TestFuture<int> retry;
+  int result = waiter->Connect(retry.GetCallback());
+  if (result == ERR_IO_PENDING) {
+    result = retry.Get();
+  }
+  EXPECT_THAT(result, test::IsError(connect_result()));
+  EXPECT_FALSE(cancelled.IsReady());
+}
+
+TEST_P(WebSocketStreamSocketTest, DestroyedManagerPreventsConnect) {
+  auto manager = std::make_unique<WebSocketEndpointLockManager>();
+  SequencedSocketData data;
+  data.set_connect_data(MockConnect(SYNCHRONOUS, OK));
+  auto tcp_socket = std::make_unique<MockTCPClientSocket>(
+      AddressList(kLocalhost), /*net_log=*/nullptr, &data);
+  WebSocketStreamSocket socket(*manager, kLocalhost, std::move(tcp_socket),
+                               NetworkAnonymizationKey());
+  manager.reset();
+  base::test::TestFuture<int> callback;
+  EXPECT_THAT(socket.Connect(callback.GetCallback()),
+              test::IsError(ERR_ABORTED));
+  EXPECT_FALSE(socket.IsConnected());
+  EXPECT_FALSE(callback.IsReady());
+}
+
 }  // namespace
 }  // namespace net

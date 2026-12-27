@@ -25,6 +25,7 @@
 #include "net/dns/public/resolve_error_info.h"
 #include "net/http/alternative_service.h"
 #include "net/http/http_network_session.h"
+#include "net/http/http_pool_jobs.rs.h"
 #include "net/http/http_stream_key.h"
 #include "net/http/http_stream_pool.h"
 #include "net/http/http_stream_pool_group.h"
@@ -90,8 +91,9 @@ HttpStreamPool::JobController::CalculateAlternative(
     bool enable_alternative_services) {
   const NextProto protocol = request_info.alternative_service_info.protocol();
 
-  if (!enable_alternative_services || protocol == NextProto::kProtoUnknown ||
-      !request_info.allowed_alpns.Has(protocol)) {
+  if (!stream_pool::try_alternative(
+          enable_alternative_services, static_cast<uint8_t>(protocol),
+          request_info.allowed_alpns.ToEnumBitmask())) {
     return std::nullopt;
   }
 
@@ -169,7 +171,8 @@ HttpStreamPool::JobController::JobController(
                                         enable_alternative_services_)),
       net_log_(request_info.factory_job_controller_net_log),
       flow_(NetLogWithSourceToFlow(net_log_)),
-      created_time_(base::TimeTicks::Now()) {
+      created_time_(base::TimeTicks::Now()),
+      race_(stream_pool::new_race()) {
   TRACE_EVENT("net.stream", "JobController::JobController", flow_,
               "destination", request_info.destination.Serialize());
   net_log_.BeginEvent(
@@ -231,8 +234,9 @@ void HttpStreamPool::JobController::HandleStreamRequest(
     TRACE_EVENT("net.stream", "JobController::CreateStreamFromExistingSession",
                 "negotiated_protocol", pending_stream_->negotiated_protocol);
 
-    if (pending_stream_->negotiated_protocol != NextProto::kProtoQUIC &&
-        origin_quic_version_.IsKnown()) {
+    if (stream_pool::needs_quic_preconnect(
+            static_cast<uint8_t>(pending_stream_->negotiated_protocol),
+            origin_quic_version_.IsKnown())) {
       StartAltSvcQuicPreconnect();
     }
     CHECK(!stream_ready_time_.has_value());
@@ -245,14 +249,10 @@ void HttpStreamPool::JobController::HandleStreamRequest(
     return;
   }
 
-  if (!MaybeStartAlternativeJob()) {
-    alternative_job_result_ = OK;
-  }
-
-  const bool alternative_job_succeeded = alternative_job_ &&
-                                         alternative_job_result_.has_value() &&
-                                         *alternative_job_result_ == OK;
-  if (!alternative_job_succeeded) {
+  // Start may report completion synchronously. Finish that call before
+  // borrowing the race state to determine whether the origin is needed.
+  const bool alternative_started = MaybeStartAlternativeJob();
+  if (race_->launch_origin(alternative_started)) {
     origin_job_ =
         pool_->GetOrCreateGroup(origin_stream_key_)
             .CreateJob(this, origin_quic_version_, NextProto::kProtoUnknown,
@@ -300,9 +300,9 @@ int HttpStreamPool::JobController::Preconnect(
   }
 
   Group& group = pool_->GetOrCreateGroup(origin_stream_key_);
-  const size_t active_stream_count =
-      group.HandedOutStreamSocketCount() + group.IdleStreamSocketCount();
-  if (active_stream_count >= num_streams) {
+  if (stream_pool::preconnect_need(num_streams,
+                                   group.HandedOutStreamSocketCount(),
+                                   group.IdleStreamSocketCount()) == 0) {
     return OK;
   }
 
@@ -369,11 +369,7 @@ void HttpStreamPool::JobController::OnStreamReady(
     std::optional<SessionSource> session_source) {
   TRACE_EVENT("net.stream", "JobController::OnStreamReady", flow_);
 
-  SetJobResult(job, OK);
-
-  // If there's already a `pending_stream_` or the callback has already been
-  // invoked, nothing more to do.
-  if (pending_stream_) {
+  if (!ReportResult(job, OK)) {
     return;
   }
 
@@ -400,8 +396,7 @@ void HttpStreamPool::JobController::OnStreamFailed(
               status);
 
   stream_request_->AddConnectionAttempts(job->connection_attempts());
-  SetJobResult(job, status);
-  if (AllJobsFinished()) {
+  if (ReportResult(job, status)) {
     // Use PostTask to align the behavior with HttpStreamFactory::Job, see
     // https://crrev.com/2827533002.
     // TODO(crbug.com/346835898): Avoid using PostTask here if possible.
@@ -717,14 +712,10 @@ void HttpStreamPool::JobController::ResetJobAndInvokePreconnectCallback(
   }
 }
 
-void HttpStreamPool::JobController::SetJobResult(Job* job, int status) {
-  if (origin_job_.get() == job) {
-    origin_job_result_ = status;
-  } else if (alternative_job_.get() == job) {
-    alternative_job_result_ = status;
-  } else {
-    NOTREACHED();
-  }
+bool HttpStreamPool::JobController::ReportResult(Job* job, int status) {
+  const bool origin = origin_job_.get() == job;
+  CHECK(origin || alternative_job_.get() == job);
+  return race_->report(origin, status, pending_stream_.has_value());
 }
 
 void HttpStreamPool::JobController::CancelOtherJob(Job* job) {
@@ -737,23 +728,8 @@ void HttpStreamPool::JobController::CancelOtherJob(Job* job) {
   }
 }
 
-bool HttpStreamPool::JobController::AllJobsFinished() {
-  return origin_job_result_.has_value() && alternative_job_result_.has_value();
-}
-
 void HttpStreamPool::JobController::MaybeMarkAlternativeServiceBroken() {
-  // If alternative job succeeds or not completed, no brokenness to report.
-  if (!alternative_job_result_.has_value() || *alternative_job_result_ == OK) {
-    return;
-  }
-
-  // No brokenness to report if the origin job fails.
-  if (origin_job_result_.has_value() && *origin_job_result_ != OK) {
-    return;
-  }
-
-  // Only mark broken if the error is actually a protocol failure.
-  if (!IsQuicErrorBrokenable(*alternative_job_result_)) {
+  if (!race_->mark_alternative_broken()) {
     return;
   }
 

@@ -15,6 +15,7 @@
 #include "base/task/thread_pool.h"
 #include "base/timer/timer.h"
 #include "net/base/backoff_entry.h"
+#include "net/dns/dns_network_config.rs.h"
 
 namespace net {
 
@@ -47,7 +48,7 @@ void SerialWorker::WorkItem::FollowupWork(base::OnceClosure closure) {
 
 SerialWorker::SerialWorker(int max_number_of_retries,
                            const net::BackoffEntry::Policy* backoff_policy)
-    : max_number_of_retries_(max_number_of_retries),
+    : state_(dns_config_publish::new_worker(max_number_of_retries)),
       backoff_entry_(backoff_policy ? backoff_policy : &kDefaultBackoffPolicy) {
 }
 
@@ -63,89 +64,66 @@ void SerialWorker::WorkNow() {
 
 void SerialWorker::WorkNowInternal() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  switch (state_) {
-    case State::kIdle:
-      // We are posting weak pointer to OnWorkJobFinished to avoid a leak when
-      // PostTaskAndReply fails to post task back to the original
-      // task runner. In this case the callback is not destroyed, and the
-      // weak reference allows SerialWorker instance to be deleted.
-      base::ThreadPool::PostTaskAndReplyWithResult(
-          FROM_HERE,
-          {base::MayBlock(), base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
-          base::BindOnce(&DoWork, CreateWorkItem()),
-          base::BindOnce(&SerialWorker::OnDoWorkFinished, AsWeakPtr()));
-      state_ = State::kWorking;
-      return;
-    case State::kWorking:
-      // Remember to re-read after `DoWork()` finishes.
-      state_ = State::kPending;
-      return;
-    case State::kCancelled:
-    case State::kPending:
-      return;
+  if (state_->request() == dns_config_publish::WorkerAction::Start) {
+    auto weak_this = weak_factory_.GetWeakPtr();
+    auto item = CreateWorkItem();
+    if (weak_this && !IsCancelled()) {
+      PostWork(std::move(item));
+    }
   }
 }
 
 void SerialWorker::Cancel() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  state_ = State::kCancelled;
+  state_->cancel();
+}
+
+bool SerialWorker::IsCancelled() const {
+  return state_->cancelled();
 }
 
 void SerialWorker::OnDoWorkFinished(std::unique_ptr<WorkItem> work_item) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-
-  switch (state_) {
-    case State::kCancelled:
-      return;
-    case State::kWorking: {
-      WorkItem* work_item_ptr = work_item.get();
-      work_item_ptr->FollowupWork(
-          base::BindOnce(&SerialWorker::OnFollowupWorkFinished,
-                         weak_factory_.GetWeakPtr(), std::move(work_item)));
-      return;
-    }
-    case State::kPending: {
-      RerunWork(std::move(work_item));
-      return;
-    }
-    default:
-      NOTREACHED() << "Unexpected state " << static_cast<int>(state_);
+  using dns_config_publish::WorkerAction;
+  const auto action = state_->worker_done(/*followup_done=*/false);
+  if (action == WorkerAction::Followup) {
+    WorkItem* item = work_item.get();
+    item->FollowupWork(base::BindOnce(&SerialWorker::OnFollowupWorkFinished,
+                                      weak_factory_.GetWeakPtr(),
+                                      std::move(work_item)));
+  } else if (action == WorkerAction::Rerun) {
+    PostWork(std::move(work_item));
   }
 }
 
 void SerialWorker::OnFollowupWorkFinished(std::unique_ptr<WorkItem> work_item) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  switch (state_) {
-    case State::kCancelled:
-      return;
-    case State::kWorking:
-      state_ = State::kIdle;
-      if (OnWorkFinished(std::move(work_item)) ||
-          backoff_entry_.failure_count() >= max_number_of_retries_) {
-        backoff_entry_.Reset();
-      } else {
-        backoff_entry_.InformOfRequest(/*succeeded=*/false);
-
-        // Try again after a delay.
-        retry_timer_.Start(FROM_HERE, backoff_entry_.GetTimeUntilRelease(),
-                           this, &SerialWorker::WorkNowInternal);
-      }
-      return;
-    case State::kPending:
-      RerunWork(std::move(work_item));
-      return;
-    default:
-      NOTREACHED() << "Unexpected state " << static_cast<int>(state_);
+  using dns_config_publish::WorkerAction;
+  const auto action = state_->worker_done(/*followup_done=*/true);
+  if (action == WorkerAction::Rerun) {
+    PostWork(std::move(work_item));
+    return;
   }
+  if (action != WorkerAction::Finish) {
+    return;
+  }
+
+  auto weak_this = weak_factory_.GetWeakPtr();
+  const bool succeeded = OnWorkFinished(std::move(work_item));
+  if (!weak_this) {
+    return;
+  }
+  if (!state_->should_retry(succeeded, backoff_entry_.failure_count())) {
+    backoff_entry_.Reset();
+    return;
+  }
+  backoff_entry_.InformOfRequest(/*succeeded=*/false);
+  retry_timer_.Start(FROM_HERE, backoff_entry_.GetTimeUntilRelease(), this,
+                     &SerialWorker::WorkNowInternal);
 }
 
-void SerialWorker::RerunWork(std::unique_ptr<WorkItem> work_item) {
-  // `WorkNow()` was retriggered while working, so need to redo work
-  // immediately to ensure up-to-date results. Reuse `work_item` rather than
-  // returning it to the derived class (and letting it potentially act on a
-  // potential obsolete result).
-  DCHECK_EQ(state_, State::kPending);
-  state_ = State::kWorking;
+void SerialWorker::PostWork(std::unique_ptr<WorkItem> work_item) {
+  // Do not retain the worker if the thread pool cannot post the reply.
   base::ThreadPool::PostTaskAndReplyWithResult(
       FROM_HERE,
       {base::MayBlock(), base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},

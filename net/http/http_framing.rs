@@ -2,7 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+mod http_auth_flow;
+mod http_auth_params;
+mod http_fields;
 mod http_preferences;
+mod http_response_headers_rust;
+mod http_stream_state;
+mod http_transaction_state;
 mod response_cache;
 mod response_parse;
 
@@ -577,6 +583,19 @@ fn format_chunk(payload_len: usize, output_len: usize) -> ChunkFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn additional_headers_start_after_an_implied_line_break() {
+        for (input, end) in [(b"\n".as_slice(), 1), (b"\r\n", 2), (b"A:x\n\n", 5)] {
+            assert_eq!(find_header_end(input, 0, true), end);
+        }
+        assert_eq!(find_header_end(b"\r\n", 0, false), NOT_FOUND);
+        assert_eq!(find_header_end(b"\r\r\n", 0, true), NOT_FOUND);
+        assert_eq!(find_header_end(b"prefix\r\n", 6, true), 8);
+        assert_eq!(find_header_end(b"\n\r\n", usize::MAX, true), NOT_FOUND);
+        assert_eq!(status_start(b"\0a\0bhttp"), 4);
+        assert_eq!(status_start(b"\0a\0b\0http"), NOT_FOUND);
+    }
 
     #[test]
     fn scans_split_header_boundary_with_status_slop() {

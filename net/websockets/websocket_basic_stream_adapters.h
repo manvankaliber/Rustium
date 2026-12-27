@@ -146,24 +146,11 @@ class NET_EXPORT_PRIVATE WebSocketSpdyStreamAdapter
   // Call WebSocketSpdyStreamAdapter::Delegate::OnClose().
   void CallDelegateOnClose();
 
-  // True if SpdyStream::Delegate::OnHeadersSent() has been called.
-  // SpdyStream::SendData() must not be called before that.
-  bool headers_sent_ = false;
-
-  // True once the final DATA frame has been sent to SendData(). This indicates
-  // that the stream should accept no more writes.
-  bool end_stream_sent_ = false;
-
-  // True once the peer's END_STREAM has been received, after which reads
-  // report the end of the stream. The stream may outlive this, waiting for
-  // `end_stream_sent_`.
-  bool end_stream_received_ = false;
+  struct RustState;
+  std::unique_ptr<RustState> state_;
 
   // The underlying SpdyStream.
   base::WeakPtr<SpdyStream> stream_;
-
-  // The error code with which SpdyStream was closed.
-  int stream_error_ = ERR_CONNECTION_CLOSED;
 
   raw_ptr<Delegate> delegate_;
 
@@ -183,11 +170,6 @@ class NET_EXPORT_PRIVATE WebSocketSpdyStreamAdapter
   // Read callback saved for asynchronous reads.
   // Whenever |read_data_| is not empty, |read_callback_| must be null.
   CompletionOnceCallback read_callback_;
-
-  // Write length saved to be passed to |write_callback_|.  This is necessary
-  // because SpdyStream::Delegate::OnDataSent() does not pass number of bytes
-  // written.
-  int write_length_ = 0;
 
   // Write callback saved for asynchronous writes (all writes are asynchronous).
   CompletionOnceCallback write_callback_;
@@ -271,19 +253,18 @@ class NET_EXPORT_PRIVATE WebSocketQuicStreamAdapter
   void OnCanWriteNewData() override;
 
  private:
+  struct RustState;
+  std::unique_ptr<RustState> state_;
+
   //  `websocket_quic_spdy_stream_` notifies this object of its destruction,
   //  because they may be destroyed in any order.
   raw_ptr<WebSocketQuicSpdyStream> websocket_quic_spdy_stream_;
-
-  // Close error returned by Read() and Write() after the stream is cleared.
-  int stream_error_ = ERR_UNEXPECTED;
 
   raw_ptr<Delegate> delegate_;
 
   // Read buffer, length and callback used for asynchronous read operations.
   raw_ptr<IOBuffer> read_buffer_ = nullptr;
   int read_length_ = 0u;
-  int write_length_ = 0u;
 
   // Set when we're in a read or write context because |read_callback_| and
   // |write_callback_| can end up deleting |this|, therefore if this is set

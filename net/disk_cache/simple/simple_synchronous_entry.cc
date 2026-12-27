@@ -890,15 +890,17 @@ void SimpleSynchronousEntry::ReadSparseData(const SparseRequest& in_entry_op,
     return;
   }
 
-  const auto plan = sparse_state_->index->plan_read(offset, buf_len);
-  for (const auto& transfer : plan.transfers) {
+  const auto& index = *sparse_state_->index;
+  auto scan = index.begin_scan(offset, buf_len, /*write=*/false);
+  entry_layout::SparseTransfer transfer{};
+  while (index.next_transfer(*scan, transfer)) {
     if (!ReadSparseTransfer(sparse_file.get(), transfer, buf)) {
       DoomInternal(file_operations);
       *out_result = net::ERR_CACHE_READ_FAILURE;
       return;
     }
   }
-  *out_result = base::checked_cast<int>(plan.length);
+  *out_result = base::checked_cast<int>(scan->progress());
 }
 
 void SimpleSynchronousEntry::WriteSparseData(const SparseRequest& in_entry_op,
@@ -945,8 +947,9 @@ void SimpleSynchronousEntry::WriteSparseData(const SparseRequest& in_entry_op,
   }
 
   auto& index = *sparse_state_->index;
-  const auto plan = index.plan_write(offset, buf_len);
-  for (const auto& transfer : plan.transfers) {
+  auto scan = index.begin_scan(offset, buf_len, /*write=*/true);
+  entry_layout::SparseTransfer transfer{};
+  while (index.next_transfer(*scan, transfer)) {
     if (!WriteSparseTransfer(sparse_file.get(), index, transfer, buf)) {
       DoomInternal(file_operations);
       *out_result = net::ERR_CACHE_WRITE_FAILURE;
@@ -956,8 +959,8 @@ void SimpleSynchronousEntry::WriteSparseData(const SparseRequest& in_entry_op,
 
   out_entry_stat->set_last_used(Time::Now());
   out_entry_stat->set_sparse_data_size(out_entry_stat->sparse_data_size() +
-                                       plan.appended);
-  *out_result = base::checked_cast<int>(plan.length);
+                                       scan->appended());
+  *out_result = base::checked_cast<int>(scan->progress());
 }
 
 void SimpleSynchronousEntry::GetAvailableRange(const SparseRequest& in_entry_op,

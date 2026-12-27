@@ -276,10 +276,69 @@ rust_static_library("transport_client_socket_pool_scheduling_rust") {
   sources = [
     "socket/socket_pool_policy.rs",
     "socket/transport_client_socket_pool_scheduling_rust.rs",
+    "socket/transport_pool.rs",
   ]
+  cxx_bindings = [ "socket/transport_pool.rs" ]
   build_native_rust_unit_tests = true
   unit_test_target = "transport_socket_pool_rust_unittests"
-  allow_unsafe = true  # Exported scalar ABI attribute only.
+  allow_unsafe = true  # Exported scalar ABI and generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("http_framing_rust") {
+  crate_root = "http/http_framing.rs"
+  sources = [
+    "http/http_auth_flow.rs",
+    "http/http_auth_params.rs",
+    "http/http_fields.rs",
+    "http/http_framing.rs",
+    "http/http_response_headers_rust.rs",
+    "http/http_preferences.rs",
+    "http/http_stream_state.rs",
+    "http/http_transaction_state.rs",
+    "http/response_cache.rs",
+    "http/response_parse.rs",
+  ]
+  cxx_bindings = sources
+  build_native_rust_unit_tests = true
+  unit_test_target = "http_framing_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings and the BoringSSL provider.
+  deps = [
+    ":http_auth_digest_provider",
+    ":parse_number_core",
+    "//third_party/rust/base64/v0_23:lib",
+  ]
+  aliased_deps = {
+    parse_number_core = ":parse_number_core"
+  }
+  visibility = [ ":*" ]
+}
+
+rust_static_library("http_pool_attempts_rust") {
+  crate_root = "http/http_pool_attempts.rs"
+  cxx_bindings = [
+    "http/http_pool_attempts.rs",
+    "http/http_pool_endpoints.rs",
+    "http/http_pool_jobs.rs",
+    "http/http_pool_queue.rs",
+  ]
+  sources = cxx_bindings + [ "base/net_error_rust_ids.rs" ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "http_pool_attempts_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("http_stream_factory_race_rust") {
+  crate_root = "http/http_stream_factory_race.rs"
+  sources = [
+    "base/net_error_rust_ids.rs",
+    "http/http_stream_factory_race.rs",
+  ]
+  cxx_bindings = [ crate_root ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "http_stream_factory_race_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
   visibility = [ ":*" ]
 }
 
@@ -663,17 +722,246 @@ rust_static_library("filename_policy_rust") {
   visibility = [ ":*" ]
 }
 
-rust_static_library("http_framing_rust") {
-  crate_root = "http/http_framing.rs"
+rust_static_library("cache_backend_eviction_rust") {
+  crate_root = "disk_cache/cache_backend_eviction.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "cache_backend_eviction_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("cache_backend_memory_budget_rust") {
+  crate_root = "disk_cache/cache_backend_memory_budget.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "cache_backend_memory_budget_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("cache_backend_memory_rust") {
+  crate_root = "disk_cache/cache_backend_memory.rs"
   sources = [
-    "http/http_framing.rs",
-    "http/http_preferences.rs",
-    "http/response_cache.rs",
-    "http/response_parse.rs",
+    "base/net_error_rust_ids.rs",
+    "disk_cache/cache_backend_memory.rs",
+  ]
+  cxx_bindings = [ crate_root ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "cache_backend_memory_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("cache_backend_simple_entry_rust") {
+  crate_root = "disk_cache/cache_backend_simple_entry.rs"
+  sources = [
+    "base/net_error_rust_ids.rs",
+    "disk_cache/cache_backend_simple_entry.rs",
+  ]
+  cxx_bindings = [ crate_root ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "cache_backend_simple_entry_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("cache_backend_simple_sparse_rust") {
+  crate_root = "disk_cache/cache_backend_simple_sparse.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "cache_backend_simple_sparse_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("cache_backend_sparse_rust") {
+  crate_root = "disk_cache/cache_backend_sparse.rs"
+  sources = [
+    "base/net_error_rust_ids.rs",
+    "disk_cache/cache_backend_sparse.rs",
+  ]
+  cxx_bindings = [ crate_root ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "cache_backend_sparse_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("cache_network_rust") {
+  crate_root = "http/cache_network.rs"
+  sources = [
+    "base/net_error_rust_ids.rs",
+    "http/cache_network.rs",
+    "http/cache_network_entry.rs",
+    "http/cache_network_nvs.rs",
+    "http/cache_network_nvs_storage.rs",
+    "http/cache_network_partial.rs",
+    "http/cache_network_transaction.rs",
+    "http/cache_network_writers.rs",
+  ]
+  cxx_bindings = [
+    "http/cache_network_entry.rs",
+    "http/cache_network_nvs.rs",
+    "http/cache_network_nvs_storage.rs",
+    "http/cache_network_partial.rs",
+    "http/cache_network_transaction.rs",
+    "http/cache_network_writers.rs",
+  ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "cache_network_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("dns_network_rust") {
+  crate_root = "dns/dns_network.rs"
+  sources = [
+    "base/net_error_rust_ids.rs",
+    "dns/dns_network.rs",
+    "dns/dns_network_address_order.rs",
+    "dns/dns_network_config.rs",
+    "dns/dns_network_doh.rs",
+    "dns/dns_network_endpoints.rs",
+    "dns/dns_network_hosts.rs",
+    "dns/dns_network_lookup.rs",
+    "dns/dns_network_manager_job.rs",
+    "dns/dns_network_mdns_cache.rs",
+    "dns/dns_network_mdns_io.rs",
+    "dns/dns_network_nat64.rs",
+    "dns/dns_network_servers.rs",
+    "dns/dns_network_stale.rs",
+    "dns/dns_network_task.rs",
+    "dns/dns_network_tcp.rs",
+    "dns/dns_network_udp.rs",
+  ]
+  cxx_bindings = [
+    "dns/dns_network_address_order.rs",
+    "dns/dns_network_config.rs",
+    "dns/dns_network_doh.rs",
+    "dns/dns_network_endpoints.rs",
+    "dns/dns_network_hosts.rs",
+    "dns/dns_network_lookup.rs",
+    "dns/dns_network_manager_job.rs",
+    "dns/dns_network_mdns_cache.rs",
+    "dns/dns_network_mdns_io.rs",
+    "dns/dns_network_nat64.rs",
+    "dns/dns_network_servers.rs",
+    "dns/dns_network_stale.rs",
+    "dns/dns_network_task.rs",
+    "dns/dns_network_tcp.rs",
+    "dns/dns_network_udp.rs",
+  ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "dns_network_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ "//net/dns:*" ]
+}
+
+rust_static_library("quic_network_rust") {
+  crate_root = "quic/quic_network.rs"
+  sources = [
+    "base/net_error_rust_ids.rs",
+    "quic/quic_network.rs",
+    "quic/quic_packet_state.rs",
+    "quic/quic_pool_state.rs",
+    "quic/quic_session_connectivity.rs",
+    "quic/quic_session_state.rs",
+    "quic/quic_stream_state.rs",
+  ]
+  cxx_bindings = [
+    "quic/quic_packet_state.rs",
+    "quic/quic_pool_state.rs",
+    "quic/quic_session_connectivity.rs",
+    "quic/quic_session_state.rs",
+    "quic/quic_stream_state.rs",
+  ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "quic_network_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("server_alternatives_rust") {
+  crate_root = "http/server_alternatives.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "server_alternatives_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("socket_network_rust") {
+  crate_root = "socket/socket_network.rs"
+  sources = [
+    "base/net_error_rust_ids.rs",
+    "socket/delayed_datagram.rs",
+    "socket/delayed_stream.rs",
+    "socket/socket_bio.rs",
+    "socket/socket_io.rs",
+    "socket/socket_network.rs",
+    "socket/socket_posix.rs",
+    "socket/socket_shaping.rs",
+    "socket/socket_tls.rs",
+    "socket/socket_windows.rs",
+  ]
+  cxx_bindings = [
+    "socket/delayed_datagram.rs",
+    "socket/delayed_stream.rs",
+    "socket/socket_bio.rs",
+    "socket/socket_io.rs",
+    "socket/socket_posix.rs",
+    "socket/socket_shaping.rs",
+    "socket/socket_tls.rs",
+    "socket/socket_windows.rs",
+  ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "socket_network_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+source_set("http_framing_test_reference") {
+  testonly = true
+  sources = [
+    "http/http_framing_reference.cc",
+    "http/http_framing_reference.h",
+  ]
+  deps = [ "//base" ]
+}
+
+source_set("http_auth_digest_provider") {
+  sources = [ "http/http_auth_digest_provider.h" ]
+  public_deps = [
+    "//build/rust:cxx_cppdeps",
+    "//third_party/boringssl",
+  ]
+  visibility = [ ":*" ]
+}
+
+rust_static_library("configured_proxy_rust") {
+  crate_root = "proxy_resolution/configured_proxy_rust.rs"
+  sources = [
+    "proxy_resolution/configured_proxy_rust.rs",
+    "proxy_resolution/proxy_override_request.rs",
   ]
   cxx_bindings = sources
   build_native_rust_unit_tests = true
-  unit_test_target = "http_framing_rust_unittests"
+  unit_test_target = "configured_proxy_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("proxy_scheduler_rust") {
+  crate_root = "proxy_resolution/proxy_scheduler.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "proxy_scheduler_rust_unittests"
   allow_unsafe = true  # Generated CXX bindings.
   visibility = [ ":*" ]
 }
@@ -707,6 +995,56 @@ rust_static_library("websocket_assembly_rust") {
   cxx_bindings = [ crate_root ]
   build_native_rust_unit_tests = true
   unit_test_target = "websocket_assembly_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("websocket_basic_state_rust") {
+  crate_root = "websockets/websocket_basic_state.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "websocket_basic_state_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("websocket_channel_rust") {
+  crate_root = "websockets/websocket_channel.rs"
+  sources = [
+    "websockets/websocket_adapter_state.rs",
+    "websockets/websocket_channel.rs",
+    "websockets/websocket_handshake_state.rs",
+  ]
+  cxx_bindings = sources
+  build_native_rust_unit_tests = true
+  unit_test_target = "websocket_channel_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("websocket_deflate_state_rust") {
+  crate_root = "websockets/websocket_deflate_state.rs"
+  sources = [
+    "websockets/websocket_deflate_state.rs",
+    "websockets/websocket_inflater_state.rs",
+  ]
+  cxx_bindings = sources
+  build_native_rust_unit_tests = true
+  unit_test_target = "websocket_deflate_state_rust_unittests"
+  allow_unsafe = true  # Generated CXX bindings.
+  visibility = [ ":*" ]
+}
+
+rust_static_library("websocket_pool_state_rust") {
+  crate_root = "socket/websocket_pool_state.rs"
+  sources = [
+    "socket/websocket_endpoint_state.rs",
+    "socket/websocket_pool_state.rs",
+  ]
+  cxx_bindings = sources
+  build_native_rust_unit_tests = true
+  unit_test_target = "websocket_pool_state_rust_unittests"
   allow_unsafe = true  # Generated CXX bindings.
   visibility = [ ":*" ]
 }
@@ -1069,8 +1407,11 @@ fuzzer_test("http_range_fuzzer") {
 
 rust_static_library("proxy_tunnel_rust") {
   crate_root = "http/proxy_tunnel.rs"
-  sources = [ "http/proxy_tunnel.rs" ]
-  cxx_bindings = [ "http/proxy_tunnel.rs" ]
+  sources = [
+    "http/proxy_connect_state.rs",
+    "http/proxy_tunnel.rs",
+  ]
+  cxx_bindings = sources
   build_native_rust_unit_tests = true
   unit_test_target = "proxy_tunnel_rust_unittests"
   allow_unsafe = true  # Generated CXX bindings.
@@ -1589,6 +1930,7 @@ component("net") {
     "http/http_auth_multi_round_parse.h",
     "http/http_auth_preferences.cc",
     "http/http_auth_preferences.h",
+    "http/http_auth_rust_adapter.h",
     "http/http_auth_scheme.h",
     "http/http_basic_state.cc",
     "http/http_basic_state.h",
@@ -2241,16 +2583,22 @@ component("net") {
     ":alternative_service_policy_rust",
     ":auth_challenge_rust",
     ":backoff_entry_rust",
+    ":cache_backend_eviction_rust",
+    ":cache_backend_memory_budget_rust",
+    ":cache_backend_memory_rust",
+    ":cache_backend_simple_entry_rust",
+    ":cache_backend_sparse_rust",
     ":cache_entries_rust",
+    ":cache_network_rust",
     ":cache_transaction_policy_rust",
     ":configured_proxy_policy_rust",
+    ":configured_proxy_rust",
     ":connection_jobs_rust",
     ":content_disposition_parser",
     ":cookie_inclusion_status_rust",
     ":cookie_storage_family_rust",
     ":cronet_buildflags",
     ":data_url_parser_rust",
-    ":delayed_datagram_socket_rust",
     ":delayed_stream_socket_rust",
     ":disk_index_policy_rust",
     ":disk_simple_index_rust",
@@ -2272,12 +2620,14 @@ component("net") {
     ":http_cache_writers_rust",
     ":http_chunked_decoder_rust",
     ":http_framing_rust",
+    ":http_pool_attempts_rust",
     ":http_range_parser",
     ":http_request_headers_rust",
     ":http_response_info_rust",
     ":http_server_properties_impl_rust",
     ":http_server_properties_manager_policy_rust",
     ":http_status_code_rust",
+    ":http_stream_factory_race_rust",
     ":http_vary_data_rust",
     ":mime_policy_rust",
     ":mime_sniffer_parser",
@@ -2298,11 +2648,13 @@ component("net") {
     ":port_policy_rust",
     ":proxy_matching_rust_policy",
     ":proxy_rules_rust",
+    ":proxy_scheduler_rust",
     ":proxy_tunnel_rust",
     ":proxy_value_rust",
     ":quality_estimate_rust",
     ":quality_observations_rust",
     ":quality_parameters_rust",
+    ":quic_network_rust",
     ":redirect_policy_rust",
     ":referrer_policy_parser",
     ":reporting_cache_impl_rust",
@@ -2311,10 +2663,12 @@ component("net") {
     ":reporting_header_parser_rust",
     ":request_http_job_rust",
     ":request_lifecycle_rust",
+    ":server_alternatives_rust",
     ":server_request_rust",
     ":shared_dictionary_transaction_policy_rust",
     ":simple_entry_impl_rust",
     ":simple_synchronous_entry_rust",
+    ":socket_network_rust",
     ":socks_handshake_rust",
     ":stream_job_policy_rust",
     ":stream_pool_attempts_rust",
@@ -2329,11 +2683,15 @@ component("net") {
     ":upload_readers_rust",
     ":web_socket_server_frames_rust",
     ":websocket_assembly_rust",
+    ":websocket_basic_state_rust",
+    ":websocket_channel_rust",
     ":websocket_compression_rust",
     ":websocket_connection_rust",
+    ":websocket_deflate_state_rust",
     ":websocket_extension_rust",
     ":websocket_frame_rust",
     ":websocket_negotiation_rust",
+    ":websocket_pool_state_rust",
     ":websocket_protocol_rust",
     "//components/network_time/time_tracker",
     "//components/unexportable_keys",
@@ -2349,6 +2707,7 @@ component("net") {
     ":net_features",
     ":net_public_deps",
     "//base",
+    "//build/rust:cxx_cppdeps",
     "//net/base:net_export_header",
     "//net/dns",
     "//net/dns:dns_client",
@@ -4018,6 +4377,7 @@ target(_test_target_type, "net_unittests") {
     "http/http_chunked_decoder_unittest.cc",
     "http/http_content_disposition_unittest.cc",
     "http/http_cookie_indices_unittest.cc",
+    "http/http_framing_reference_unittest.cc",
     "http/http_log_util_unittest.cc",
     "http/http_network_layer_unittest.cc",
     "http/http_network_transaction_unittest.cc",
@@ -4049,6 +4409,7 @@ target(_test_target_type, "net_unittests") {
     "http/no_vary_search_cache_storage_file_operations_unittest.cc",
     "http/no_vary_search_cache_storage_unittest.cc",
     "http/no_vary_search_cache_unittest.cc",
+    "http/proxy_connect_state_unittest.cc",
     "http/proxy_fallback_unittest.cc",
     "http/structured_headers_unittest.cc",
     "http/test_upload_data_stream_not_allow_http1.cc",
@@ -4328,14 +4689,17 @@ target(_test_target_type, "net_unittests") {
     ":cronet_buildflags",
     ":disk_simple_index_rust_reference",
     ":http_auth_test_support",
+    ":http_framing_test_reference",
     ":http_status_code_reference",
     ":isolation_info_proto",
     ":net",
     ":preload_decoder",
+    ":proxy_tunnel_rust",
     ":quic_test_tools",
     ":simple_quic_tools",
     ":spdy_test_tools",
     ":test_support",
+    ":transport_client_socket_pool_scheduling_rust",
     "//base",
     "//base:build_time",
     "//base:i18n",
@@ -6011,6 +6375,8 @@ component("auth_challenge_reference") {
     "http/auth_challenge_reference_modp_data.h",
     "http/auth_challenge_reference_tokenizer.h",
     "http/auth_challenge_test_support.h",
+    "http/connection_auth_original_parameters.cc",
+    "http/connection_auth_original_parameters.h",
   ]
   deps = [
     ":net",
@@ -9174,6 +9540,7 @@ source_set("connection_jobs_rust_reference") {
     ":connection_jobs_proxy_server_rust_original_access",
     ":connection_jobs_tcp_factory_rust_original",
     ":connection_original_log_reference",
+    ":http_framing_test_reference",
     ":net",
     ":net_error_rust_reference",
     ":net_log_values_rust_reference",
@@ -9190,8 +9557,6 @@ source_set("connection_jobs_rust_reference") {
   connection_reference_additional_sources = [
     "http/connection_auth_original_digest_factory.cc",
     "http/connection_auth_original_digest_factory.h",
-    "http/connection_auth_original_parameters.cc",
-    "http/connection_auth_original_parameters.h",
     "http/connection_auth_original_ntlm_handler.cc",
     "http/connection_auth_original_ntlm_handler.h",
     "http/connection_auth_original_providers.cc",

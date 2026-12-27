@@ -18,6 +18,7 @@
 #include "net/base/io_buffer.h"
 #include "net/base/net_errors.h"
 #include "net/quic/quic_chromium_client_session.h"
+#include "net/quic/quic_packet_state.rs.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 
 namespace net {
@@ -104,8 +105,9 @@ QuicChromiumPacketWriter::QuicChromiumPacketWriter(
     DatagramClientSocket* socket,
     base::SequencedTaskRunner* task_runner)
     : socket_(socket),
-      packet_(base::MakeRefCounted<ReusableIOBuffer>(
-          quic::kMaxOutgoingPacketSize)) {
+      packet_(
+          base::MakeRefCounted<ReusableIOBuffer>(quic::kMaxOutgoingPacketSize)),
+      state_(quic_packet_state::new_writer(ECN_NOT_ECT)) {
   retry_timer_.SetTaskRunner(task_runner);
   write_callback_ = base::BindRepeating(
       &QuicChromiumPacketWriter::OnWriteComplete, weak_factory_.GetWeakPtr());
@@ -114,14 +116,14 @@ QuicChromiumPacketWriter::QuicChromiumPacketWriter(
 QuicChromiumPacketWriter::~QuicChromiumPacketWriter() {
   UMA_HISTOGRAM_ENUMERATION(
       "Net.QuicSession.OutgoingEcn",
-      static_cast<EcnPermutations>(outgoing_ecn_history_));
+      static_cast<EcnPermutations>(state_->ecn_history()));
 }
 
 void QuicChromiumPacketWriter::set_force_write_blocked(
     bool force_write_blocked) {
-  force_write_blocked_ = force_write_blocked;
-  if (!IsWriteBlocked() && delegate_ != nullptr)
+  if (state_->force_block(force_write_blocked) && delegate_ != nullptr) {
     delegate_->OnWriteUnblocked();
+  }
 }
 
 void QuicChromiumPacketWriter::SetPacket(base::span<const uint8_t> buffer) {
@@ -154,17 +156,15 @@ quic::WriteResult QuicChromiumPacketWriter::WritePacket(
   // interface from QUICHE, which guarantees |buffer| holds |buf_len| bytes.
   SetPacket(base::as_bytes(UNSAFE_BUFFERS(base::span(buffer, buf_len))));
   EcnCodePoint new_ecn = QuicheEcnToChromiumEcn(params.ecn_codepoint);
-  outgoing_ecn_history_ |= (1 << static_cast<uint8_t>(new_ecn));
-  if (new_ecn != outgoing_ecn_) {
+  if (state_->record_ecn(static_cast<uint8_t>(new_ecn))) {
     socket_->SetTos(DSCP_NO_CHANGE, new_ecn);
-    outgoing_ecn_ = new_ecn;
   }
   return WritePacketToSocketImpl();
 }
 
 void QuicChromiumPacketWriter::WritePacketToSocket(
     scoped_refptr<ReusableIOBuffer> packet) {
-  CHECK(!force_write_blocked_);
+  CHECK(!state_->forced());
   CHECK(!IsWriteBlocked());
   packet_ = std::move(packet);
   quic::WriteResult result = WritePacketToSocketImpl();
@@ -194,13 +194,15 @@ quic::WriteResult QuicChromiumPacketWriter::WritePacketToSocketImpl() {
   }
 
   quic::WriteStatus status = quic::WRITE_STATUS_OK;
-  if (rv < 0) {
-    if (rv != ERR_IO_PENDING) {
-      status = quic::WRITE_STATUS_ERROR;
-    } else {
+  switch (state_->classify_write(rv)) {
+    case quic_packet_state::WriteAction::Written:
+      break;
+    case quic_packet_state::WriteAction::Blocked:
       status = quic::WRITE_STATUS_BLOCKED_DATA_BUFFERED;
-      write_in_progress_ = true;
-    }
+      break;
+    case quic_packet_state::WriteAction::Error:
+      status = quic::WRITE_STATUS_ERROR;
+      break;
   }
 
   base::TimeDelta delta = base::TimeTicks::Now() - now;
@@ -214,7 +216,7 @@ quic::WriteResult QuicChromiumPacketWriter::WritePacketToSocketImpl() {
 }
 
 void QuicChromiumPacketWriter::RetryPacketAfterNoBuffers() {
-  DCHECK_GT(retry_count_, 0);
+  DCHECK_GT(state_->retries(), 0);
   if (socket_) {
     quic::WriteResult result = WritePacketToSocketImpl();
     if (result.error_code != ERR_IO_PENDING) {
@@ -224,11 +226,11 @@ void QuicChromiumPacketWriter::RetryPacketAfterNoBuffers() {
 }
 
 bool QuicChromiumPacketWriter::IsWriteBlocked() const {
-  return (force_write_blocked_ || write_in_progress_);
+  return state_->blocked();
 }
 
 void QuicChromiumPacketWriter::SetWritable() {
-  write_in_progress_ = false;
+  state_->set_in_progress(false);
 }
 
 std::optional<int> QuicChromiumPacketWriter::MessageTooBigErrorCode() const {
@@ -237,7 +239,7 @@ std::optional<int> QuicChromiumPacketWriter::MessageTooBigErrorCode() const {
 
 void QuicChromiumPacketWriter::OnWriteComplete(int rv) {
   DCHECK_NE(rv, ERR_IO_PENDING);
-  write_in_progress_ = false;
+  state_->set_in_progress(false);
   if (delegate_ == nullptr)
     return;
 
@@ -254,36 +256,33 @@ void QuicChromiumPacketWriter::OnWriteComplete(int rv) {
       // Set write blocked back as write error is encountered in this writer,
       // delegate may be able to handle write error but this writer will never
       // be used to write any new data.
-      write_in_progress_ = true;
+      state_->set_in_progress(true);
       return;
     }
   }
-  if (retry_count_ != 0) {
-    RecordRetryCount(retry_count_);
-    retry_count_ = 0;
+  if (const int retries = state_->take_retries(); retries != 0) {
+    RecordRetryCount(retries);
   }
 
   if (rv < 0)
     delegate_->OnWriteError(rv);
-  else if (!force_write_blocked_)
+  else if (!state_->forced()) {
     delegate_->OnWriteUnblocked();
+  }
 }
 
 bool QuicChromiumPacketWriter::MaybeRetryAfterWriteError(int rv) {
-  if (rv != ERR_NO_BUFFER_SPACE)
-    return false;
-
-  if (retry_count_ >= kMaxRetries) {
-    RecordRetryCount(retry_count_);
+  const auto retry = state_->schedule_retry(rv, kMaxRetries);
+  if (retry.exhausted) {
+    RecordRetryCount(retry.retries);
+  }
+  if (retry.delay_ms < 0) {
     return false;
   }
-
   retry_timer_.Start(
-      FROM_HERE, base::Milliseconds(UINT64_C(1) << retry_count_),
+      FROM_HERE, base::Milliseconds(retry.delay_ms),
       base::BindOnce(&QuicChromiumPacketWriter::RetryPacketAfterNoBuffers,
                      weak_factory_.GetWeakPtr()));
-  retry_count_++;
-  write_in_progress_ = true;
   return true;
 }
 

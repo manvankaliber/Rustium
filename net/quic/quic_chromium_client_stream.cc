@@ -26,6 +26,7 @@
 #include "net/quic/http3_client_stream_rust_ffi.h"
 #include "net/quic/quic_chromium_client_session.h"
 #include "net/quic/quic_http_utils.h"
+#include "net/quic/quic_stream_state.rs.h"
 #include "net/spdy/spdy_log_util.h"
 #include "net/third_party/quiche/src/quiche/quic/core/http/quic_spdy_session.h"
 #include "net/third_party/quiche/src/quiche/quic/core/http/spdy_utils.h"
@@ -58,7 +59,8 @@ class ScopedBoolSaver {
 QuicChromiumClientStream::Handle::Handle(
     QuicChromiumClientStream* stream,
     base::TimeDelta max_stream_limit_pending_delay)
-    : stream_(stream),
+    : saved_state_(quic_stream_state::new_handle()),
+      stream_(stream),
       net_log_(stream->net_log()),
       max_stream_limit_pending_delay_(max_stream_limit_pending_delay) {
   SaveState();
@@ -239,7 +241,7 @@ void QuicChromiumClientStream::Handle::OnClose() {
   auto services = [&](uint32_t operation, int64_t arg) -> int64_t {
     switch (operation) {
       case 0: {
-        return static_cast<int64_t>(net_error_);
+        return static_cast<int64_t>(saved_state_->error());
       }
       case 1: {
         return static_cast<int64_t>(stream_error() ==
@@ -255,12 +257,13 @@ void QuicChromiumClientStream::Handle::OnClose() {
         return static_cast<int64_t>(fin_received());
       }
       case 5: {
-        net_error_ = static_cast<int>(arg);
+        saved_state_->set_error(static_cast<int>(arg));
         return 0;
       }
       case 6: {
         base::UmaHistogramSparse(
-            "Net.QuicChromiumClientStream.HandleOnCloseNetError", -net_error_);
+            "Net.QuicChromiumClientStream.HandleOnCloseNetError",
+            -saved_state_->error());
         base::UmaHistogramSparse(
             "Net.QuicChromiumClientStream.HandleOnCloseStreamError",
             stream_error());
@@ -270,7 +273,7 @@ void QuicChromiumClientStream::Handle::OnClose() {
         return 0;
       }
       case 7: {
-        OnError(net_error_);
+        OnError(saved_state_->error());
         return 0;
       }
       default:
@@ -284,7 +287,7 @@ void QuicChromiumClientStream::Handle::OnError(int error) {
   auto services = [&](uint32_t operation, int64_t arg) -> int64_t {
     switch (operation) {
       case 0: {
-        net_error_ = error;
+        saved_state_->set_error(error);
         return 0;
       }
       case 1: {
@@ -357,7 +360,7 @@ int QuicChromiumClientStream::Handle::ReadInitialHeaders(
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(net_error_);
+        return static_cast<int64_t>(saved_state_->error());
       }
       case 2: {
         return static_cast<int64_t>(
@@ -397,7 +400,7 @@ int QuicChromiumClientStream::Handle::ReadBody(
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 2: {
-        return static_cast<int64_t>(net_error_);
+        return static_cast<int64_t>(saved_state_->error());
       }
       case 3: {
         return static_cast<int64_t>(stream_->read_side_closed());
@@ -437,7 +440,7 @@ int QuicChromiumClientStream::Handle::ReadTrailingHeaders(
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(net_error_);
+        return static_cast<int64_t>(saved_state_->error());
       }
       case 2: {
         return static_cast<int64_t>(
@@ -493,7 +496,7 @@ int QuicChromiumClientStream::Handle::WriteStreamData(
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(net_error_);
+        return static_cast<int64_t>(saved_state_->error());
       }
       case 2: {
         return static_cast<int64_t>(stream_->WriteStreamData(data, fin));
@@ -524,7 +527,7 @@ int QuicChromiumClientStream::Handle::WritevStreamData(
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(net_error_);
+        return static_cast<int64_t>(saved_state_->error());
       }
       case 2: {
         return static_cast<int64_t>(
@@ -555,7 +558,7 @@ int QuicChromiumClientStream::Handle::WriteConnectUdpPayload(
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(net_error_);
+        return static_cast<int64_t>(saved_state_->error());
       }
       case 2: {
         base::UmaHistogramBoolean(kHttp3DatagramDroppedHistogram,
@@ -618,7 +621,7 @@ int QuicChromiumClientStream::Handle::Read(IOBuffer* buf, int buf_len) {
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(net_error_);
+        return static_cast<int64_t>(saved_state_->error());
       }
       case 2: {
         return static_cast<int64_t>(stream_->Read(buf, buf_len));
@@ -759,7 +762,7 @@ quic::QuicStreamId QuicChromiumClientStream::Handle::id() const {
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(id_);
+        return static_cast<int64_t>(saved_state_->snapshot().id);
       }
       case 2: {
         return static_cast<int64_t>(stream_->id());
@@ -778,7 +781,7 @@ quic::QuicErrorCode QuicChromiumClientStream::Handle::connection_error() const {
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(connection_error_);
+        return static_cast<int64_t>(saved_state_->snapshot().connection_error);
       }
       case 2: {
         return static_cast<int64_t>(stream_->connection_error());
@@ -798,7 +801,7 @@ quic::QuicRstStreamErrorCode QuicChromiumClientStream::Handle::stream_error()
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(stream_error_);
+        return static_cast<int64_t>(saved_state_->snapshot().stream_error);
       }
       case 2: {
         return static_cast<int64_t>(stream_->stream_error());
@@ -818,7 +821,7 @@ uint64_t QuicChromiumClientStream::Handle::connection_wire_error() const {
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(connection_wire_error_);
+        return static_cast<int64_t>(saved_state_->snapshot().wire_error);
       }
       case 2: {
         CHECK(stream_->session());
@@ -841,7 +844,7 @@ uint64_t QuicChromiumClientStream::Handle::ietf_application_error() const {
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(ietf_application_error_);
+        return static_cast<int64_t>(saved_state_->snapshot().application_error);
       }
       case 2: {
         return static_cast<int64_t>(stream_->ietf_application_error());
@@ -860,7 +863,7 @@ bool QuicChromiumClientStream::Handle::fin_sent() const {
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(fin_sent_);
+        return static_cast<int64_t>(saved_state_->snapshot().sent_fin);
       }
       case 2: {
         return static_cast<int64_t>(stream_->fin_sent());
@@ -879,7 +882,7 @@ bool QuicChromiumClientStream::Handle::fin_received() const {
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(fin_received_);
+        return static_cast<int64_t>(saved_state_->snapshot().received_fin);
       }
       case 2: {
         return static_cast<int64_t>(stream_->fin_received());
@@ -898,7 +901,7 @@ uint64_t QuicChromiumClientStream::Handle::stream_bytes_read() const {
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(stream_bytes_read_);
+        return static_cast<int64_t>(saved_state_->snapshot().bytes_read);
       }
       case 2: {
         return static_cast<int64_t>(stream_->stream_bytes_read());
@@ -917,7 +920,7 @@ uint64_t QuicChromiumClientStream::Handle::stream_bytes_written() const {
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(stream_bytes_written_);
+        return static_cast<int64_t>(saved_state_->snapshot().bytes_written);
       }
       case 2: {
         return static_cast<int64_t>(stream_->stream_bytes_written());
@@ -936,7 +939,7 @@ size_t QuicChromiumClientStream::Handle::NumBytesConsumed() const {
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(num_bytes_consumed_);
+        return static_cast<int64_t>(saved_state_->snapshot().consumed);
       }
       case 2: {
         return static_cast<int64_t>(stream_->sequencer()->NumBytesConsumed());
@@ -974,7 +977,7 @@ bool QuicChromiumClientStream::Handle::IsDoneReading() const {
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(is_done_reading_);
+        return static_cast<int64_t>(saved_state_->snapshot().done_reading);
       }
       case 2: {
         return static_cast<int64_t>(stream_->IsDoneReading());
@@ -993,7 +996,7 @@ bool QuicChromiumClientStream::Handle::IsFirstStream() const {
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(is_first_stream_);
+        return static_cast<int64_t>(saved_state_->snapshot().first);
       }
       case 2: {
         return static_cast<int64_t>(stream_->IsFirstStream());
@@ -1030,21 +1033,22 @@ const NetLogWithSource& QuicChromiumClientStream::Handle::net_log() const {
 
 void QuicChromiumClientStream::Handle::SaveState() {
   DCHECK(stream_);
-  fin_sent_ = stream_->fin_sent();
-  fin_received_ = stream_->fin_received();
-  num_bytes_consumed_ = stream_->sequencer()->NumBytesConsumed();
-  id_ = stream_->id();
-  connection_error_ = stream_->connection_error();
-  stream_error_ = stream_->stream_error();
-  // TODO(crbug.com/40715622): Don't access stream_->session(). Instead, update
-  // quic::QuicStream::OnConnectionClosed() to take the wire error code.
+  // QUICHE provides these values while the stream is still available.
   CHECK(stream_->session());
-  connection_wire_error_ = stream_->session()->wire_error();
-  ietf_application_error_ = stream_->ietf_application_error();
-  is_done_reading_ = stream_->IsDoneReading();
-  is_first_stream_ = stream_->IsFirstStream();
-  stream_bytes_read_ = stream_->stream_bytes_read();
-  stream_bytes_written_ = stream_->stream_bytes_written();
+  saved_state_->save({
+      .id = stream_->id(),
+      .connection_error = static_cast<int>(stream_->connection_error()),
+      .stream_error = static_cast<int>(stream_->stream_error()),
+      .wire_error = stream_->session()->wire_error(),
+      .application_error = stream_->ietf_application_error(),
+      .sent_fin = stream_->fin_sent(),
+      .received_fin = stream_->fin_received(),
+      .consumed = static_cast<size_t>(stream_->sequencer()->NumBytesConsumed()),
+      .done_reading = stream_->IsDoneReading(),
+      .first = stream_->IsFirstStream(),
+      .bytes_read = stream_->stream_bytes_read(),
+      .bytes_written = stream_->stream_bytes_written(),
+  });
 }
 
 void QuicChromiumClientStream::Handle::SetCallback(
@@ -1075,20 +1079,21 @@ int QuicChromiumClientStream::Handle::HandleIOComplete(int rv) {
         return static_cast<int64_t>(stream_ != nullptr);
       }
       case 2: {
-        return static_cast<int64_t>(stream_error_ ==
+        return static_cast<int64_t>(saved_state_->snapshot().stream_error ==
                                     quic::QUIC_STREAM_NO_ERROR);
       }
       case 3: {
-        return static_cast<int64_t>(connection_error_ == quic::QUIC_NO_ERROR);
+        return static_cast<int64_t>(saved_state_->snapshot().connection_error ==
+                                    quic::QUIC_NO_ERROR);
       }
       case 4: {
-        return static_cast<int64_t>(fin_sent_);
+        return static_cast<int64_t>(saved_state_->snapshot().sent_fin);
       }
       case 5: {
-        return static_cast<int64_t>(fin_received_);
+        return static_cast<int64_t>(saved_state_->snapshot().received_fin);
       }
       case 6: {
-        return static_cast<int64_t>(net_error_);
+        return static_cast<int64_t>(saved_state_->error());
       }
       default:
         CHECK(false);
@@ -1138,6 +1143,7 @@ QuicChromiumClientStream::QuicChromiumClientStream(
     std::optional<base::TimeDelta> max_stream_limit_pending_delay)
     : QuicChromiumClientStreamBase(id, session, type),
       net_log_(net_log),
+      header_state_(quic_stream_state::new_header_delivery()),
       session_(session),
       server_id_(std::move(server_id)),
       quic_version_(session->connection()->transport_version()),
@@ -1170,7 +1176,7 @@ void QuicChromiumClientStream::OnInitialHeadersComplete(
   auto services = [&](uint32_t operation, int64_t arg) -> int64_t {
     switch (operation) {
       case 0: {
-        DCHECK(!initial_headers_arrived_);
+        DCHECK(!header_state_->has_initial());
         return 0;
       }
       case 1: {
@@ -1248,7 +1254,8 @@ void QuicChromiumClientStream::OnInitialHeadersComplete(
         return 0;
       }
       case 18: {
-        early_hints_.emplace_back(std::move(header_block), frame_len);
+        early_hints_.push_back(std::move(header_block));
+        header_state_->add_hints(frame_len);
         return 0;
       }
       case 19: {
@@ -1268,9 +1275,8 @@ void QuicChromiumClientStream::OnInitialHeadersComplete(
         return 0;
       }
       case 23: {
-        initial_headers_arrived_ = true;
         initial_headers_ = std::move(header_block);
-        initial_headers_frame_len_ = frame_len;
+        header_state_->accept_initial(frame_len);
         return 0;
       }
       case 24: {
@@ -1299,7 +1305,7 @@ void QuicChromiumClientStream::OnTrailingHeadersComplete(
         return 0;
       }
       case 1: {
-        trailing_headers_frame_len_ = frame_len;
+        header_state_->set_trailing_length(frame_len);
         return 0;
       }
       case 2: {
@@ -1323,7 +1329,7 @@ void QuicChromiumClientStream::OnBodyAvailable() {
         return static_cast<int64_t>(FinishedReadingHeaders());
       }
       case 1: {
-        return static_cast<int64_t>(headers_delivered_);
+        return static_cast<int64_t>(header_state_->delivered());
       }
       case 2: {
         return static_cast<int64_t>(HasBytesToRead());
@@ -1441,7 +1447,6 @@ size_t QuicChromiumClientStream::WriteHeaders(
                 std::move(header_block), fin, std::move(ack_listener)));
       }
       case 8: {
-        initial_headers_sent_ = true;
         return 0;
       }
       default:
@@ -1514,7 +1519,7 @@ QuicChromiumClientStream::CreateHandle() {
         return 0;
       }
       case 2: {
-        return static_cast<int64_t>(initial_headers_arrived_);
+        return static_cast<int64_t>(header_state_->has_initial());
       }
       case 3: {
         handle_->OnInitialHeadersAvailable();
@@ -1623,7 +1628,7 @@ void QuicChromiumClientStream::NotifyHandleOfInitialHeadersAvailable() {
         return static_cast<int64_t>(handle_ != nullptr);
       }
       case 1: {
-        return static_cast<int64_t>(headers_delivered_);
+        return static_cast<int64_t>(header_state_->delivered());
       }
       case 2: {
         handle_->OnInitialHeadersAvailable();
@@ -1655,7 +1660,7 @@ void QuicChromiumClientStream::NotifyHandleOfTrailingHeadersAvailable() {
         return static_cast<int64_t>(trailers_decompressed());
       }
       case 2: {
-        return static_cast<int64_t>(headers_delivered_);
+        return static_cast<int64_t>(header_state_->delivered());
       }
       case 3: {
         NotifyHandleOfDataAvailableLater();
@@ -1678,15 +1683,15 @@ int QuicChromiumClientStream::DeliverEarlyHints(
   auto services = [&](uint32_t operation, int64_t arg) -> int64_t {
     switch (operation) {
       case 0: {
-        return static_cast<int64_t>(early_hints_.empty());
+        return static_cast<int64_t>(!header_state_->has_hints());
       }
       case 1: {
-        DCHECK(!headers_delivered_);
+        DCHECK(!header_state_->delivered());
         return 0;
       }
       case 2: {
-        *headers = std::move(early_hints_.front().headers);
-        frame_len = early_hints_.front().frame_len;
+        *headers = std::move(early_hints_.front());
+        frame_len = header_state_->take_hints();
         early_hints_.pop_front();
         return 0;
       }
@@ -1715,10 +1720,10 @@ int QuicChromiumClientStream::DeliverInitialHeaders(
   auto services = [&](uint32_t operation, int64_t arg) -> int64_t {
     switch (operation) {
       case 0: {
-        return static_cast<int64_t>(initial_headers_arrived_);
+        return static_cast<int64_t>(header_state_->has_initial());
       }
       case 1: {
-        headers_delivered_ = true;
+        header_state_->deliver();
         return 0;
       }
       case 2: {
@@ -1738,7 +1743,7 @@ int QuicChromiumClientStream::DeliverInitialHeaders(
         return 0;
       }
       case 5: {
-        return static_cast<int64_t>(initial_headers_frame_len_);
+        return static_cast<int64_t>(header_state_->initial_length());
       }
       default:
         CHECK(false);
@@ -1753,7 +1758,7 @@ bool QuicChromiumClientStream::DeliverTrailingHeaders(
   auto services = [&](uint32_t operation, int64_t arg) -> int64_t {
     switch (operation) {
       case 0: {
-        return static_cast<int64_t>(trailing_headers_frame_len_);
+        return static_cast<int64_t>(header_state_->trailing_length());
       }
       case 1: {
         net_log_.AddEvent(
@@ -1766,7 +1771,7 @@ bool QuicChromiumClientStream::DeliverTrailingHeaders(
       }
       case 2: {
         *headers = received_trailers().Clone();
-        *frame_len = trailing_headers_frame_len_;
+        *frame_len = header_state_->trailing_length();
         return 0;
       }
       case 3: {

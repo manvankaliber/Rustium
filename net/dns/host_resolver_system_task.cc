@@ -41,6 +41,7 @@
 #include "net/base/trace_constants.h"
 #include "net/dns/address_info.h"
 #include "net/dns/dns_names_util.h"
+#include "net/dns/dns_network_lookup.rs.h"
 #include "net/dns/dns_util.h"
 #include "net/dns/host_resolver.h"
 #include "net/dns/host_resolver_cache.h"
@@ -300,7 +301,8 @@ HostResolverSystemTask::HostResolverSystemTask(
       net_log_(job_net_log),
       network_(network),
       cache_params_(std::move(cache_params)),
-      priority_(priority) {
+      priority_(priority),
+      lookup_(dns_lookup_state::new_system_lookup()) {
   // Must have hostname if results are to be cached.
   CHECK(!cache_params_.has_value() || hostname_.has_value());
 
@@ -400,29 +402,29 @@ HostResolverSystemTask::ConvertSystemResults(std::string_view domain_name,
 void HostResolverSystemTask::StartLookupAttempt() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DCHECK(!was_completed());
-  ++attempt_number_;
+  const auto attempt =
+      lookup_->start_attempt(params_.max_retry_attempts, params_.retry_factor);
 
   net_log_.AddEventWithIntParams(
       NetLogEventType::HOST_RESOLVER_MANAGER_ATTEMPT_STARTED, "attempt_number",
-      attempt_number_);
+      attempt.number);
 
   // If the results aren't received within a given time, RetryIfNotComplete
   // will start a new attempt if none of the outstanding attempts have
   // completed yet.
   // Use a WeakPtr to avoid keeping the HostResolverSystemTask alive after
   // completion or cancellation.
-  if (attempt_number_ <= params_.max_retry_attempts) {
+  if (attempt.schedule_retry) {
     HostResolver::GetTaskRunner(priority_)->PostDelayedTask(
         FROM_HERE,
         base::BindOnce(&HostResolverSystemTask::StartLookupAttempt,
                        weak_ptr_factory_.GetWeakPtr()),
-        params_.unresponsive_delay *
-            std::pow(params_.retry_factor, attempt_number_ - 1));
+        params_.unresponsive_delay * attempt.retry_multiplier);
   }
 
   auto lookup_complete_cb =
       base::BindOnce(&HostResolverSystemTask::OnLookupComplete,
-                     weak_ptr_factory_.GetWeakPtr(), attempt_number_);
+                     weak_ptr_factory_.GetWeakPtr(), attempt.number);
 
   // If a hook has been installed, call it instead of posting a resolution task
   // to a worker thread.
@@ -458,15 +460,11 @@ void HostResolverSystemTask::OnLookupComplete(const uint32_t attempt_number,
   // and retries.
   weak_ptr_factory_.InvalidateWeakPtrs();
 
-  // If results are empty, we should return an error.
-  bool empty_list_on_ok = (error == OK && results.empty());
-  if (empty_list_on_ok) {
-    error = ERR_NAME_NOT_RESOLVED;
-  }
-
-  if (error != OK && NetworkChangeNotifier::IsOffline()) {
-    error = ERR_INTERNET_DISCONNECTED;
-  }
+  CHECK(lookup_->complete(attempt_number));
+  const bool empty = results.empty();
+  error = dns_lookup_state::normalize_result(
+      error, empty,
+      (error != OK || empty) && NetworkChangeNotifier::IsOffline());
 
   if (error != OK) {
     net_log_.EndEvent(NetLogEventType::HOST_RESOLVER_SYSTEM_TASK, [&] {

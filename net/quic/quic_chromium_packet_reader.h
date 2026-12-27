@@ -20,7 +20,13 @@
 namespace quic {
 class QuicClock;
 }  // namespace quic
+#include "third_party/rust/cxx/v1/cxx.h"
+
 namespace net {
+
+namespace quic_packet_state {
+struct Reader;
+}
 
 // If more than this many packets have been read or more than that many
 // milliseconds have passed, QuicChromiumPacketReader::StartReading() yields by
@@ -84,16 +90,12 @@ class NET_EXPORT_PRIVATE QuicChromiumPacketReader {
 
   raw_ptr<Visitor> visitor_;
   const bool use_read_multiple_;
-  bool read_pending_ = false;
-  int num_packets_read_ = 0;
+  rust::Box<quic_packet_state::Reader> state_;
   raw_ptr<const quic::QuicClock> clock_;  // Not owned.
-  int yield_after_packets_;
   quic::QuicTime::Delta yield_after_duration_;
-  quic::QuicTime yield_after_;
   scoped_refptr<IOBufferWithSize> read_buffer_;
   NetLogWithSource net_log_;
 
-  base::circular_deque<DatagramMetadata> pending_datagrams_;
 
   base::WeakPtrFactory<QuicChromiumPacketReader> weak_factory_{this};
 };

@@ -30,10 +30,16 @@
 #include "net/traffic_annotation/network_traffic_annotation.h"
 #include "net/url_request/url_request.h"
 #include "net/url_request/url_request_context.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 class GURL;
 
 namespace net {
+
+namespace dns_doh_body {
+struct Body;
+struct ReadPlan;
+}  // namespace dns_doh_body
 
 class ResolveContext;
 
@@ -85,6 +91,7 @@ class NET_EXPORT_PRIVATE DnsHTTPAttempt : public DnsAttempt,
 
  private:
   void StartAsync();
+  int ReadBody(const dns_doh_body::ReadPlan& plan);
 
   void ResponseCompleted(int net_error);
 
@@ -101,6 +108,7 @@ class NET_EXPORT_PRIVATE DnsHTTPAttempt : public DnsAttempt,
   const bool is_probe_;
   const RequestPriority request_priority_;
 
+  rust::Box<dns_doh_body::Body> body_;
   scoped_refptr<GrowableIOBuffer> buffer_;
   std::unique_ptr<DnsQuery> query_;
   CompletionOnceCallback callback_;

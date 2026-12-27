@@ -5,9 +5,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "net/http/http_stream_parser_rust_original.h"
-
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -37,11 +36,13 @@
 #include "net/base/upload_data_stream.h"
 #include "net/http/http_chunked_decoder.h"
 #include "net/http/http_connection_info.h"
+#include "net/http/http_framing_reference.h"
 #include "net/http/http_log_util.h"
 #include "net/http/http_request_headers.h"
 #include "net/http/http_response_headers.h"
 #include "net/http/http_response_info.h"
 #include "net/http/http_status_code.h"
+#include "net/http/http_stream_parser_rust_original.h"
 #include "net/http/http_util.h"
 #include "net/log/net_log_event_type.h"
 #include "net/socket/ssl_client_socket.h"
@@ -1020,7 +1021,8 @@ int HttpStreamParserOriginal::FindAndParseResponseHeaders(int new_bytes) {
   // Look for the start of the status line, if it hasn't been found yet.
   if (response_header_start_offset_ == std::string::npos) {
     response_header_start_offset_ =
-        HttpUtil::LocateStartOfStatusLine(read_buf_->span_before_offset());
+        http_framing_reference::LocateStartOfStatusLine(
+            read_buf_->span_before_offset());
   }
 
   if (response_header_start_offset_ != std::string::npos) {
@@ -1034,8 +1036,8 @@ int HttpStreamParserOriginal::FindAndParseResponseHeaders(int new_bytes) {
         (base::ClampedNumeric<size_t>(read_buf_->offset()) - new_bytes - 3)
             .RawValue();
     size_t search_start = std::max(response_header_start_offset_, lower_bound);
-    end_offset = HttpUtil::LocateEndOfHeaders(read_buf_->span_before_offset(),
-                                              search_start);
+    end_offset = http_framing_reference::LocateEndOfHeaders(
+        read_buf_->span_before_offset(), search_start);
   } else if (read_buf_->offset() >= 8) {
     // Enough data to decide that this is an HTTP/0.9 response.
     // 8 bytes = (4 bytes of junk) + "http".length()
@@ -1057,10 +1059,16 @@ int HttpStreamParserOriginal::ParseResponseHeaders(size_t end_offset) {
 
   if (response_header_start_offset_ != std::string::npos) {
     received_bytes_ += base::ByteSize(end_offset);
-    headers = HttpResponseHeaders::TryToCreate(
-        base::as_string_view(read_buf_->everything().first(end_offset)));
-    if (!headers)
+    const auto input =
+        base::as_string_view(read_buf_->everything().first(end_offset));
+    if (input.find('\0') != std::string_view::npos ||
+        input.size() > std::numeric_limits<int>::max()) {
       return ERR_INVALID_HTTP_RESPONSE;
+    }
+    // Keep the wire conversion independent of the production parser. The
+    // response object and its public accessors remain common to both paths.
+    headers = base::MakeRefCounted<HttpResponseHeaders>(
+        http_framing_reference::AssembleRawHeaders(input));
     has_seen_status_line_ = true;
   } else {
     // Enough data was read -- there is no status line, so this is HTTP/0.9, or

@@ -21,6 +21,7 @@
 #include "net/base/io_buffer.h"
 #include "net/base/net_errors.h"
 #include "net/socket/socket.h"
+#include "net/socket/socket_bio.rs.h"
 #include "net/socket/stream_socket.h"
 #include "net/ssl/openssl_ssl_util.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
@@ -68,6 +69,7 @@ SocketBIOAdapter::SocketBIOAdapter(StreamSocket* socket,
     : socket_(socket),
       read_buffer_capacity_(read_buffer_capacity),
       write_buffer_capacity_(write_buffer_capacity),
+      duplex_(socket_bio::new_duplex(write_buffer_capacity)),
       delegate_(delegate) {
   bio_.reset(BIO_new(BIOMethod()));
   BIO_set_data(bio_.get(), this);
@@ -88,7 +90,7 @@ SocketBIOAdapter::~SocketBIOAdapter() {
 
 bool SocketBIOAdapter::HasPendingReadData() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  return read_result_ > 0;
+  return duplex_->read_buffered();
 }
 
 size_t SocketBIOAdapter::GetAllocationSize() const {
@@ -107,108 +109,64 @@ int SocketBIOAdapter::BIORead(base::span<uint8_t> out) {
   if (out.empty()) {
     return 0;
   }
-
-  // If there is no result available synchronously, report any Write() errors
-  // that were observed. Otherwise the application may have encountered a socket
-  // error while writing that would otherwise not be reported until the
-  // application attempted to write again - which it may never do. See
-  // https://crbug.com/249848.
-  if (write_error_ != OK && write_error_ != ERR_IO_PENDING &&
-      (read_result_ == 0 || read_result_ == ERR_IO_PENDING)) {
-    OpenSSLPutNetError(FROM_HERE, write_error_);
-    return -1;
-  }
-
-  if (read_result_ == 0) {
-    // Instantiate the read buffer and read from the socket. Although only |len|
-    // bytes were requested, intentionally read to the full buffer size. The SSL
-    // layer reads the record header and body in separate reads to avoid
-    // overreading, but issuing one is more efficient. SSL sockets are not
-    // reused after shutdown for non-SSL traffic, so overreading is fine.
-    CHECK(!read_buffer_);
-    CHECK_EQ(0u, read_offset_);
-    read_buffer_ =
-        base::MakeRefCounted<IOBufferWithSize>(read_buffer_capacity_);
-    read_result_ = ERR_IO_PENDING;
-    int result = socket_->ReadIfReady(
-        read_buffer_.get(), read_buffer_capacity_,
-        base::BindOnce(&SocketBIOAdapter::OnSocketReadIfReadyComplete,
-                       weak_factory_.GetWeakPtr()));
-    if (result == ERR_IO_PENDING)
-      read_buffer_ = nullptr;
-    if (result == ERR_READ_IF_READY_NOT_IMPLEMENTED) {
-      result = socket_->Read(read_buffer_.get(), read_buffer_capacity_,
-                             read_callback_);
+  using socket_bio::ReadKind;
+  for (;;) {
+    const auto plan = duplex_->next_read(out.size());
+    switch (plan.kind) {
+      case ReadKind::Start: {
+        CHECK(!read_buffer_);
+        read_buffer_ =
+            base::MakeRefCounted<IOBufferWithSize>(read_buffer_capacity_);
+        int result = socket_->ReadIfReady(
+            read_buffer_.get(), read_buffer_capacity_,
+            base::BindOnce(&SocketBIOAdapter::OnSocketReadIfReadyComplete,
+                           weak_factory_.GetWeakPtr()));
+        if (result == ERR_IO_PENDING) {
+          // A readiness wait takes no ownership of the supplied buffer.
+          read_buffer_ = nullptr;
+        } else if (result == ERR_READ_IF_READY_NOT_IMPLEMENTED) {
+          result = socket_->Read(read_buffer_.get(), read_buffer_capacity_,
+                                 read_callback_);
+        }
+        if (result != ERR_IO_PENDING) {
+          HandleSocketReadResult(result);
+        }
+        break;
+      }
+      case ReadKind::Wait:
+        BIO_set_retry_read(bio());
+        return -1;
+      case ReadKind::Error:
+        OpenSSLPutNetError(FROM_HERE, plan.result);
+        return -1;
+      case ReadKind::Copy:
+        out.copy_prefix_from(read_buffer_->span().subspan(
+            plan.offset, static_cast<size_t>(plan.result)));
+        if (plan.release) {
+          read_buffer_ = nullptr;
+        }
+        return plan.result;
     }
-    if (result != ERR_IO_PENDING) {
-      // `HandleSocketReadResult` will update `read_result_` based on `result`.
-      HandleSocketReadResult(result);
-    }
   }
-
-  // There is a pending Read(). Inform the caller to retry when it completes.
-  if (read_result_ == ERR_IO_PENDING) {
-    BIO_set_retry_read(bio());
-    return -1;
-  }
-
-  // If the last Read() failed, report the error.
-  if (read_result_ < 0) {
-    OpenSSLPutNetError(FROM_HERE, read_result_);
-    return -1;
-  }
-
-  // Report the result of the last Read() if non-empty.
-  const auto read_result_s = static_cast<size_t>(read_result_);
-  CHECK_LT(read_offset_, read_result_s);
-  base::span<const uint8_t> read_data = read_buffer_->span().subspan(
-      read_offset_, std::min(out.size(), read_result_s - read_offset_));
-  out.copy_prefix_from(read_data);
-  read_offset_ += read_data.size();
-
-  // Release the buffer when empty.
-  if (read_offset_ == read_result_s) {
-    read_buffer_ = nullptr;
-    read_offset_ = 0;
-    read_result_ = 0;
-  }
-
-  return read_data.size();
 }
 
 void SocketBIOAdapter::HandleSocketReadResult(int result) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  CHECK_NE(ERR_IO_PENDING, result);
-  CHECK_EQ(ERR_IO_PENDING, read_result_);
-
-  // If an EOF, canonicalize to ERR_CONNECTION_CLOSED here, so that higher
-  // levels don't report success.
-  if (result == 0)
-    result = ERR_CONNECTION_CLOSED;
-
-  read_result_ = result;
-
-  // The read buffer is no longer needed.
-  if (read_result_ <= 0)
+  duplex_->read_result(result, false);
+  if (!duplex_->read_buffered()) {
     read_buffer_ = nullptr;
+  }
 }
 
 void SocketBIOAdapter::OnSocketReadComplete(int result) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  CHECK_EQ(ERR_IO_PENDING, read_result_);
-
   HandleSocketReadResult(result);
   delegate_->OnReadReady();
 }
 
 void SocketBIOAdapter::OnSocketReadIfReadyComplete(int result) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  CHECK_EQ(ERR_IO_PENDING, read_result_);
-  CHECK_GE(OK, result);
-
-  // Do not use HandleSocketReadResult() because result == OK doesn't mean EOF.
-  read_result_ = result;
-
+  duplex_->read_result(result, true);
   delegate_->OnReadReady();
 }
 
@@ -217,156 +175,78 @@ int SocketBIOAdapter::BIOWrite(base::span<const uint8_t> in) {
   if (in.empty()) {
     return 0;
   }
-
-  // If the write buffer is not empty, there must be a pending Write() to flush
-  // it.
-  CHECK(write_buffer_used_ == 0 || write_error_ == ERR_IO_PENDING);
-
-  // If a previous Write() failed, report the error.
-  if (write_error_ != OK && write_error_ != ERR_IO_PENDING) {
-    OpenSSLPutNetError(FROM_HERE, write_error_);
-    return -1;
-  }
-
-  // Instantiate the write buffer if needed.
-  if (!write_buffer_) {
-    CHECK_EQ(0u, write_buffer_used_);
-    write_buffer_ = base::MakeRefCounted<GrowableIOBuffer>();
-    write_buffer_->SetCapacity(write_buffer_capacity_);
-  }
-
-  // If the ring buffer is full, inform the caller to try again later.
-  if (write_buffer_used_ == static_cast<size_t>(write_buffer_->capacity())) {
+  const auto plan = duplex_->append(in.size());
+  if (plan.result == ERR_IO_PENDING) {
     BIO_set_retry_write(bio());
     return -1;
   }
-
-  int bytes_copied = 0;
-
-  // If there is space after the offset, fill it.
-  const auto remaining_capacity =
-      base::checked_cast<size_t>(write_buffer_->RemainingCapacity());
-  if (write_buffer_used_ < remaining_capacity) {
-    base::span<const uint8_t> chunk =
-        in.first(std::min(remaining_capacity - write_buffer_used_, in.size()));
-    write_buffer_->span().subspan(write_buffer_used_).copy_prefix_from(chunk);
-    in = in.subspan(chunk.size());
-    bytes_copied += chunk.size();
-    write_buffer_used_ += chunk.size();
+  if (plan.result < 0) {
+    OpenSSLPutNetError(FROM_HERE, plan.result);
+    return -1;
   }
-
-  // If there is still space for remaining data, try to wrap around.
-  if (in.size() > 0 && write_buffer_used_ < base::checked_cast<size_t>(
-                                                write_buffer_->capacity())) {
-    // If there were any room after the offset, the previous branch would have
-    // filled it.
-    CHECK_LE(remaining_capacity, write_buffer_used_);
-    const size_t write_offset = write_buffer_used_ - remaining_capacity;
-    base::span<const uint8_t> chunk = in.first(
-        std::min(in.size(), write_buffer_->capacity() - write_buffer_used_));
-    write_buffer_->everything().subspan(write_offset).copy_prefix_from(chunk);
-    in = in.subspan(chunk.size());
-    bytes_copied += chunk.size();
-    write_buffer_used_ += chunk.size();
+  if (!write_buffer_) {
+    write_buffer_ = base::MakeRefCounted<GrowableIOBuffer>();
+    write_buffer_->SetCapacity(write_buffer_capacity_);
   }
-
-  // Either the buffer is now full or there is no more input.
-  CHECK(in.empty() ||
-        write_buffer_used_ == static_cast<size_t>(write_buffer_->capacity()));
-
-  // Schedule a socket Write() if necessary. (The ring buffer may previously
-  // have been empty.)
+  // The write in flight can refer to an earlier part of this allocation.
+  auto ring = write_buffer_->everything();
+  ring.subspan(plan.offset, plan.first).copy_from(in.take_first(plan.first));
+  if (plan.second) {
+    ring.first(plan.second).copy_from(in.first(plan.second));
+  }
   SocketWrite();
-
-  // If a read-interrupting write error was synchronously discovered,
-  // asynchronously notify OnReadReady. See https://crbug.com/249848. Avoid
-  // reentrancy by deferring it to a later event loop iteration.
-  if (write_error_ != OK && write_error_ != ERR_IO_PENDING &&
-      read_result_ == ERR_IO_PENDING) {
+  if (duplex_->signal_read_error()) {
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE, base::BindOnce(&SocketBIOAdapter::CallOnReadReady,
                                   weak_factory_.GetWeakPtr()));
   }
-
-  return bytes_copied;
+  return plan.result;
 }
 
 void SocketBIOAdapter::SocketWrite() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  while (write_error_ == OK && write_buffer_used_ > 0) {
-    const auto write_size = static_cast<int>(std::min(
-        write_buffer_used_,
-        base::checked_cast<size_t>(write_buffer_->RemainingCapacity())));
-
-    write_error_ = ERR_IO_PENDING;
-    int result = socket_->Write(write_buffer_.get(), write_size,
-                                write_callback_, kTrafficAnnotation);
-
-    if (result != ERR_IO_PENDING) {
-      // `HandleSocketWriteResult` will update `write_error_` based on `result.
-      HandleSocketWriteResult(result);
+  while (const int size = duplex_->begin_write()) {
+    const int result = socket_->Write(write_buffer_.get(), size,
+                                      write_callback_, kTrafficAnnotation);
+    if (result == ERR_IO_PENDING) {
+      return;
     }
+    HandleSocketWriteResult(result);
   }
 }
 
-void SocketBIOAdapter::HandleSocketWriteResult(int result) {
+bool SocketBIOAdapter::HandleSocketWriteResult(int result) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  CHECK_NE(ERR_IO_PENDING, result);
-  CHECK_EQ(ERR_IO_PENDING, write_error_);
-
-  if (result < 0) {
-    write_error_ = result;
-
-    // The write buffer is no longer needed.
+  const auto update = duplex_->write_result(result);
+  if (update.empty) {
     write_buffer_ = nullptr;
-    write_buffer_used_ = 0;
-    return;
+  } else {
+    write_buffer_->set_offset(update.offset);
   }
-
-  // Advance the ring buffer.
-  CHECK_LE(static_cast<size_t>(result), write_buffer_used_);
-  CHECK_LE(result, write_buffer_->RemainingCapacity());
-  write_buffer_->set_offset(write_buffer_->offset() + result);
-  write_buffer_used_ -= result;
-  if (write_buffer_->RemainingCapacity() == 0)
-    write_buffer_->set_offset(0);
-  write_error_ = OK;
-
-  // Release the write buffer if empty.
-  if (write_buffer_used_ == 0)
-    write_buffer_ = nullptr;
+  return update.full;
 }
 
 void SocketBIOAdapter::OnSocketWriteComplete(int result) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  CHECK_EQ(ERR_IO_PENDING, write_error_);
-
-  bool was_full =
-      write_buffer_used_ == static_cast<size_t>(write_buffer_->capacity());
-
-  HandleSocketWriteResult(result);
+  const bool was_full = HandleSocketWriteResult(result);
   SocketWrite();
-
-  // If transitioning from being unable to accept data to being able to, signal
-  // OnWriteReady.
   if (was_full) {
     base::WeakPtr<SocketBIOAdapter> guard(weak_factory_.GetWeakPtr());
     delegate_->OnWriteReady();
-    // OnWriteReady may delete the adapter.
-    if (!guard)
+    if (!guard) {
       return;
+    }
   }
-
-  // Write errors are fed back into BIO_read once the read buffer is empty. If
-  // BIO_read is currently blocked, signal early that a read result is ready.
-  if (result < 0 && read_result_ == ERR_IO_PENDING)
+  if (result < 0 && duplex_->read_pending()) {
     delegate_->OnReadReady();
+  }
 }
 
 void SocketBIOAdapter::CallOnReadReady() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (read_result_ == ERR_IO_PENDING)
+  if (duplex_->read_pending()) {
     delegate_->OnReadReady();
+  }
 }
 
 SocketBIOAdapter* SocketBIOAdapter::GetAdapter(BIO* bio) {

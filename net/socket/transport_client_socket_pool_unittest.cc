@@ -2607,6 +2607,48 @@ TEST_P(TransportClientSocketPoolTest,
 }
 
 TEST_P(TransportClientSocketPoolTest,
+       PreconnectSyncErrorStopsWithoutRecreatingTheGroup) {
+  AddScopedFeatureList().InitAndEnableFeature(
+      features::kEnableErrorCodePropagationForPreconnect);
+  session_deps_.host_resolver->set_synchronous_mode(true);
+  client_socket_factory_.set_default_client_socket_type(
+      MockTransportClientSocketFactory::Type::kFailing);
+  base::test::TestFuture<bool, std::unique_ptr<ClientSocketHandle>> result;
+  EXPECT_THAT(pool_->RequestSockets(group_id_, params_, std::nullopt, 3,
+                                    result.GetCallback(), NetLogWithSource()),
+              IsOk());
+  RunUntilIdle();
+  EXPECT_EQ(1, client_socket_factory_.allocation_count());
+  EXPECT_FALSE(pool_->HasGroupForTesting(group_id_));
+  EXPECT_FALSE(result.IsReady());
+}
+
+TEST_P(TransportClientSocketPoolTest,
+       PendingPreconnectThenSyncFailureCompletesBarrier) {
+  AddScopedFeatureList().InitAndEnableFeature(
+      features::kEnableErrorCodePropagationForPreconnect);
+  session_deps_.host_resolver->set_synchronous_mode(true);
+  using Factory = MockTransportClientSocketFactory;
+  Factory::Rule rules[] = {Factory::Rule(Factory::Type::kPending),
+                           Factory::Rule(Factory::Type::kFailing),
+                           Factory::Rule(Factory::Type::kUnexpected)};
+  client_socket_factory_.SetRules(rules);
+  base::test::TestFuture<bool, std::unique_ptr<ClientSocketHandle>> result;
+  EXPECT_THAT(pool_->RequestSockets(group_id_, params_, std::nullopt, 3,
+                                    result.GetCallback(), NetLogWithSource()),
+              IsError(ERR_IO_PENDING));
+  EXPECT_EQ(2, client_socket_factory_.allocation_count());
+  EXPECT_FALSE(result.IsReady());
+  RunUntilIdle();
+  ASSERT_TRUE(result.IsReady());
+  EXPECT_TRUE(result.Get<bool>());
+  ASSERT_TRUE(result.Get<std::unique_ptr<ClientSocketHandle>>());
+  EXPECT_TRUE(
+      result.Get<std::unique_ptr<ClientSocketHandle>>()->is_initialized());
+  EXPECT_EQ(2, client_socket_factory_.allocation_count());
+}
+
+TEST_P(TransportClientSocketPoolTest,
        ErrorCodePropagationForPreconnect_Enabled) {
   AddScopedFeatureList().InitAndEnableFeature(
       features::kEnableErrorCodePropagationForPreconnect);

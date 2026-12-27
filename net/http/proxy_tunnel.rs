@@ -2,8 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+mod proxy_connect_state;
+
 // Keep the response policy shared by HTTP/1, HTTP/2 and QUIC CONNECT.
-// Transports retain their own framing checks, stream state and callbacks.
+// Native adapters retain framing checks, IO resources and callbacks.
 #[cxx::bridge(namespace = "net::proxy_tunnel")]
 mod ffi {
     #[derive(Debug, PartialEq, Eq)]
@@ -131,23 +133,29 @@ fn multiplexed_next(
     result: i32,
     input: MultiplexedInput,
 ) -> MultiplexedStep {
+    use proxy_connect_state::{next_after, Completion, Next};
     use MultiplexedStep as Step;
-    match step {
-        Step::GenerateToken if result == 0 => Step::CalculateHeaders,
-        Step::CalculateHeaders if result == 0 => Step::SendRequest,
-        Step::SendRequest if result >= 0 => Step::ReadHeaders,
-        Step::ReadHeaders if result >= 0 => {
-            if input.http_1_or_later {
-                Step::ProcessHeaders
-            } else {
-                Step::Reject
-            }
-        }
-        Step::ProcessHeaders if result == 0 => match response_action(input.status) {
+    let completion = match step {
+        Step::GenerateToken => Completion::Token,
+        Step::CalculateHeaders => Completion::RequestHeaders,
+        Step::SendRequest => Completion::Send,
+        Step::ReadHeaders => Completion::Read,
+        Step::ProcessHeaders => Completion::ResponseHeaders,
+        _ => return Step::Disconnected,
+    };
+    // Both transports enter ReadHeaders. Their adapters decide whether to
+    // invoke the read operation or wait for a stream callback.
+    match next_after(completion, result, input.http_1_or_later) {
+        Next::CalculateHeaders => Step::CalculateHeaders,
+        Next::SendRequest => Step::SendRequest,
+        Next::ReadReply => Step::ReadHeaders,
+        Next::ProcessHeaders => Step::ProcessHeaders,
+        Next::ProcessCode => match response_action(input.status) {
             ResponseAction::Establish => Step::Open,
             ResponseAction::Authenticate => Step::Challenge,
             _ => Step::Reject,
         },
+        _ if completion == Completion::Read && result >= 0 => Step::Reject,
         _ => Step::Disconnected,
     }
 }

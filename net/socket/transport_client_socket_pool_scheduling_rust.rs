@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 mod socket_pool_policy;
+mod transport_pool;
 
 // Each nibble is an eligible group's native RequestPriority in native GroupId
 // map order. `previous` is -1 when no earlier batch has a winner. Returning

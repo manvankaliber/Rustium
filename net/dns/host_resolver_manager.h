@@ -435,7 +435,8 @@ class NET_EXPORT HostResolverManager
       std::string_view hostname,
       DnsQueryTypeSet query_types,
       bool default_family_due_to_no_ipv6,
-      const std::deque<TaskType>& tasks);
+      size_t task_count,
+      std::optional<TaskType> first_task);
 
   // Iff |key| is for a localhost name (RFC 6761) and address DNS query type,
   // returns a results entry with the loopback IP.

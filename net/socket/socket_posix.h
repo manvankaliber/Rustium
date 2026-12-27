@@ -16,8 +16,12 @@
 #include "net/base/net_export.h"
 #include "net/socket/socket_descriptor.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+namespace socket_io {
+struct Descriptor;
+}  // namespace socket_io
 
 class IOBuffer;
 struct SockaddrStorage;
@@ -112,22 +116,25 @@ class NET_EXPORT_PRIVATE SocketPosix
   void OnFileCanWriteWithoutBlocking(int fd) override;
 
   int DoAccept(std::unique_ptr<SocketPosix>* socket);
-  void AcceptCompleted();
 
   int DoConnect();
-  void ConnectCompleted();
+  int ConnectStatus() const;
+  bool CheckConnected(bool idle) const;
 
   int DoRead(IOBuffer* buf, int buf_len);
-  void RetryRead(int rv);
-  void ReadCompleted();
+  int StartRead(IOBuffer* buffer,
+                int length,
+                CompletionOnceCallback callback,
+                bool notify);
+  int ReadOrWatch(IOBuffer* buffer, int length);
 
   int DoWrite(IOBuffer* buf, int buf_len);
-  void WriteCompleted();
 
   // |close_socket| indicates whether the socket should also be closed.
   void StopWatchingAndCleanUp(bool close_socket);
 
   SocketDescriptor socket_fd_;
+  rust::Box<socket_io::Descriptor> descriptor_;
 
   base::MessagePumpForIO::FdWatchController accept_socket_watcher_;
   raw_ptr<std::unique_ptr<SocketPosix>> accept_socket_;
@@ -135,23 +142,14 @@ class NET_EXPORT_PRIVATE SocketPosix
 
   base::MessagePumpForIO::FdWatchController read_socket_watcher_;
 
-  // Non-null when a Read() is in progress.
+  // ReadIfReady only retains the callback.
   scoped_refptr<IOBuffer> read_buf_;
-  int read_buf_len_ = 0;
   CompletionOnceCallback read_callback_;
-
-  // Non-null when a ReadIfReady() is in progress.
-  CompletionOnceCallback read_if_ready_callback_;
 
   base::MessagePumpForIO::FdWatchController write_socket_watcher_;
   scoped_refptr<IOBuffer> write_buf_;
-  int write_buf_len_ = 0;
   // External callback; called when write or connect is complete.
   CompletionOnceCallback write_callback_;
-
-  // A connect operation is pending. In this case, |write_callback_| needs to be
-  // called when connect is complete.
-  bool waiting_connect_ = false;
 
   std::unique_ptr<SockaddrStorage> peer_address_;
 

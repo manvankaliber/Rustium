@@ -2,12 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "base/memory/raw_ref.h"
 #include "net/dns/dns_transaction.h"
 
 #include <stdint.h>
 
 #include <algorithm>
+#include <array>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <set>
@@ -20,12 +21,14 @@
 #include "base/base64url.h"
 #include "base/containers/circular_deque.h"
 #include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/location.h"
 #include "base/memory/ptr_util.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/raw_ref.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/safe_ref.h"
 #include "base/memory/weak_ptr.h"
@@ -60,8 +63,10 @@
 #include "net/dns/dns_config.h"
 #include "net/dns/dns_http_attempt.h"
 #include "net/dns/dns_names_util.h"
+#include "net/dns/dns_network_lookup.rs.h"
 #include "net/dns/dns_platform_attempt_factory.h"
 #include "net/dns/dns_query.h"
+#include "net/dns/dns_request_family_ffi.h"
 #include "net/dns/dns_response.h"
 #include "net/dns/dns_response_result_extractor.h"
 #include "net/dns/dns_server_iterator.h"
@@ -95,10 +100,6 @@
 #include "net/url_request/url_request_context.h"
 #include "net/url_request/url_request_context_builder.h"
 #include "url/url_constants.h"
-
-#include <array>
-#include <iterator>
-#include "net/dns/dns_request_family_ffi.h"
 namespace net {
 
 namespace {
@@ -355,6 +356,7 @@ class DnsTransactionImpl final : public DnsTransaction {
         fast_timeout_(fast_timeout),
         net_log_(NetLogWithSource::Make(NetLog::Get(),
                                         NetLogSourceType::DNS_TRANSACTION)),
+        state_(dns_lookup_state::new_transaction_state()),
         resolve_context_(resolve_context->AsSafeRef()) {
     DCHECK(session_.get());
     DCHECK(!hostname_.empty());
@@ -406,6 +408,14 @@ class DnsTransactionImpl final : public DnsTransaction {
     raw_ptr<const DnsAttempt, AcrossTasksDanglingUntriaged> attempt;
   };
 
+  base::span<const uint8_t> CurrentQueryName() const {
+    const auto name = state_->front_name();
+    CHECK(!name.empty());
+    // SAFETY: Rust returns the current wire name as a contiguous slice. The
+    // callers consume it synchronously without mutating the search queue.
+    return UNSAFE_BUFFERS(base::span(name.data(), name.size()));
+  }
+
   // Used in UMA (DNS.AttemptType). Do not renumber or remove values.
   enum class DnsAttemptType {
     kUdp = 0,
@@ -446,26 +456,34 @@ class DnsTransactionImpl final : public DnsTransaction {
             case 0: return W(!t->callback_.is_null());
             case 1: return W(static_cast<int>(t->attempt_mode_));
             case 2: return W(t->fast_timeout_);
-            case 3: return W(t->had_tcp_retry_);
+            case 3:
+              return W(t->state_->tcp_retried());
             case 4: return W(t->target_network_ != handles::kInvalidNetworkHandle);
             case 5: return W(t->attempts_.empty());
             case 6: return W(t->session_->udp_tracker()->low_entropy());
             case 8: return W(t->session_->config().append_to_multi_label_name);
             case 9: return W(t->session_->config().ndots);
-            case 10: return W(t->attempts_count_for_current_name_);
+            case 10:
+              return W(t->state_->attempt_count());
             case 11: return W(t->qtype_);
             case 13: return W(t->session_->config().attempts);
             case 14: return W(base::FeatureList::IsEnabled(features::kDnsPlatformFailFastAndRetry));
             case 15: return W(features::kDnsPlatformCancelPreviousAttemptOnRetry.Get());
-            case 17: return W(t->qnames_.size());
+            case 17:
+              return W(t->state_->name_count());
             default: NOTREACHED();
           }
         case O::kWrite:
           switch (in.x) {
             case 1: t->callback_ = std::move(incoming_callback); break;
-            case 2: t->had_tcp_retry_ = in.y; break;
-            case 3: t->attempts_count_for_current_name_ = in.y; break;
-            case 4: t->qnames_initial_size_ = in.y; break;
+            case 2:
+              t->state_->set_tcp_retried(in.y);
+              break;
+            case 3:
+              t->state_->set_attempt_count(in.y);
+              break;
+            case 4:
+              break;  // Legacy initial count has no consumer.
             default: NOTREACHED();
           }
           return {};
@@ -477,7 +495,10 @@ class DnsTransactionImpl final : public DnsTransaction {
             case 3: DCHECK_GT(t->session_->config().nameservers.size(), 0u); break;
             case 4: DCHECK(!t->session_->config().doh_config.servers().empty()); break;
             case 5: DCHECK(t->dns_server_iterator_); break;
-            case 6: DCHECK(Get(in.a)); DCHECK(!t->had_tcp_retry_); break;
+            case 6:
+              DCHECK(Get(in.a));
+              DCHECK(!t->state_->tcp_retried());
+              break;
             case 7: DCHECK(!t->fast_timeout_); DCHECK(!t->timer_.IsRunning()); DCHECK(!t->callback_.is_null()); break;
             case 8: DCHECK(Get(in.a)); DCHECK(Get(in.a)->GetResponse()); break;
             case 9: DCHECK(Get(in.a) == t->attempts_.back().get()); break;
@@ -497,7 +518,8 @@ class DnsTransactionImpl final : public DnsTransaction {
         case O::kLogStart:
           t->net_log_.BeginEvent(NetLogEventType::DNS_TRANSACTION, [&] { return NetLogStartParams(t->hostname_, t->qtype_); }); return {};
         case O::kLogQuery: {
-          auto name = dns_names_util::NetworkToDottedName(t->qnames_.front());
+          auto name =
+              dns_names_util::NetworkToDottedName(t->CurrentQueryName());
           t->net_log_.BeginEventWithStringParams(NetLogEventType::DNS_TRANSACTION_QUERY, "qname", name.value_or("???MALFORMED_NAME???")); return {};
         }
         case O::kLogQueryEnd: t->net_log_.EndEventWithNetErrorCode(NetLogEventType::DNS_TRANSACTION_QUERY, in.x); return {};
@@ -521,8 +543,12 @@ class DnsTransactionImpl final : public DnsTransaction {
         case O::kEncodedByte: return W(0, labeled->at(in.a));
         case O::kPushBase:
           switch (in.x) {
-            case 0: t->qnames_.push_back(*labeled); break;
-            case 1: t->qnames_.push_back(std::move(*labeled)); break;
+            case 0:
+              t->state_->push_name(base::SpanToRustSlice(*labeled));
+              break;
+            case 1:
+              t->state_->push_name(base::SpanToRustSlice(*labeled));
+              break;
             default: NOTREACHED();
           }
           return {};
@@ -530,9 +556,14 @@ class DnsTransactionImpl final : public DnsTransaction {
         case O::kEncodeSuffix:
           suffix = dns_names_util::DottedNameToNetwork(base::StrCat({t->hostname_, ".", t->session_->config().search.at(in.a)}), true); return W(suffix.has_value());
         case O::kEncodedLength: return W(0, suffix->size());
-        case O::kPushSuffix: t->qnames_.push_back(std::move(*suffix)); return {};
-        case O::kQnamesEmpty: return W(t->qnames_.empty());
-        case O::kPopQname: t->qnames_.pop_front(); return {};
+        case O::kPushSuffix:
+          t->state_->push_name(base::SpanToRustSlice(*suffix));
+          return {};
+        case O::kQnamesEmpty:
+          return W(t->state_->name_count() == 0);
+        case O::kPopQname:
+          t->state_->pop_name();
+          return {};
         case O::kClearAttemptsAll: t->attempts_.clear(); return {};
         case O::kResetIterator:
           switch (in.x) {
@@ -547,7 +578,10 @@ class DnsTransactionImpl final : public DnsTransaction {
         case O::kNextQueryId: query_id = t->session_->NextQueryId(); return W(query_id);
         case O::kPrepareClassicQuery:
           switch (in.x) {
-            case 1: query = std::make_unique<DnsQuery>(query_id, t->qnames_.front(), t->qtype_, t->opt_rdata_); break;
+            case 1:
+              query = std::make_unique<DnsQuery>(
+                  query_id, t->CurrentQueryName(), t->qtype_, t->opt_rdata_);
+              break;
             case 0: query = t->attempts_.front()->GetQuery()->CloneWithNewId(query_id); break;
             default: NOTREACHED();
           }
@@ -555,7 +589,11 @@ class DnsTransactionImpl final : public DnsTransaction {
         case O::kCloneRetryQuery: query = Get(in.a)->GetQuery()->CloneWithNewId(query_id); return {};
         case O::kPrepareHttp:
           switch (in.x) {
-            case 1: query = std::make_unique<DnsQuery>(0, t->qnames_.front(), t->qtype_, t->opt_rdata_, DnsQuery::PaddingStrategy::BLOCK_LENGTH_128); break;
+            case 1:
+              query = std::make_unique<DnsQuery>(
+                  0, t->CurrentQueryName(), t->qtype_, t->opt_rdata_,
+                  DnsQuery::PaddingStrategy::BLOCK_LENGTH_128);
+              break;
             case 0: query = std::make_unique<DnsQuery>(*t->attempts_.front()->GetQuery()); break;
             default: NOTREACHED();
           }
@@ -576,7 +614,12 @@ class DnsTransactionImpl final : public DnsTransaction {
           AppendDnsHTTPAttempt(t->resolve_context_->GetWeakPtr(), t->session_.get(), in.a, std::move(query), &t.get().attempts_, t->resolve_context_->url_request_context(), t->request_priority_, false);
           return W(0, Retain(t->attempts_.back().get()));
         case O::kConstructPlatform:
-          t->attempts_.push_back(t->resolve_context_->url_request_context()->dns_platform_attempt_factory()->CreateDnsPlatformAttempt(in.a, t->qnames_.front(), t->qtype_, t->target_network_, t->net_log_)); return W(0, Retain(t->attempts_.back().get()));
+          t->attempts_.push_back(t->resolve_context_->url_request_context()
+                                     ->dns_platform_attempt_factory()
+                                     ->CreateDnsPlatformAttempt(
+                                         in.a, t->CurrentQueryName(), t->qtype_,
+                                         t->target_network_, t->net_log_));
+          return W(0, Retain(t->attempts_.back().get()));
         case O::kStartAttempt: {
           DnsAttempt* attempt = t->attempts_.at(in.b).get(); DCHECK(attempt == Get(in.a));
           const int result = attempt->Start(base::BindOnce(&DnsTransactionImpl::OnAttemptComplete, base::Unretained(&t.get()), static_cast<uint32_t>(in.b), !!in.x, base::TimeTicks::Now()));
@@ -641,7 +684,7 @@ class DnsTransactionImpl final : public DnsTransaction {
     raw_ptr<const DnsResponse> response = nullptr;
   };
 
-  // Prepares |qnames_| according to the DnsConfig.
+  // Prepares the search queue according to the DnsConfig.
   int PrepareSearch() {
     RustFrame frame(*this);
     return frame.Run(dns_request_family::TransactionEvent::kPrepare).x;
@@ -672,12 +715,14 @@ class DnsTransactionImpl final : public DnsTransaction {
     return frame.Result(frame.Run(dns_request_family::TransactionEvent::kClassic));
 }
 
-  // Makes another attempt at the current name, |qnames_.front()|, using the
-  // next nameserver.
-  AttemptResult MakeUdpAttempt(size_t server_index,
-                               std::unique_ptr<DnsQuery> query) {
-    RustFrame frame(*this); frame.query = std::move(query);
-    return frame.Result(frame.Run(dns_request_family::TransactionEvent::kUdp, dns_request_family::W(0, server_index)));
+// Makes another attempt at the current name using the
+// next nameserver.
+AttemptResult MakeUdpAttempt(size_t server_index,
+                             std::unique_ptr<DnsQuery> query) {
+  RustFrame frame(*this);
+  frame.query = std::move(query);
+  return frame.Result(frame.Run(dns_request_family::TransactionEvent::kUdp,
+                                dns_request_family::W(0, server_index)));
 }
 
   AttemptResult MakeHTTPAttempt() {
@@ -725,7 +770,9 @@ class DnsTransactionImpl final : public DnsTransaction {
       const auto& owner = static_cast<View*>(context)->transaction.get();
       using O = dns_request_family::TransactionOp;
       switch (static_cast<O>(operation)) {
-        case O::kRead: CHECK_EQ(input.x, 3); return dns_request_family::W(owner.had_tcp_retry_);
+        case O::kRead:
+          CHECK_EQ(input.x, 3);
+          return dns_request_family::W(owner.state_->tcp_retried());
         case O::kIteratorAvailable: return dns_request_family::W(owner.dns_server_iterator_->AttemptAvailable());
         default: NOTREACHED();
       }
@@ -789,20 +836,12 @@ class DnsTransactionImpl final : public DnsTransaction {
 
   NetLogWithSource net_log_;
 
-  // Search list of fully-qualified DNS names to query next (in DNS format).
-  base::circular_deque<std::vector<uint8_t>> qnames_;
-  size_t qnames_initial_size_ = 0;
+  rust::Box<dns_lookup_state::TransactionState> state_;
 
   // List of attempts for the current name. Reset in StartQuery(). Note:
   // if kDnsPlatformCancelPreviousAttemptOnRetry is enabled, kPlatform clears
   // pending attempts in this list every time it makes a new attempt.
   std::vector<std::unique_ptr<DnsAttempt>> attempts_;
-  // Count of attempts for the current name. Reset in StartQuery().
-  int attempts_count_for_current_name_ = 0;
-
-  // Records when an attempt was retried via TCP due to a truncation error.
-  bool had_tcp_retry_ = false;
-
   base::OneShotTimer timer_;
   std::unique_ptr<base::ElapsedTimer> time_from_start_;
 

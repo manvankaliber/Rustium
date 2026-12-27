@@ -21,6 +21,7 @@
 #include "net/base/ip_endpoint.h"
 #include "net/base/net_errors.h"
 #include "net/base/request_priority.h"
+#include "net/dns/dns_network_mdns_io.rs.h"
 #include "net/dns/dns_util.h"
 #include "net/dns/host_resolver.h"
 #include "net/dns/host_resolver_internal_result.h"
@@ -32,6 +33,9 @@
 namespace net {
 
 namespace {
+
+constexpr DnsQueryTypeSet kUnwantedQueries = {DnsQueryType::HTTPS};
+
 std::unique_ptr<HostResolverInternalResult> ParseHostnameResult(
     std::string query_name,
     DnsQueryType query_type,
@@ -61,9 +65,8 @@ std::unique_ptr<HostResolverInternalResult> ParseHostnameResult(
 
 class HostResolverMdnsTask::Transaction {
  public:
-  Transaction(DnsQueryType query_type, HostResolverMdnsTask* task)
-      : query_type_(query_type),
-        task_(task) {}
+  Transaction(size_t id, DnsQueryType query_type, HostResolverMdnsTask* task)
+      : id_(id), query_type_(query_type), task_(task) {}
 
   void Start() {
     DCHECK_CALLED_ON_VALID_SEQUENCE(task_->sequence_checker_);
@@ -110,6 +113,7 @@ class HostResolverMdnsTask::Transaction {
         task_->hostname_, query_type_, /*expiration=*/std::nullopt,
         /*timed_expiration=*/std::nullopt,
         HostResolverInternalResult::Source::kUnknown, ERR_FAILED);
+    async_transaction_.reset();
   }
 
  private:
@@ -138,9 +142,12 @@ class HostResolverMdnsTask::Transaction {
     // If we don't have a saved async_transaction, it means OnComplete was
     // invoked inline in MDnsTransaction::Start. Callbacks will need to be
     // invoked via post.
-    task_->CheckCompletion(!async_transaction_);
+    if (task_->batch_->record_result(id_, IsError())) {
+      task_->Complete(!async_transaction_);
+    }
   }
 
+  const size_t id_;
   const DnsQueryType query_type_;
 
   // null until transaction completes (or is cancelled).
@@ -160,14 +167,15 @@ HostResolverMdnsTask::HostResolverMdnsTask(MDnsClient* mdns_client,
                                            RequestPriority priority)
     : mdns_client_(mdns_client),
       hostname_(std::move(hostname)),
-      priority_(priority) {
+      priority_(priority),
+      batch_(dns_mdns_io::new_batch(
+          Difference(query_types, kUnwantedQueries).size())) {
   CHECK(!query_types.empty());
   DCHECK(!query_types.Has(DnsQueryType::UNSPECIFIED));
 
-  static constexpr DnsQueryTypeSet kUnwantedQueries = {DnsQueryType::HTTPS};
 
   for (DnsQueryType query_type : Difference(query_types, kUnwantedQueries)) {
-    transactions_.emplace_back(query_type, this);
+    transactions_.emplace_back(transactions_.size(), query_type, this);
   }
   CHECK(!transactions_.empty()) << "Only unwanted query types supplied.";
 }
@@ -207,15 +215,10 @@ HostResolverMdnsTask::GetResults() const {
 
   std::set<std::unique_ptr<HostResolverInternalResult>> combined_results;
 
-  auto found_error = std::ranges::find_if(transactions_, &Transaction::IsError);
-  if (found_error == transactions_.end()) {
-    for (const Transaction& transaction : transactions_) {
-      CHECK(transaction.result());
-      combined_results.insert(transaction.result()->Clone());
-    }
-  } else {
-    CHECK(found_error->result());
-    combined_results.insert(found_error->result()->Clone());
+  for (size_t id : batch_->result_indices()) {
+    const auto* result = transactions_.at(id).result();
+    CHECK(result);
+    combined_results.insert(result->Clone());
   }
 
   return combined_results;
@@ -299,30 +302,11 @@ std::unique_ptr<HostResolverInternalResult> HostResolverMdnsTask::ParseResult(
   }
 }
 
-void HostResolverMdnsTask::CheckCompletion(bool post_needed) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-
-  // Finish immediately if any transactions completed with an error.
-  if (std::ranges::any_of(transactions_,
-                          [](const Transaction& t) { return t.IsError(); })) {
-    Complete(post_needed);
-    return;
-  }
-
-  if (std::ranges::all_of(transactions_,
-                          [](const Transaction& t) { return t.IsDone(); })) {
-    Complete(post_needed);
-    return;
-  }
-}
-
 void HostResolverMdnsTask::Complete(bool post_needed) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 
-  // Cancel any incomplete async transactions.
-  for (auto& transaction : transactions_) {
-    if (!transaction.IsDone())
-      transaction.Cancel();
+  for (size_t id : batch_->cancel_pending()) {
+    transactions_.at(id).Cancel();
   }
 
   if (post_needed) {

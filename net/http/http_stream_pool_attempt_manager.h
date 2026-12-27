@@ -5,14 +5,13 @@
 #ifndef NET_HTTP_HTTP_STREAM_POOL_ATTEMPT_MANAGER_H_
 #define NET_HTTP_HTTP_STREAM_POOL_ATTEMPT_MANAGER_H_
 
-#include <stdint.h>
-
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <set>
 #include <vector>
 
-#include "base/containers/flat_set.h"
+#include "base/containers/flat_map.h"
 #include "base/containers/unique_ptr_adapters.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
@@ -29,7 +28,6 @@
 #include "net/base/load_timing_internal_info.h"
 #include "net/base/net_error_details.h"
 #include "net/base/net_export.h"
-#include "net/base/priority_queue.h"
 #include "net/base/request_priority.h"
 #include "net/dns/host_resolver.h"
 #include "net/dns/public/resolve_error_info.h"
@@ -52,16 +50,15 @@
 
 namespace net {
 
+namespace stream_pool {
+struct AttemptState;
+struct JobQueue;
+enum class Gate : uint8_t;
+}  // namespace stream_pool
+
 class HttpNetworkSession;
 class NetLog;
 class HttpStreamKey;
-
-namespace stream_pool_attempts {
-enum class CanAttemptResult : int32_t;
-enum class TcpBasedAttemptState : int32_t;
-struct SlotState;
-struct Scheduler;
-}  // namespace stream_pool_attempts
 
 // Drives connection attempts for a single destination.
 //
@@ -142,10 +139,7 @@ class HttpStreamPool::AttemptManager
 
   bool using_tls() const { return is_using_tls_; }
 
-  std::optional<InitialAttemptState> initial_attempt_state() const {
-    return initial_attempt_state_;
-  }
-
+  std::optional<InitialAttemptState> initial_attempt_state() const;
   bool is_shutting_down() const;
 
   int final_error_to_notify_jobs() const;
@@ -188,7 +182,7 @@ class HttpStreamPool::AttemptManager
 
   // Returns the number of request jobs that haven't yet been notified success
   // or failure.
-  size_t RequestJobCount() const { return request_jobs_.size(); }
+  size_t RequestJobCount() const;
 
   // Returns the number of in-flight TCP based attempt slots.
   size_t TcpBasedAttemptSlotCount() const {
@@ -273,25 +267,10 @@ class HttpStreamPool::AttemptManager
   void SetOnCompleteCallbackForTesting(base::OnceClosure callback);
 
  private:
-  using CanAttemptResult = stream_pool_attempts::CanAttemptResult;
-  using TcpBasedAttemptState = stream_pool_attempts::TcpBasedAttemptState;
+  using CanAttemptResult = stream_pool::Gate;
 
-  std::string_view InitialAttemptStateToString(InitialAttemptState state);
-
-  using JobQueue = PriorityQueue<raw_ptr<Job>>;
-  using PreconnectJobs = std::set<raw_ptr<Job>>;
-
-  static std::string_view CanAttemptResultToString(CanAttemptResult result);
-
-  static std::string_view TcpBasedAttemptStateToString(
-      TcpBasedAttemptState state);
-
-  bool is_service_endpoint_request_finished() const {
-    return service_endpoint_request_finished_;
-  }
-
+  bool is_service_endpoint_request_finished() const;
   void SetInitialAttemptState();
-  InitialAttemptState CalculateInitialAttemptState();
 
   void StartInternal(Job* job);
 
@@ -345,11 +324,17 @@ class HttpStreamPool::AttemptManager
   // `spdy_throttle_timer_`.
   bool IsTcpBasedAttemptReady();
 
-  // Returns the current attempts in slot iteration order.
-  std::vector<stream_pool_attempts::SlotState> GetTcpSlotStates() const;
+  // When an attempt to one address faimily (e.g., IPv4) is slow, this allows a
+  // new attempt to the other address family (e.g. IPv6) to be started in
+  // parallel. This is allowed even if the group's stream limit has been reached
+  // because the new attempt reuses the same "slot" as the slow attempt.
+  //
+  // Returns true if there is a slow attempt for one address family and no
+  // corresponding attempt for the other has been started yet.
+  bool CanStartFallbackTcpBasedAttempt() const;
 
-  // Reads the current admission decision without updating pool expandability.
-  // May populate the cached SPDY property.
+  // Actual implementation of IsConnectionAttemptReady(), without having side
+  // effects, other than populating `supports_spdy_`, if needed.
   CanAttemptResult CanAttemptConnection() const;
 
   // Returns true only when there are no jobs that ignore the pool and group
@@ -402,7 +387,7 @@ class HttpStreamPool::AttemptManager
   void ProcessPreconnectsAfterTcpAttemptComplete(int rv);
 
   // Notifies a job of preconnect completion.
-  void NotifyJobOfPreconnectComplete(PreconnectJobs::iterator job_it, int rv);
+  void NotifyJobOfPreconnectComplete(uintptr_t id, int rv);
 
   // Creates a text based stream and Notifies the highest priority job.
   void CreateTextBasedStreamAndNotify(
@@ -434,28 +419,20 @@ class HttpStreamPool::AttemptManager
   void HandleQuicSessionReady(QuicChromiumClientSession* quic_session,
                               StreamSocketCloseReason refresh_group_reason);
 
-  // Called when a job is done, due to success, failure, or cancellation. `job`
-  // must have already been removed from `request_jobs_` and `preconnect_jobs_`,
-  // but may still be in other job lists (which this method will remove the job
-  // from).
+  // Releases the native lifetime guard and the remaining pooling restrictions
+  // after taking or cancelling a job in the Rust queue.
   void OnJobDone(Job* job);
 
-  // Extracts an entry from `request_jobs_` of which priority is highest. The
-  // ownership of the entry is moved to `notified_jobs_`.
+  // Takes the highest-priority FIFO request and cancels excess TCP attempts
+  // when the group no longer has any requests that ignore limits.
   Job* ExtractFirstJobToNotify();
-
-  // Remove the pointeee of `job_pointer` from `request_jobs_`. May cancel
-  // in-flight TCP based attempts when there are no limit ignoring jobs after
-  // removing the job and in-flight TCP based attempts count is larger than the
-  // limit.
-  Job* RemoveJobFromQueue(JobQueue::Pointer job_pointer);
 
   // Transfers the ownership of `raw_slot` to the caller.
   std::unique_ptr<TcpBasedAttemptSlot> ExtractTcpBasedAttemptSlot(
       TcpBasedAttemptSlot* raw_slot);
 
-  // Transfers the ownership of `raw_attempt` to the caller and removes its
-  // slot if directed by the scheduler.
+  // Transfers ownership of `raw_attempt` to the caller and removes its
+  // slot from `tcp_based_attempt_slots_` if `remove_slot` is true.
   std::unique_ptr<TcpBasedAttempt> ExtractTcpBasedAttempt(
       TcpBasedAttempt* raw_attempt,
       bool remove_slot);
@@ -513,27 +490,24 @@ class HttpStreamPool::AttemptManager
   // Whether the destination is using TLS or not.
   const bool is_using_tls_;
 
-  // Keeps the initial attempt state. Set when `this` attempts a TCP based
-  // attempt for the first time.
-  std::optional<InitialAttemptState> initial_attempt_state_;
-
   // List of allowed protocols. Excludes protocols when, e.g., one protocol or
   // another is marked as broken or is disabled for one or more jobs. Never
   // includes NextProto::kProtoUnknown, since that's an alias for any protocol.
   NextProtoSet allowed_alpns_;
 
-  // Holds request jobs that are waiting for notifications.
-  JobQueue request_jobs_;
-  // Holds preconnect jobs that are waiting for notifications.
-  PreconnectJobs preconnect_jobs_;
+  // Keep the scheduling state alive until all attempts and timers are gone.
+  // The initial delay depends on the allowed protocols above.
+  base::TimeDelta tcp_based_attempt_delay_;
+  rust::Box<stream_pool::AttemptState> attempts_;
 
-  base::flat_set<raw_ptr<Job>> limit_ignoring_jobs_;
-
-  base::flat_set<raw_ptr<Job>> ip_based_pooling_disabling_jobs_;
+  // Scheduling, preconnect progress and limit exemptions live in Rust. Keep
+  // raw_ptr lifetime checks in C++ and never convert opaque keys back to
+  // pointers. Job owners cancel before releasing their lifetime guard.
+  rust::Box<stream_pool::JobQueue> jobs_;
+  base::flat_map<uintptr_t, raw_ptr<Job>> native_jobs_;
 
   std::unique_ptr<HostResolver::ServiceEndpointRequest>
       service_endpoint_request_;
-  bool service_endpoint_request_finished_ = false;
   base::TimeTicks dns_resolution_start_time_;
   base::TimeTicks dns_resolution_end_time_;
 
@@ -582,9 +556,6 @@ class HttpStreamPool::AttemptManager
   // To check the value, call SupportsSpdy(), which will populate it if needed.
   mutable std::optional<bool> supports_spdy_;
 
-  // The delay for TCP based stream attempts in favor of QUIC.
-  base::TimeDelta tcp_based_attempt_delay_;
-  rust::Box<stream_pool_attempts::Scheduler> scheduler_;
   base::OneShotTimer tcp_based_attempt_delay_timer_;
 
   base::OnceClosure on_complete_callback_for_testing_;

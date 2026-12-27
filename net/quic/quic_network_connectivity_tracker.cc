@@ -4,9 +4,12 @@
 
 #include "net/quic/quic_network_connectivity_tracker.h"
 
+#include "net/quic/quic_session_connectivity.rs.h"
+
 namespace net {
 
-QuicNetworkConnectivityTracker::QuicNetworkConnectivityTracker() {
+QuicNetworkConnectivityTracker::QuicNetworkConnectivityTracker()
+    : state_(quic_session_connectivity::new_network_history()) {
   NetworkChangeNotifier::AddIPAddressObserver(this);
 }
 
@@ -15,20 +18,20 @@ QuicNetworkConnectivityTracker::~QuicNetworkConnectivityTracker() {
 }
 
 void QuicNetworkConnectivityTracker::OnQuicWorkingOnCurrentNetwork() {
-  has_quic_ever_worked_on_current_network_ = true;
+  state_->mark_working();
 }
 
 void QuicNetworkConnectivityTracker::ResetQuicWorkingOnCurrentNetwork() {
-  has_quic_ever_worked_on_current_network_ = false;
+  state_->clear();
 }
 
 bool QuicNetworkConnectivityTracker::HasQuicEverWorkedOnCurrentNetwork() const {
-  return has_quic_ever_worked_on_current_network_;
+  return state_->has_worked();
 }
 
 void QuicNetworkConnectivityTracker::OnIPAddressChanged(
     NetworkChangeNotifier::IPAddressChangeType change_type) {
-  has_quic_ever_worked_on_current_network_ = false;
+  state_->clear();
 }
 
 }  // namespace net

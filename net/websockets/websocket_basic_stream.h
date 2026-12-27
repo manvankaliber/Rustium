@@ -74,27 +74,14 @@ class NET_EXPORT_PRIVATE WebSocketBasicStream final : public WebSocketStream {
 
     // Returns the appropriate buffer size the associated WebSocketBasicStream
     // should use.
-    BufferSize buffer_size() const { return buffer_size_; }
+    BufferSize buffer_size() const;
 
     // Set the rolling average window for tests.
-    void set_window_for_test(size_t size) { rolling_average_window_ = size; }
+    void set_window_for_test(size_t size);
 
    private:
-    // This keeps the best read buffer size.
-    BufferSize buffer_size_ = BufferSize::kSmall;
-
-    // The number of results to calculate the throughput. This is a variable so
-    // that unittests can set other values.
-    size_t rolling_average_window_ = 100;
-
-    // This keeps the timestamps to calculate the throughput.
-    base::queue<base::TimeTicks> read_start_timestamps_;
-
-    // The sum of the last few read size.
-    int rolling_byte_total_ = 0;
-
-    // This keeps the read size.
-    base::queue<int> recent_read_sizes_;
+    struct RustState;
+    std::unique_ptr<RustState> state_;
   };
 
   // Adapter that allows WebSocketBasicStream to use

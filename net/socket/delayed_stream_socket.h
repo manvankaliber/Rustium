@@ -231,7 +231,6 @@ class NET_EXPORT DelayedStreamSocket : public StreamSocket {
 
   // ---- State ----
   std::unique_ptr<StreamSocket> wrapped_socket_;
-  const DelayedSocketConfig config_;
   scoped_refptr<BandwidthThrottle> download_throttle_;
   scoped_refptr<BandwidthThrottle> upload_throttle_;
 
@@ -278,27 +277,6 @@ class NET_EXPORT DelayedStreamSocket : public StreamSocket {
 
   // Connect timer.
   base::OneShotTimer connect_timer_;
-
-  // True from the moment `Connect()` is entered until the consumer's
-  // Connect completion callback fires. Guards against re-entrant
-  // `Connect()` and against `IsConnected()`/`IsConnectedAndIdle()`
-  // reporting connected while the wrapped socket has already completed
-  // its own Connect but our latency callback has not yet been
-  // delivered. Subsumes (and is strictly wider than) the
-  // `connect_timer_.IsRunning()` check.
-  bool connect_pending_ = false;
-
-  // Per `StreamSocket::WasEverUsed`, this tracks whether our own Read /
-  // ReadIfReady / Write methods have ever *positively completed* (returned
-  // >0 sync, or fired their consumer callback with >0). Matches the
-  // TCPClientSocket convention: a Read that returns ERR_IO_PENDING or
-  // fails does not flip this. Reset on reconnect via
-  // `previously_disconnected_`, also matching TCPClientSocket.
-  bool was_ever_used_ = false;
-  // Set to true by `Disconnect()`; consumed by the next `Connect()` to
-  // reset `was_ever_used_` (so a Disconnect-then-Connect cycle reports
-  // per-session usage, not lifetime usage). Follows TCPClientSocket.
-  bool previously_disconnected_ = false;
 
   // An inner write failure invalidates upload buffer notifications only.
   base::WeakPtrFactory<DelayedStreamSocket> upload_buffer_weak_factory_{this};

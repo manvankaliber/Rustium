@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 #[cxx::bridge(namespace = "net::dns_result_policy")]
 mod ffi {
+    #[derive(PartialEq, Eq)]
     enum AnswerError {
         Ok,
         MalformedCname,
@@ -310,3 +311,7 @@ fn finish_srv(ordering: Box<SrvOrdering>) -> Vec<usize> {
     assert_eq!(ordering.draw_bound(), 0);
     ordering.selected
 }
+
+#[cfg(test)]
+#[path = "dns_network_answer.rs"]
+mod tests;

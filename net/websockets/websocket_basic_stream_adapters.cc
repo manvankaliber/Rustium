@@ -25,6 +25,7 @@
 #include "net/third_party/quiche/src/quiche/quic/core/http/quic_header_list.h"
 #include "net/third_party/quiche/src/quiche/quic/core/http/spdy_utils.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_error_codes.h"
+#include "net/websockets/websocket_adapter_state.rs.h"
 #include "net/websockets/websocket_connection.rs.h"
 #include "net/websockets/websocket_quic_spdy_stream.h"
 
@@ -117,11 +118,17 @@ bool WebSocketClientSocketHandleAdapter::is_initialized() const {
   return connection_->is_initialized();
 }
 
+struct WebSocketSpdyStreamAdapter::RustState {
+  rust::Box<websocket_adapter::State> core =
+      websocket_adapter::new_state(ERR_CONNECTION_CLOSED);
+};
+
 WebSocketSpdyStreamAdapter::WebSocketSpdyStreamAdapter(
     base::WeakPtr<SpdyStream> stream,
     Delegate* delegate,
     NetLogWithSource net_log)
-    : stream_(std::move(stream)),
+    : state_(std::make_unique<RustState>()),
+      stream_(std::move(stream)),
       delegate_(delegate),
       net_log_(std::move(net_log)) {
   stream_->SetDelegate(this);
@@ -153,19 +160,19 @@ int WebSocketSpdyStreamAdapter::Read(IOBuffer* buf,
   DCHECK(!read_length_);
   read_length_ = buf_len;
 
-  switch (websocket_connection::http2_read_action(
-      !read_data_.IsEmpty(), !!stream_, end_stream_received_)) {
-    case websocket_connection::Http2ReadAction::ReadBuffered:
+  switch (state_->core->read_action(!read_data_.IsEmpty(), !!stream_)) {
+    case websocket_adapter::ReadAction::Buffered:
       return CopySavedReadDataIntoBuffer();
-    case websocket_connection::Http2ReadAction::ReturnError:
+    case websocket_adapter::ReadAction::Closed:
       read_buffer_ = nullptr;
       read_length_ = 0u;
-      return stream_error_;
-    case websocket_connection::Http2ReadAction::Wait:
-      read_callback_ = std::move(callback);
-      return ERR_IO_PENDING;
+      return state_->core->error();
+    case websocket_adapter::ReadAction::Wait:
+      break;
   }
-  NOTREACHED();
+
+  read_callback_ = std::move(callback);
+  return ERR_IO_PENDING;
 }
 
 int WebSocketSpdyStreamAdapter::Write(
@@ -176,18 +183,18 @@ int WebSocketSpdyStreamAdapter::Write(
     const NetworkTrafficAnnotationTag& traffic_annotation) {
   base::AutoReset disallow_callback(&in_callback_disallowed_scope_, true);
 
-  CHECK(headers_sent_);
+  CHECK(state_->core->headers_sent());
   DCHECK(!write_callback_);
   DCHECK(callback);
   DCHECK_LT(0, buf_len);
 
-  if (!websocket_connection::http2_can_write(!!stream_, end_stream_sent_)) {
-    return stream_error_;
+  if (!state_->core->can_write(!!stream_)) {
+    return state_->core->error();
   }
 
   write_callback_ = std::move(callback);
-  write_length_ = buf_len;
-  end_stream_sent_ = is_final_write;
+  state_->core->set_write_length(buf_len);
+  state_->core->sent_fin(is_final_write);
   stream_->SendData(buf, buf_len,
                     is_final_write ? NO_MORE_DATA_TO_SEND : MORE_DATA_TO_SEND);
   return ERR_IO_PENDING;
@@ -213,10 +220,9 @@ bool WebSocketSpdyStreamAdapter::is_initialized() const {
 
 // SpdyStream::Delegate methods.
 void WebSocketSpdyStreamAdapter::OnHeadersSent() {
-  headers_sent_ = true;
-  if (delegate_) {
+  state_->core->mark_headers_sent();
+  if (delegate_)
     delegate_->OnHeadersSent();
-  }
 }
 
 void WebSocketSpdyStreamAdapter::OnEarlyHintsReceived(
@@ -227,9 +233,8 @@ void WebSocketSpdyStreamAdapter::OnEarlyHintsReceived(
 
 void WebSocketSpdyStreamAdapter::OnHeadersReceived(
     const quiche::HttpHeaderBlock& response_headers) {
-  if (delegate_) {
+  if (delegate_)
     delegate_->OnHeadersReceived(response_headers);
-  }
 }
 
 void WebSocketSpdyStreamAdapter::OnDataReceived(
@@ -244,8 +249,8 @@ void WebSocketSpdyStreamAdapter::OnDataReceived(
     // half rides on that write. Nothing is sent from here, both because a
     // write may be in flight and because doing so would finish the send side
     // before that Close frame could be written.
-    CHECK(headers_sent_);
-    end_stream_received_ = true;
+    CHECK(state_->core->headers_sent());
+    state_->core->received_fin();
     if (read_callback_ && read_data_.IsEmpty()) {
       read_buffer_ = nullptr;
       read_length_ = 0u;
@@ -269,7 +274,7 @@ void WebSocketSpdyStreamAdapter::OnDataSent() {
   CHECK(write_callback_);
   CHECK(!in_callback_disallowed_scope_);
   auto callback = std::move(write_callback_);
-  std::move(callback).Run(write_length_);
+  std::move(callback).Run(state_->core->write_length());
 }
 
 void WebSocketSpdyStreamAdapter::OnTrailers(
@@ -279,8 +284,9 @@ void WebSocketSpdyStreamAdapter::OnClose(int status) {
   CHECK_NE(ERR_IO_PENDING, status);
   CHECK_LE(status, 0);
 
+  static_assert(OK == 0 && ERR_CONNECTION_CLOSED == -100);
   status = websocket_connection::http2_close_error(status);
-  stream_error_ = status;
+  state_->core->set_error(status);
   stream_ = nullptr;
 
   auto weak_this = weak_factory_.GetWeakPtr();
@@ -341,15 +347,20 @@ int WebSocketSpdyStreamAdapter::CopySavedReadDataIntoBuffer() {
 }
 
 void WebSocketSpdyStreamAdapter::CallDelegateOnClose() {
-  if (delegate_) {
-    delegate_->OnClose(stream_error_);
-  }
+  if (delegate_)
+    delegate_->OnClose(state_->core->error());
 }
+
+struct WebSocketQuicStreamAdapter::RustState {
+  rust::Box<websocket_adapter::State> core =
+      websocket_adapter::new_state(ERR_UNEXPECTED);
+};
 
 WebSocketQuicStreamAdapter::WebSocketQuicStreamAdapter(
     WebSocketQuicSpdyStream* websocket_quic_spdy_stream,
     Delegate* delegate)
-    : websocket_quic_spdy_stream_(websocket_quic_spdy_stream),
+    : state_(std::make_unique<RustState>()),
+      websocket_quic_spdy_stream_(websocket_quic_spdy_stream),
       delegate_(delegate) {
   websocket_quic_spdy_stream_->set_delegate(this);
 }
@@ -381,7 +392,7 @@ int WebSocketQuicStreamAdapter::Read(IOBuffer* buf,
   base::AutoReset disallow_callback(&in_callback_disallowed_scope_, true);
 
   if (!websocket_quic_spdy_stream_) {
-    return stream_error_;
+    return state_->core->error();
   }
 
   int rv = websocket_quic_spdy_stream_->Read(buf, buf_len);
@@ -422,7 +433,7 @@ int WebSocketQuicStreamAdapter::Write(
   DCHECK(callback);
 
   if (!websocket_quic_spdy_stream_) {
-    return stream_error_;
+    return state_->core->error();
   }
 
   // The send side must still be open. It is finished once a FIN has been
@@ -441,27 +452,23 @@ int WebSocketQuicStreamAdapter::Write(
   websocket_quic_spdy_stream_->WriteOrBufferBody(
       {buf->data(), static_cast<size_t>(buf_len)}, is_final_write);
 
-  if (!websocket_quic_spdy_stream_) {
-    // The write may have synchronously called OnClose(), so provide the
-    // correct write bytes in this case.
-    if (is_final_write && stream_error_ == ERR_CONNECTION_CLOSED) {
+  // The stream may have closed synchronously during WriteOrBufferBody().
+  // Inspect flow control only if it survived, as in the original path.
+  const bool alive = !!websocket_quic_spdy_stream_;
+  const bool can_accept =
+      alive && websocket_quic_spdy_stream_->CanWriteNewData();
+  switch (websocket_adapter::quic_write(alive, is_final_write,
+                                        state_->core->error(),
+                                        ERR_CONNECTION_CLOSED, can_accept)) {
+    case websocket_adapter::QuicWrite::Written:
       return buf_len;
-    }
-    return stream_error_;
+    case websocket_adapter::QuicWrite::Closed:
+      return state_->core->error();
+    case websocket_adapter::QuicWrite::Wait:
+      break;
   }
 
-  // Check CanWriteNewData() after queuing rather than before. This is necessary
-  // because WriteOrBufferBody() may have caused the send buffer to cross its
-  // threshold or exhausted the flow control window, blocking further writes.
-  // If the stream can still accept new data, complete the write synchronously.
-  // Otherwise, save |callback| to invoke later when OnCanWriteNewData() is
-  // called (triggered when buffered data is sent and buffer size drops below
-  // the threshold, allowing more data to be accepted).
-  if (websocket_quic_spdy_stream_->CanWriteNewData()) {
-    return buf_len;
-  }
-
-  write_length_ = buf_len;
+  state_->core->set_write_length(buf_len);
   write_callback_ = std::move(callback);
   return ERR_IO_PENDING;
 }
@@ -547,7 +554,7 @@ void WebSocketQuicStreamAdapter::OnClose(int status) {
   if (status == OK) {
     status = ERR_CONNECTION_CLOSED;
   }
-  stream_error_ = status;
+  state_->core->set_error(status);
 
   ClearStream();
 
@@ -585,10 +592,10 @@ void WebSocketQuicStreamAdapter::ClearStream() {
 
 void WebSocketQuicStreamAdapter::OnCanWriteNewData() {
   if (write_callback_) {
-    CHECK_GT(write_length_, 0);
+    CHECK_GT(state_->core->write_length(), 0);
     CHECK(!in_callback_disallowed_scope_);
     auto callback = std::move(write_callback_);
-    std::move(callback).Run(write_length_);
+    std::move(callback).Run(state_->core->write_length());
   }
 }
 

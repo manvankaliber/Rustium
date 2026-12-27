@@ -11,10 +11,16 @@
 #include <vector>
 
 #include "base/functional/callback.h"
+#include "base/memory/weak_ptr.h"
 #include "base/time/time.h"
 #include "net/base/net_export.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace dns_mdns_cache {
+struct Cache;
+}
 
 class RecordParsed;
 
@@ -90,7 +96,7 @@ class NET_EXPORT_PRIVATE MDnsCache {
   // Returns a time less than or equal to the next time a record will expire.
   // Is updated when CleanupRecords or UpdateDnsRecord are called. Returns
   // base::Time when the cache is empty.
-  base::Time next_expiration() const { return next_expiration_; }
+  base::Time next_expiration() const;
 
   // Remove a record from the cache.  Returns a scoped version of the pointer
   // passed in if it was removed, scoped null otherwise.
@@ -103,13 +109,6 @@ class NET_EXPORT_PRIVATE MDnsCache {
   }
 
  private:
-  typedef std::map<Key, std::unique_ptr<const RecordParsed>> RecordMap;
-
-  // Get the effective expiration of a cache entry, based on its creation time
-  // and TTL. Does adjustments so entries with a TTL of zero will have a
-  // nonzero TTL, as explained in RFC 6762 Section 10.1.
-  static base::Time GetEffectiveExpiration(const RecordParsed* entry);
-
   // Get optional part of the DNS key for shared records. For example, in PTR
   // records this is the pointed domain, since multiple PTR records may exist
   // for the same name.

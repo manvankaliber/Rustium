@@ -18,11 +18,68 @@
 namespace net {
 namespace {
 
-static_assert(sizeof(hsts_internal::test::LegacyHttpUtil::ValuesIterator) ==
-              sizeof(HttpUtil::ValuesIterator));
-static_assert(
-    sizeof(hsts_internal::test::LegacyHttpUtil::NameValuePairsIterator) ==
-    sizeof(HttpUtil::NameValuePairsIterator));
+// The frozen iterator owns a StringViewTokenizer. Production now stores a
+// byte position. Compare their observable behavior, including the offsets
+// used to construct response headers and the distinction between EOF and error.
+void CompareIterators(std::string_view input, char delimiter) {
+  using Legacy = hsts_internal::test::LegacyHttpUtil;
+  for (bool ignore_empty : {false, true}) {
+    Legacy::ValuesIterator expected(input, delimiter, ignore_empty);
+    HttpUtil::ValuesIterator actual(input, delimiter, ignore_empty);
+    while (expected.GetNext()) {
+      ASSERT_TRUE(actual.GetNext());
+      EXPECT_EQ(actual.value(), expected.value());
+      EXPECT_EQ(actual.value_begin(), expected.value_begin());
+      EXPECT_EQ(actual.value_end(), expected.value_end());
+    }
+    EXPECT_FALSE(actual.GetNext());
+  }
+  using OldPair = Legacy::NameValuePairsIterator;
+  using Pair = HttpUtil::NameValuePairsIterator;
+  for (bool required : {false, true}) {
+    for (bool strict : {false, true}) {
+      OldPair expected(
+          input, delimiter,
+          required ? OldPair::Values::REQUIRED : OldPair::Values::NOT_REQUIRED,
+          strict ? OldPair::Quotes::STRICT_QUOTES
+                 : OldPair::Quotes::NOT_STRICT);
+      Pair actual(
+          input, delimiter,
+          required ? Pair::Values::REQUIRED : Pair::Values::NOT_REQUIRED,
+          strict ? Pair::Quotes::STRICT_QUOTES : Pair::Quotes::NOT_STRICT);
+      while (expected.GetNext()) {
+        ASSERT_TRUE(actual.GetNext());
+        EXPECT_EQ(actual.name(), expected.name());
+        EXPECT_EQ(actual.value(), expected.value());
+        EXPECT_EQ(actual.raw_value(), expected.raw_value());
+        EXPECT_EQ(actual.value_is_quoted(), expected.value_is_quoted());
+      }
+      EXPECT_FALSE(actual.GetNext());
+      EXPECT_EQ(actual.valid(), expected.valid());
+    }
+  }
+}
+
+TEST(HstsRustTest, HttpFieldIteratorsMatchFrozenTokenization) {
+  for (char delimiter : {';', ','}) {
+    for (std::string_view input :
+         {"", " ", ";;", ",,", ",x=y, ,", "x=;y=3", "x=abc\"",
+          "a=\"x\\\";b\",z=", "a=b; a=\"\"; b; c=", "a=\"truncated\\",
+          "a=\"tail\"after;b=2", "a=\\\\;x=1", "=\"stray\"; ; x=2"}) {
+      SCOPED_TRACE(input);
+      CompareIterators(input, delimiter);
+    }
+    for (unsigned byte = 0; byte <= 255; ++byte) {
+      SCOPED_TRACE(byte);
+      const auto c = static_cast<char>(byte);
+      CompareIterators(std::string("a=") + c + delimiter + "b=2", delimiter);
+      CompareIterators(
+          std::string("a=\"x\\") + c + delimiter + "y\"" + delimiter + "b=2",
+          delimiter);
+      CompareIterators(std::string("a") + c + "=x" + delimiter, delimiter);
+    }
+  }
+}
 
 void Compare(std::string_view input) {
   for (bool initial_subdomains : {false, true}) {

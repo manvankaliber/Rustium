@@ -11,6 +11,7 @@
 
 #include "base/check_op.h"
 #include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
@@ -28,6 +29,7 @@
 #include "net/http/http_network_session.h"
 #include "net/http/http_server_properties_impl.rs.h"
 #include "net/http/http_server_properties_manager.h"
+#include "net/http/server_alternatives.rs.h"
 #include "net/socket/ssl_client_socket.h"
 #include "net/ssl/ssl_config.h"
 #include "third_party/abseil-cpp/absl/container/inlined_vector.h"
@@ -36,6 +38,10 @@
 namespace net {
 
 namespace {
+
+rust::Slice<const uint8_t> Bytes(std::string_view input) {
+  return base::SpanToRustSlice(base::as_byte_span(input));
+}
 
 // Time to wait before starting an update the preferences from the
 // http_server_properties_impl_ cache. Scheduling another update during this
@@ -46,11 +52,6 @@ namespace server_properties = http_server_properties_impl;
 
 static_assert(static_cast<uint8_t>(NextProto::kProtoHTTP2) == 2);
 static_assert(static_cast<uint8_t>(NextProto::kProtoQUIC) == 3);
-
-rust::Slice<const uint8_t> Bytes(std::string_view input) {
-  auto bytes = base::as_byte_span(input);
-  return rust::Slice<const uint8_t>(bytes);
-}
 
 int64_t TimeInMicroseconds(base::Time time) {
   return time.ToDeltaSinceWindowsEpoch().InMicroseconds();
@@ -203,6 +204,7 @@ HttpServerProperties::HttpServerProperties(
       broken_alternative_services_(kMaxRecentlyBrokenAlternativeServiceEntries,
                                    this,
                                    tick_clock_),
+      hints_(server_alternatives::new_hints()),
       canonical_suffixes_(MakeCanonicalSuffixes()),
       quic_server_info_map_(kDefaultMaxQuicServerEntries),
       max_server_configs_stored_in_properties_(kDefaultMaxQuicServerEntries) {
@@ -403,24 +405,17 @@ void HttpServerProperties::MaybeProcessQuicHints() {
     return;
   }
 
-  const auto process_hints = [this](std::string_view hints, bool is_suffix) {
-    for (const auto& fields :
-         server_properties::quic_hint_fields(Bytes(hints))) {
+  const auto process = [this](std::string_view input, bool suffix) {
+    for (const auto& fields : server_alternatives::hint_fields(Bytes(input))) {
       ValidateAndMaybeAddQuicHint(
-          hints.substr(fields.host_start, fields.host_end - fields.host_start),
-          hints.substr(fields.host_end + 1,
-                       fields.port_end - fields.host_end - 1),
-          hints.substr(fields.port_end + 1,
-                       fields.alternate_port_end - fields.port_end - 1),
-          is_suffix);
+          input.substr(fields.host, fields.port - fields.host - 1),
+          input.substr(fields.port, fields.alternate - fields.port - 1),
+          input.substr(fields.alternate, fields.end - fields.alternate),
+          suffix);
     }
   };
-
-  // Each tuple contains a host or suffix, an origin port, and an alternate
-  // port.
-  process_hints(features::kQuicHintHostPortPairs.Get(), /*is_suffix=*/false);
-  process_hints(features::kWildcardQuicHintHostPortPairs.Get(),
-                /*is_suffix=*/true);
+  process(features::kQuicHintHostPortPairs.Get(), false);
+  process(features::kWildcardQuicHintHostPortPairs.Get(), true);
 }
 
 void HttpServerProperties::ValidateAndMaybeAddQuicHint(
@@ -430,47 +425,37 @@ void HttpServerProperties::ValidateAndMaybeAddQuicHint(
     bool is_suffix) {
   url::CanonHostInfo host_info;
   std::string canon_host(net::CanonicalizeHost(host, &host_info));
-  if (is_suffix) {
-    // Suffixes are required to start with "." to prevent unintentional matching
-    // i.e. "evil-example.com" with "example.com"
-    if (!base::StartsWith(canon_host, ".")) {
-      DLOG(ERROR) << "Invalid QUIC hint suffix: " << host;
+  using Error = server_alternatives::HintError;
+  const auto hint = server_alternatives::validate_hint(
+      Bytes(canon_host),
+      !is_suffix && (host_info.IsIPAddress() ||
+                     net::IsCanonicalizedHostCompliant(canon_host)),
+      is_suffix, Bytes(port_string), Bytes(alternate_port_string));
+  switch (hint.error) {
+    case Error::None:
+      SetKnownQuicAlternativeService(canon_host, hint.port, hint.alternate,
+                                     is_suffix);
       return;
-    }
-  } else {
-    // IP addresses (e.g. DoH destinations) or well-formed hosts are valid
-    // QUIC hints
-    if (!host_info.IsIPAddress() &&
-        !net::IsCanonicalizedHostCompliant(canon_host)) {
+    case Error::InvalidHost:
       DLOG(ERROR) << "Invalid QUIC hint host: " << host;
       return;
-    }
+    case Error::InvalidSuffix:
+      DLOG(ERROR) << "Invalid QUIC hint suffix: " << host;
+      return;
+    case Error::ParsePort:
+      DLOG(WARNING) << "Could not parse port number: " << port_string;
+      return;
+    case Error::PortRange:
+      DLOG(ERROR) << "Invalid QUIC hint port: " << hint.port;
+      return;
+    case Error::ParseAlternate:
+      DLOG(WARNING) << "Could not parse alternate port number: "
+                    << alternate_port_string;
+      return;
+    case Error::AlternateRange:
+      DLOG(ERROR) << "Invalid QUIC hint alternate port: " << hint.alternate;
+      return;
   }
-
-  const auto port = server_properties::parse_hint_port(Bytes(port_string));
-  if (port.status == server_properties::PortStatus::Malformed) {
-    DLOG(WARNING) << "Could not parse port number: " << port_string;
-    return;
-  }
-  if (port.status == server_properties::PortStatus::OutOfRange) {
-    DLOG(ERROR) << "Invalid QUIC hint port: " << port.value;
-    return;
-  }
-
-  const auto alternate_port =
-      server_properties::parse_hint_port(Bytes(alternate_port_string));
-  if (alternate_port.status == server_properties::PortStatus::Malformed) {
-    DLOG(WARNING) << "Could not parse alternate port number: "
-                  << alternate_port_string;
-    return;
-  }
-  if (alternate_port.status == server_properties::PortStatus::OutOfRange) {
-    DLOG(ERROR) << "Invalid QUIC hint alternate port: " << alternate_port.value;
-    return;
-  }
-
-  SetKnownQuicAlternativeService(canon_host, port.value, alternate_port.value,
-                                 is_suffix);
 }
 
 void HttpServerProperties::SetKnownQuicAlternativeService(
@@ -478,27 +463,26 @@ void HttpServerProperties::SetKnownQuicAlternativeService(
     int port,
     int alternate_port,
     bool is_suffix) {
-  if (!is_suffix) {
-    url::SchemeHostPort quic_server(url::kHttpsScheme, canon_host, port);
-    AlternativeService alternative_service(
-        net::NextProto::kProtoQUIC, canon_host,
-        static_cast<uint16_t>(alternate_port));
-    known_alternative_service_map_[quic_server] =
-        std::move(alternative_service);
+  if (is_suffix) {
+    hints_->set(Bytes(canon_host), static_cast<uint16_t>(port),
+                static_cast<uint16_t>(alternate_port), true);
     return;
   }
-
-  WildcardAlternativeServiceKey key{std::string(canon_host),
-                                    static_cast<uint16_t>(port)};
-  AlternativeService alternative_service(net::NextProto::kProtoQUIC, canon_host,
-                                         static_cast<uint16_t>(alternate_port));
-  wildcard_known_alternative_service_map_[std::move(key)] =
-      std::move(alternative_service);
+  // Keep the same URL tuple validation as a native SchemeHostPort map key.
+  const url::SchemeHostPort server(url::kHttpsScheme, canon_host, port);
+  if (server.IsValid()) {
+    hints_->set(Bytes(server.host()), server.port(),
+                static_cast<uint16_t>(alternate_port), false);
+  }
 }
 
 void HttpServerProperties::SetTryQuicByDefault(bool enable) {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-  try_quic_by_default_ = enable;
+  hints_->set_default(enable);
+}
+
+bool HttpServerProperties::try_quic_by_default_for_testing() const {
+  return hints_->default_enabled();
 }
 
 void HttpServerProperties::MarkAlternativeServiceBroken(
@@ -867,7 +851,8 @@ HttpServerProperties::GetAlternativeServiceInfosInternal(
   DCHECK_NE(origin.scheme(), url::kWsScheme);
   DCHECK_NE(origin.scheme(), url::kWssScheme);
 
-  AlternativeServiceInfoVector valid_alternative_service_infos;
+  using server_alternatives::Source;
+  AlternativeServiceInfoVector result;
   const int64_t now_us = TimeInMicroseconds(clock_->Now());
   const auto collect_stored = [&](const url::SchemeHostPort& source,
                                   bool canonical) {
@@ -931,11 +916,11 @@ HttpServerProperties::GetAlternativeServiceInfosInternal(
         service.host = origin.host();
       }
       if (candidate.action == Action::ReturnQuic) {
-        valid_alternative_service_infos.push_back(
+        result.push_back(
             AlternativeServiceInfo::CreateQuicAlternativeServiceInfo(
                 service, kept.expiration(), kept.advertised_versions()));
       } else {
-        valid_alternative_service_infos.push_back(
+        result.push_back(
             AlternativeServiceInfo::CreateHttp2AlternativeServiceInfo(
                 service, kept.expiration()));
       }
@@ -944,55 +929,29 @@ HttpServerProperties::GetAlternativeServiceInfosInternal(
     return true;
   };
 
-  if (collect_stored(origin, /*canonical=*/false)) {
-    return valid_alternative_service_infos;
+  const auto next = [&](Source source, bool live) {
+    return hints_->after_cache(source, live,
+                               origin.scheme() == url::kHttpsScheme,
+                               Bytes(origin.host()), origin.port());
+  };
+  auto choice =
+      next(Source::Origin, collect_stored(origin, /*canonical=*/false));
+  if (choice.source == Source::Canonical) {
+    const auto canonical =
+        GetCanonicalAltSvcHost(origin, network_anonymization_key);
+    choice = next(Source::Canonical,
+                  canonical != canonical_alt_svc_map_.end() &&
+                      collect_stored(canonical->second, /*canonical=*/true));
   }
-
-  // If a more specific alternative service has not been found, look for
-  // preconfigured known alternative services.
-  std::optional<AlternativeService> known_alternative_service =
-      GetKnownAltSvcHost(origin);
-  if (known_alternative_service) {
-    // Update the host to use the full hostname instead of a possible wildcard
-    // suffix.
-    known_alternative_service->host = origin.host();
-    if (known_alternative_service->protocol == NextProto::kProtoQUIC &&
-        !IsAlternativeServiceBroken(*known_alternative_service,
-                                    network_anonymization_key)) {
-      valid_alternative_service_infos.push_back(
-          AlternativeServiceInfo::CreateQuicAlternativeServiceInfo(
-              *known_alternative_service, base::Time::Max(),
-              DefaultSupportedQuicVersions()));
-    }
-    return valid_alternative_service_infos;
-  }
-
-  const auto canonical =
-      GetCanonicalAltSvcHost(origin, network_anonymization_key);
-  if (canonical != canonical_alt_svc_map_.end() &&
-      collect_stored(canonical->second, /*canonical=*/true)) {
-    return valid_alternative_service_infos;
-  }
-
-  // If no alternative service was found from `server_info_map_`, known hints,
-  // wildcard suffix hints, or canonical maps, and `try_quic_by_default_` is
-  // enabled, attempt QUIC on the destination host and port for HTTPS origins
-  // (unless already marked broken).
-  if (server_properties::default_quic_eligible(
-          try_quic_by_default_, Bytes(origin.scheme()), origin.port(),
-          !origin.host().empty())) {
-    AlternativeService default_alternative_service(
-        NextProto::kProtoQUIC, origin.host(), origin.port());
-    if (!IsAlternativeServiceBroken(default_alternative_service,
-                                    network_anonymization_key)) {
-      valid_alternative_service_infos.push_back(
-          AlternativeServiceInfo::CreateQuicAlternativeServiceInfo(
-              default_alternative_service, base::Time::Max(),
-              DefaultSupportedQuicVersions()));
+  if (choice.source == Source::Quic) {
+    AlternativeService service(NextProto::kProtoQUIC, origin.host(),
+                               choice.port);
+    if (!IsAlternativeServiceBroken(service, network_anonymization_key)) {
+      result.push_back(AlternativeServiceInfo::CreateQuicAlternativeServiceInfo(
+          service, base::Time::Max(), DefaultSupportedQuicVersions()));
     }
   }
-
-  return valid_alternative_service_infos;
+  return result;
 }
 
 void HttpServerProperties::SetAlternativeServicesInternal(
@@ -1191,33 +1150,6 @@ HttpServerProperties::GetIteratorWithAlternativeServiceInfo(
 
   RemoveAltSvcCanonicalHost(canonical_server, network_anonymization_key);
   return server_info_map_.end();
-}
-
-std::optional<AlternativeService> HttpServerProperties::GetKnownAltSvcHost(
-    const url::SchemeHostPort& server) const {
-  const char* kKnownAltSvcScheme = url::kHttpsScheme;
-  if (server.scheme() != kKnownAltSvcScheme) {
-    return std::nullopt;
-  }
-
-  auto it = known_alternative_service_map_.find(server);
-  if (it != known_alternative_service_map_.end()) {
-    return it->second;
-  }
-  if (wildcard_known_alternative_service_map_.empty()) {
-    return std::nullopt;
-  }
-
-  std::string_view host = server.host();
-  for (size_t dot : server_properties::wildcard_suffix_offsets(Bytes(host))) {
-    auto suffix_it = wildcard_known_alternative_service_map_.find(
-        WildcardAlternativeServiceKeyRef{host.substr(dot), server.port()});
-    if (suffix_it != wildcard_known_alternative_service_map_.end()) {
-      return suffix_it->second;
-    }
-  }
-
-  return std::nullopt;
 }
 
 HttpServerProperties::CanonicalMap::const_iterator

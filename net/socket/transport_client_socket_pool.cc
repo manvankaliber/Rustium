@@ -36,6 +36,7 @@
 #include "net/socket/socket_pool_policy_ffi.h"
 #include "net/socket/transport_assignment_ffi.h"
 #include "net/socket/transport_client_socket_pool_scheduling_ffi.h"
+#include "net/socket/transport_pool.rs.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 #include "url/gurl.h"
 
@@ -148,8 +149,10 @@ TransportIdlePolicy::Selection TransportIdlePolicy::SelectCandidate(
 namespace {
 
 using socket_pool_policy::Admission;
-using socket_pool_policy::BoundCompletion;
 using socket_pool_policy::CancelJob;
+using transport_pool::Delivery;
+using transport_pool::JobKind;
+using transport_pool::Pending;
 
 // These values are the Rust state-machine protocol. Socket calls are kept here
 // so that each provider observation occurs only when Rust requests it.
@@ -358,7 +361,9 @@ TransportClientSocketPool::CallbackResultPair::~CallbackResultPair() = default;
 bool TransportClientSocketPool::IsStalled() const {
   // We don't count idle sockets here as they can be purged, so cannot be the
   // reason this pool is stalled.
-  if ((SocketsInUse() - idle_socket_count_) < SocketSoftCap()) {
+  if (!transport_pool::globally_limited(handed_out_socket_count_,
+                                        connecting_socket_count_,
+                                        SocketSoftCap())) {
     return false;
   }
   // Further, in order to be stalled `this` must be using at least
@@ -369,7 +374,7 @@ bool TransportClientSocketPool::IsStalled() const {
   // `max_sockets_per_group_`, then the request is stalled on the group limit,
   // which does not count.)
   for (const auto& it : group_map_) {
-    if (it.second.CanUseAdditionalSocketSlot(max_sockets_per_group_)) {
+    if (it.second.Status().wants_slot) {
       return true;
     }
   }
@@ -433,7 +438,7 @@ int TransportClientSocketPool::RequestSocket(
     // call back in to |this|, which will cause all sorts of fun and exciting
     // re-entrancy issues if the socket pool is doing something else at the
     // time.
-    if (group->CanUseAdditionalSocketSlot(max_sockets_per_group_)) {
+    if (group->Status().wants_slot) {
       base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
           FROM_HERE,
           base::BindOnce(
@@ -463,24 +468,17 @@ int TransportClientSocketPool::RequestSockets(
   // Cleanup any timed-out idle sockets.
   CleanupIdleSockets(false, nullptr /* net_log_reason_utf8 */);
 
-  if (num_sockets > max_sockets_per_group_) {
-    num_sockets = max_sockets_per_group_;
-  }
+  auto batch = transport_pool::start_batch(num_sockets, max_sockets_per_group_);
 
   request.net_log().BeginEventWithIntParams(
       NetLogEventType::SOCKET_POOL_CONNECTING_N_SOCKETS, "num_sockets",
-      num_sockets);
+      batch.target);
 
   Group* group = GetOrCreateGroup(group_id);
 
-  // RequestSocketsInternal() may delete the group.
-  bool deleted_group = false;
-
-  int rv = OK;
-
   base::RepeatingCallback<void(int)> preconnect_done_closure =
       base::BarrierCallback<int>(
-          num_sockets,
+          batch.target,
           // The `preconnect_done_closure` is called when the connect job
           // is complete and destructed. Generally, `TransportClientSocketPool`
           // outlives the `ConnectJob`. One exception for this is when
@@ -494,33 +492,23 @@ int TransportClientSocketPool::RequestSockets(
               &TransportClientSocketPool::OnPreconnectConnectJobComplete,
               weak_factory_.GetWeakPtr(), std::move(callback), group_id, params,
               proxy_annotation_tag, net_log)));
-  size_t pending_connect_job_count = 0;
-  for (int num_iterations_left = num_sockets;
-       group->NumActiveSocketSlots() < num_sockets && num_iterations_left > 0;
-       num_iterations_left--) {
-    rv = RequestSocketInternal(group_id, request, preconnect_done_closure);
-    const auto action = ClassifyPreconnectAttempt(rv);
-    if (action == PreconnectAttemptAction::kCountPending) {
-      ++pending_connect_job_count;
-    }
-    if (action == PreconnectAttemptAction::kStop) {
-      // We're encountering a synchronous error.  Give up.
-      if (!group_map_.contains(group_id))
-        deleted_group = true;
+  while (batch.needs_attempt(group->Status().slots)) {
+    int result =
+        RequestSocketInternal(group_id, request, preconnect_done_closure);
+    if (!batch.record(result)) {
+      // Only a synchronous failure can have removed the group. Reacquire
+      // before inspecting it, without recreating a deleted group.
+      auto it = group_map_.find(group_id);
+      group = it == group_map_.end() ? nullptr : &it->second;
       break;
     }
-    if (!group_map_.contains(group_id)) {
-      // Unexpected.  The group should only be getting deleted on synchronous
-      // error.
-      NOTREACHED();
-    }
+    CHECK(group_map_.contains(group_id));
+  }
+  if (group && group->IsEmpty()) {
+    RemoveGroup(group_id);
   }
 
-  if (!deleted_group && group->IsEmpty())
-    RemoveGroup(group_id);
-
-  const auto outcome =
-      FinishPreconnectRequest(rv, num_sockets, pending_connect_job_count);
+  const auto outcome = batch.finish();
   request.net_log().EndEventWithNetErrorCode(
       NetLogEventType::SOCKET_POOL_CONNECTING_N_SOCKETS, outcome.log_result);
 
@@ -569,7 +557,7 @@ int TransportClientSocketPool::RequestSocketInternal(
   // that work after queueing a pending request, avoiding reentrancy.
   Admission admission = socket_pool_policy::rust_transport_admission(
       request.respect_limits() == RespectLimits::ENABLED,
-      !group || group->HasAvailableSocketSlot(max_sockets_per_group_),
+      !group || group->Status().available,
       Expandability() == SocketPoolExpandability::kCapped, idle_socket_count_);
   while (admission == Admission::kReclaimIdle) {
     // Preconnect can leave idle sockets in this group. Only another group's
@@ -606,48 +594,55 @@ int TransportClientSocketPool::RequestSocketInternal(
         return NetLogCreateConnectJobParams(false /* backup_job */, &group_id);
       });
 
-  int rv = connect_job->Connect();
-  if (rv == ERR_IO_PENDING) {
-    if (preconnect_done_closure) {
-      DCHECK(preconnecting);
+  const int rv = connect_job->Connect();
+  // ConnectJob::socket() cannot be observed while Connect() is pending.
+  const auto plan = transport_pool::completion(
+      preconnecting ? JobKind::Preconnect : JobKind::Request, rv,
+      /*has_socket=*/false, connect_backup_jobs_enabled_,
+      rv == ERR_IO_PENDING && connect_backup_jobs_enabled_ && group->IsEmpty(),
+      OK, 0, 0);
+  if (plan.delivery == Delivery::RetainJob) {
+    if (plan.register_barrier) {
       connect_job->set_done_closure(std::move(preconnect_done_closure));
     }
-    // If we didn't have any sockets in this group, set a timer for potentially
-    // creating a new one.  If the SYN is lost, this backup socket may complete
-    // before the slow socket, improving end user latency.
-    using Action = BackupTimerAction;
-    if (BackupTimerStep(Action::kCheckEnabled, connect_backup_jobs_enabled_) ==
-            Action::kCheckGroupEmpty &&
-        BackupTimerStep(Action::kCheckGroupEmpty, group->IsEmpty()) ==
-            Action::kCheckTimerRunning) {
+    if (plan.arm_backup) {
       group->StartBackupJobTimer(group_id);
     }
     group->AddJob(std::move(connect_job), preconnecting);
-    connecting_socket_count_++;
+    ++connecting_socket_count_;
     return rv;
   }
 
   LogBoundConnectJobToRequest(connect_job->net_log().source(), request);
-  if (preconnecting) {
-    if (rv == OK)
-      AddIdleSocket(connect_job->PassSocket(), group);
+  if (plan.delivery == Delivery::PoolSocket) {
+    AddIdleSocket(connect_job->PassSocket(), group);
+  } else if (plan.delivery == Delivery::HandOut) {
+    AssignJobResult(request, connect_job.get(), group, plan.save_error);
   } else {
-    DCHECK(handle);
-    if (rv != OK)
-      handle->SetAdditionalErrorState(connect_job.get());
-    std::unique_ptr<StreamSocket> socket = connect_job->PassSocket();
-    if (socket) {
-      HandOutSocket(std::move(socket),
-                    StreamSocketHandle::SocketReuseType::kUnused,
-                    connect_job->connect_timing(),
-                    connect_job->GetResolutionDetails(), handle,
-                    /*time_idle=*/base::TimeDelta(), group, request.net_log());
-    }
+    DCHECK_EQ(plan.delivery, Delivery::Discard);
   }
-  if (group->IsEmpty())
+  if (group->IsEmpty()) {
     RemoveGroup(group_id);
-
+  }
   return rv;
+}
+
+void TransportClientSocketPool::AssignJobResult(const Request& request,
+                                                ConnectJob* job,
+                                                Group* group,
+                                                bool save_error) {
+  ClientSocketHandle* handle = request.handle();
+  DCHECK(handle);
+  if (save_error) {
+    handle->SetAdditionalErrorState(job);
+  }
+  std::unique_ptr<StreamSocket> socket = job->PassSocket();
+  if (socket) {
+    HandOutSocket(std::move(socket),
+                  StreamSocketHandle::SocketReuseType::kUnused,
+                  job->connect_timing(), job->GetResolutionDetails(), handle,
+                  /*time_idle=*/base::TimeDelta(), group, request.net_log());
+  }
 }
 
 bool TransportClientSocketPool::AssignIdleSocketToRequest(
@@ -754,14 +749,13 @@ void TransportClientSocketPool::CancelRequest(const GroupId& group_id,
     pending_callback_map_.erase(callback_it);
     std::unique_ptr<StreamSocket> socket = handle->PassSocket();
     if (socket) {
-      if (result != OK) {
+      const size_t waiting =
+          result == OK && cancel_connect_job
+              ? GetOrCreateGroup(group_id)->unbound_request_count()
+              : 0;
+      if (transport_pool::disconnect_cancelled(result, cancel_connect_job,
+                                               waiting)) {
         socket->Disconnect();
-      } else if (cancel_connect_job) {
-        // Close the socket if |cancel_connect_job| is true and there are no
-        // other pending requests.
-        Group* group = GetOrCreateGroup(group_id);
-        if (group->unbound_request_count() == 0)
-          socket->Disconnect();
       }
       ReleaseSocket(handle->group_id(), std::move(socket),
                     handle->group_generation());
@@ -857,8 +851,9 @@ LoadState TransportClientSocketPool::GetLoadState(
   if (job)
     return job->GetLoadState();
 
-  if (group.CanUseAdditionalSocketSlot(max_sockets_per_group_))
+  if (group.Status().wants_slot) {
     return LOAD_STATE_WAITING_FOR_STALLED_SOCKET_POOL;
+  }
   return LOAD_STATE_WAITING_FOR_AVAILABLE_SOCKET;
 }
 
@@ -899,18 +894,16 @@ base::Value TransportClientSocketPool::GetInfoAsValue(
       connect_jobs_list.Append(source_id);
     }
 
-    auto group_dict =
-        base::DictValue()
-            .Set("pending_request_count",
-                 static_cast<int>(group->unbound_request_count()))
-            .Set("active_socket_count",
-                 static_cast<int>(group->active_socket_count()))
-            .Set("idle_sockets", std::move(idle_socket_list))
-            .Set("connect_jobs", std::move(connect_jobs_list))
-            .Set("is_stalled",
-                 group->CanUseAdditionalSocketSlot(max_sockets_per_group_))
-            .Set("backup_job_timer_is_running",
-                 group->BackupJobTimerIsRunning());
+    auto group_dict = base::DictValue()
+                          .Set("pending_request_count",
+                               static_cast<int>(group->unbound_request_count()))
+                          .Set("active_socket_count",
+                               static_cast<int>(group->active_socket_count()))
+                          .Set("idle_sockets", std::move(idle_socket_list))
+                          .Set("connect_jobs", std::move(connect_jobs_list))
+                          .Set("is_stalled", group->Status().wants_slot)
+                          .Set("backup_job_timer_is_running",
+                               group->BackupJobTimerIsRunning());
 
     if (group->has_unbound_requests()) {
       group_dict.Set("top_pending_priority",
@@ -1300,7 +1293,7 @@ bool TransportClientSocketPool::FindTopStalledGroup(Group** group,
   for (auto& it : group_map_) {
     Group* curr_group = &it.second;
     if (!curr_group->has_unbound_requests() ||
-        !curr_group->CanUseAdditionalSocketSlot(max_sockets_per_group_)) {
+        !curr_group->Status().wants_slot) {
       continue;
     }
     candidates[count] = curr_group;
@@ -1356,26 +1349,17 @@ void TransportClientSocketPool::RemoveConnectJob(ConnectJob* job,
 void TransportClientSocketPool::OnAvailableSocketSlot(const GroupId& group_id,
                                                       Group* group) {
   DCHECK(group_map_.contains(group_id));
-  if (group->IsEmpty()) {
-    RemoveGroup(group_id);
-  } else if (group->has_unbound_requests()) {
-    ProcessPendingRequest(group_id, group);
+  switch (group->Status().pending) {
+    case Pending::Remove:
+      RemoveGroup(group_id);
+      return;
+    case Pending::Wait:
+      return;
+    case Pending::Serve:
+      break;
   }
-}
-
-void TransportClientSocketPool::ProcessPendingRequest(const GroupId& group_id,
-                                                      Group* group) {
   const Request* next_request = group->GetNextUnboundRequest();
   DCHECK(next_request);
-
-  // If the group has no idle sockets, and can't make use of an additional slot,
-  // either because it's at the limit or because it's at the socket per group
-  // limit, then there's nothing to do.
-  if (group->idle_sockets().empty() &&
-      !group->CanUseAdditionalSocketSlot(max_sockets_per_group_)) {
-    return;
-  }
-
   int rv = RequestSocketInternal(
       group_id, *next_request,
       /*preconnect_done_closure=*/OnConnectJobCompleteCallback());
@@ -1512,80 +1496,61 @@ void TransportClientSocketPool::OnConnectJobComplete(Group* group,
   DCHECK_EQ(group, &group_map_.find(group->group_id())->second);
   DCHECK(result != OK || job->socket() != nullptr);
 
-  // Check if the ConnectJob is already bound to a Request. If so, result is
-  // returned to that specific request.
-  std::optional<Group::BoundRequest> bound_request =
-      group->FindAndRemoveBoundRequestForConnectJob(job);
-  Request* request = nullptr;
-  std::unique_ptr<Request> owned_request;
-  if (bound_request) {
+  // The pending proxy-auth owner takes precedence over the priority queue.
+  // Keep the removed owners alive across socket handout and callback posting.
+  auto bound = group->FindAndRemoveBoundRequestForConnectJob(job);
+  std::unique_ptr<Request> queued;
+  if (bound) {
     --connecting_socket_count_;
-
-    const BoundCompletion action =
-        socket_pool_policy::rust_transport_bound_completion(
-            bound_request->pending_error != OK, bound_request->generation,
-            group->generation());
-    if (action != BoundCompletion::kDeliver) {
-      if (action == BoundCompletion::kFailWithPendingError) {
-        InvokeUserCallbackLater(bound_request->request->handle(),
-                                bound_request->request->release_callback(),
-                                bound_request->pending_error,
-                                bound_request->request->socket_tag());
-        bound_request->request->net_log().EndEventWithNetErrorCode(
-            NetLogEventType::SOCKET_POOL, bound_request->pending_error);
-      } else {
-        DCHECK_EQ(action, BoundCompletion::kRequeue);
-        group->InsertUnboundRequest(std::move(bound_request->request));
-      }
-      UpdateExpandabilityAfterRelease();
-      OnAvailableSocketSlot(group->group_id(), group);
-      CheckForStalledSocketGroups();
-      return;
-    }
-
-    request = bound_request->request.get();
   } else {
-    // In this case, RemoveConnectJob(job, _) must be called before exiting this
-    // method. Otherwise, |job| will be leaked.
-    owned_request = group->PopNextUnboundRequest();
-    request = owned_request.get();
+    queued = group->PopNextUnboundRequest();
+  }
+  Request* request = bound ? bound->request.get() : queued.get();
+  const auto plan = transport_pool::completion(
+      bound    ? JobKind::Bound
+      : queued ? JobKind::Queued
+               : JobKind::Unclaimed,
+      result, job->socket() != nullptr, false, false,
+      bound ? bound->pending_error : OK, bound ? bound->generation : 0,
+      group->generation());
 
-    if (!request) {
-      if (result == OK)
-        AddIdleSocket(job->PassSocket(), group);
-      RemoveConnectJob(job, group);
-      if (result != OK) {
-        UpdateExpandabilityAfterRelease();
+  switch (plan.delivery) {
+    case Delivery::FailBound:
+      InvokeUserCallbackLater(request->handle(), request->release_callback(),
+                              bound->pending_error, request->socket_tag());
+      request->net_log().EndEventWithNetErrorCode(NetLogEventType::SOCKET_POOL,
+                                                  bound->pending_error);
+      break;
+    case Delivery::RetryBound:
+      group->InsertUnboundRequest(std::move(bound->request));
+      break;
+    case Delivery::PoolSocket:
+      AddIdleSocket(job->PassSocket(), group);
+      break;
+    case Delivery::Discard:
+      break;
+    case Delivery::HandOut:
+      if (!bound) {
+        LogBoundConnectJobToRequest(job->net_log().source(), *request);
       }
-      OnAvailableSocketSlot(group->group_id(), group);
-      CheckForStalledSocketGroups();
-      return;
-    }
-
-    LogBoundConnectJobToRequest(job->net_log().source(), *request);
+      AssignJobResult(*request, job, group, plan.save_error);
+      request->net_log().EndEventWithNetErrorCode(NetLogEventType::SOCKET_POOL,
+                                                  result);
+      InvokeUserCallbackLater(request->handle(), request->release_callback(),
+                              result, request->socket_tag());
+      DCHECK_EQ(!request->handle()->socket(), plan.release_capacity);
+      break;
+    case Delivery::RetainJob:
+      NOTREACHED();
   }
-
-  // The case where there's no request is handled above.
-  DCHECK(request);
-
-  if (result != OK)
-    request->handle()->SetAdditionalErrorState(job);
-  if (job->socket()) {
-    HandOutSocket(
-        job->PassSocket(), StreamSocketHandle::SocketReuseType::kUnused,
-        job->connect_timing(), job->GetResolutionDetails(), request->handle(),
-        base::TimeDelta(), group, request->net_log());
-  }
-  request->net_log().EndEventWithNetErrorCode(NetLogEventType::SOCKET_POOL,
-                                              result);
-  InvokeUserCallbackLater(request->handle(), request->release_callback(),
-                          result, request->socket_tag());
-  if (!bound_request) {
+  if (!bound) {
     RemoveConnectJob(job, group);
   }
-  // If no socket was handed out, there's a new socket slot available.
-  if (!request->handle()->socket()) {
+  if (plan.release_capacity) {
     UpdateExpandabilityAfterRelease();
+  }
+  if (plan.wake_waiters) {
+    // This can remove the group, so never dereference it afterwards.
     OnAvailableSocketSlot(group->group_id(), group);
     CheckForStalledSocketGroups();
   }
@@ -1705,57 +1670,44 @@ void TransportClientSocketPool::OnPreconnectConnectJobComplete(
     const std::optional<NetworkTrafficAnnotationTag>& proxy_annotation_tag,
     const NetLogWithSource& net_log,
     std::vector<int> results) {
-  using Action = PreconnectCompletionAction;
-  auto action = PreconnectCompletionStep(
-      Action::kCheckPropagationEnabled,
-      base::FeatureList::IsEnabled(
-          net::features::kEnableErrorCodePropagationForPreconnect));
+  using transport_pool::Propagation;
+  const bool propagate = base::FeatureList::IsEnabled(
+      net::features::kEnableErrorCodePropagationForPreconnect);
+  CHECK(!propagate || !results.empty());
+  auto action = transport_pool::propagate_results(
+      propagate, rust::Slice<const int32_t>(results));
   std::unique_ptr<ClientSocketHandle> handle;
-  for (;;) {
-    switch (action) {
-      case Action::kCombineResults: {
-        CHECK(!results.empty());
-        // TODO(crbug.com/453308537): Consider more sophisticated error code
-        // propagation logic.
-        int result = results.front();
-        for (size_t i = 1; i < results.size(); ++i) {
-          result = CombinePreconnectResults(result, results[i]);
-        }
-        action = PreconnectCompletionStep(action, result);
-        break;
-      }
-      case Action::kCheckActiveSocket:
-        action = PreconnectCompletionStep(action, HasActiveSocket(group_id));
-        break;
-      case Action::kCheckIdleSockets:
-        // An actual request may have retrieved the socket before this callback.
-        action = PreconnectCompletionStep(action,
-                                          IdleSocketCountInGroup(group_id) > 0);
-        break;
-      case Action::kInitHandle: {
-        handle = std::make_unique<ClientSocketHandle>();
-        // Init can discard a timed-out or unusable idle socket and return
-        // ERR_IO_PENDING even when the group had an idle socket above.
-        int rv = handle->Init(
-            group_id, std::move(socket_params), proxy_annotation_tag, IDLE,
-            SocketTag(), ClientSocketPool::RespectLimits::ENABLED,
-            base::DoNothing(), ProxyAuthCallback(), this, net_log);
-        action = PreconnectCompletionStep(action, rv);
-        break;
-      }
-      case Action::kFail:
-        handle.reset();
-        [[fallthrough]];
-      case Action::kSucceed:
-        base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-            FROM_HERE,
-            base::BindOnce(std::move(callback), action == Action::kSucceed,
-                           std::move(handle)));
-        return;
-      default:
-        NOTREACHED();
-    }
+  if (action == Propagation::CheckGroup) {
+    // An actual request may have picked up the socket before this callback.
+    auto it = group_map_.find(group_id);
+    action = transport_pool::inspect_group(
+        it == group_map_.end() ? 0u : it->second.idle_sockets().size());
   }
+  if (action == Propagation::Acquire) {
+    handle = std::make_unique<ClientSocketHandle>();
+    action = transport_pool::acquired(handle->Init(
+        group_id, std::move(socket_params), proxy_annotation_tag, IDLE,
+        SocketTag(), ClientSocketPool::RespectLimits::ENABLED,
+        base::DoNothing(), ProxyAuthCallback(), this, net_log));
+  }
+  if (action == Propagation::Fail) {
+    handle.reset();
+  }
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(std::move(callback), action == Propagation::Succeed,
+                     std::move(handle)));
+}
+
+transport_pool::GroupStatus TransportClientSocketPool::Group::Status() const {
+  return transport_pool::group_status(
+      active_socket_count_, idle_sockets_.size(), jobs_.size(),
+      bound_requests_.size(), unbound_requests_.size(),
+      client_socket_pool_->max_sockets_per_group_);
+}
+
+bool TransportClientSocketPool::Group::IsEmpty() const {
+  return Status().pending == Pending::Remove;
 }
 
 TransportClientSocketPool::Group::Group(
@@ -1885,9 +1837,7 @@ void TransportClientSocketPool::Group::OnBackupJobTimerFired(
                                              SocketPoolExpandability::kCapped);
         break;
       case Action::kCheckGroupSlot:
-        action = BackupTimerStep(
-            action, HasAvailableSocketSlot(
-                        client_socket_pool_->max_sockets_per_group_));
+        action = BackupTimerStep(action, Status().available);
         break;
       case Action::kCheckResolvingHost:
         action = BackupTimerStep(

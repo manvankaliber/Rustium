@@ -6,6 +6,7 @@
 #define NET_DISK_CACHE_BLOCKFILE_EVICTION_H_
 
 #include <array>
+#include <memory>
 
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
@@ -83,15 +84,10 @@ class Eviction {
   // May point to a mapped file's unmapped memory at destruction time.
   raw_ptr<IndexHeader, DisableDanglingPtrDetection> header_;
 
-  int max_size_;
-  int trim_delays_;
-  int index_size_;
+  struct RustTrim;
+  std::unique_ptr<RustTrim> trim_;
   bool new_eviction_;
-  bool first_trim_;
-  bool trimming_;
-  bool delay_trim_;
   bool init_ = false;
-  bool test_mode_;
   base::WeakPtrFactory<Eviction> ptr_factory_{this};
 };
 

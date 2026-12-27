@@ -7,8 +7,13 @@
 
 #include "net/base/net_export.h"
 #include "net/base/network_change_notifier.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace quic_session_connectivity {
+struct NetworkHistory;
+}
 
 // Tracks whether QUIC has ever been found to work on the current network.
 // This is used by QuicSessionPool to decide how long to wait for a QUIC
@@ -39,7 +44,7 @@ class NET_EXPORT_PRIVATE QuicNetworkConnectivityTracker final
       NetworkChangeNotifier::IPAddressChangeType change_type) override;
 
  private:
-  bool has_quic_ever_worked_on_current_network_ = false;
+  rust::Box<quic_session_connectivity::NetworkHistory> state_;
 };
 
 }  // namespace net

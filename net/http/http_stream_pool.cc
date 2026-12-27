@@ -34,6 +34,7 @@
 #include "net/base/task/task_runner.h"
 #include "net/http/alternative_service.h"
 #include "net/http/http_network_session.h"
+#include "net/http/http_pool_attempts.rs.h"
 #include "net/http/http_stream_key.h"
 #include "net/http/http_stream_pool_group.h"
 #include "net/http/http_stream_pool_job_controller.h"
@@ -159,17 +160,7 @@ bool HttpStreamPool::VerboseNetLog() {
 
 // static
 bool HttpStreamPool::IsQuicErrorBrokenable(int net_error) {
-  switch (net_error) {
-    case OK:
-    case ERR_DNS_NO_MATCHING_SUPPORTED_ALPN:
-    case ERR_NETWORK_CHANGED:
-    case ERR_INTERNET_DISCONNECTED:
-    case ERR_ABORTED:
-      return false;
-
-    default:
-      return true;
-  }
+  return stream_pool::quic_error_brokenable(net_error);
 }
 
 HttpStreamPool::HttpStreamPool(HttpNetworkSession* http_network_session,

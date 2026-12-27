@@ -16,7 +16,6 @@
 
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
-#include "base/strings/string_tokenizer.h"
 #include "base/time/time.h"
 #include "net/base/net_export.h"
 #include "net/http/http_byte_range.h"
@@ -328,7 +327,7 @@ class NET_EXPORT HttpUtil {
     // header name and values.
     bool GetNext();
 
-    void Reset() { lines_.Reset(); }
+    void Reset() { cursor_ = 0; }
 
     size_t name_begin() const { return name_begin_; }
     size_t name_end() const { return name_end_; }
@@ -348,8 +347,8 @@ class NET_EXPORT HttpUtil {
     // The full set of input headers.
     const std::string_view headers_;
 
-    // Tokenizer over `headers_`.
-    base::StringViewTokenizer lines_;
+    std::string delimiters_;
+    size_t cursor_ = 0;
 
     // Start/end of the corresponding fields, relative to the start of
     // `headers_`.
@@ -397,11 +396,10 @@ class NET_EXPORT HttpUtil {
 
     bool ignore_empty_values_;
 
-    base::StringViewTokenizer tokenizer_;
+    char delimiter_;
+    size_t cursor_ = 0;
 
-    // These internally track the range of the current value withint `values_`,
-    // to can provide begin/end indices for the current value for
-    // HttpResponseHeaders, the only consumer that needs them.
+    // The range of the current trimmed value within `values_`.
     size_t value_begin_ = 0u;
     size_t value_end_ = 0u;
   };

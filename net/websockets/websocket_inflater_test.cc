@@ -84,6 +84,35 @@ TEST(WebSocketInflaterTest, InflateHelloSmallCapacityGetTotalOutput) {
   EXPECT_EQ(0u, inflater.CurrentOutputSize());
 }
 
+// The output ring wraps repeatedly while the input queue holds fragments.
+// A zero-size output read must not consume output or choked input. Context
+// takeover then permits the second message to reference the first.
+TEST(WebSocketInflaterTest, WrappedOutputAndChokedInputAcrossMessages) {
+  WebSocketInflater inflater(2, 3);
+  ASSERT_TRUE(inflater.Initialize(15));
+  const std::string first("\xf2\x48\xcd\xc9\xc9\x07\x00", 7);
+  const std::string second("\xf2\x00\x11\x00\x00", 5);
+  for (const std::string* compressed : {&first, &second}) {
+    for (char byte : *compressed) {
+      ASSERT_TRUE(inflater.AddBytes(base::byte_span_from_ref(byte)));
+    }
+    ASSERT_TRUE(inflater.Finish());
+    const size_t before = inflater.CurrentOutputSize();
+    auto empty = inflater.GetOutput(0);
+    ASSERT_TRUE(empty);
+    EXPECT_EQ(0, empty->size());
+    EXPECT_EQ(before, inflater.CurrentOutputSize());
+    std::string output;
+    while (inflater.CurrentOutputSize() != 0) {
+      auto chunk = inflater.GetOutput(1);
+      ASSERT_TRUE(chunk);
+      ASSERT_EQ(1, chunk->size());
+      output += ToString(chunk.get());
+    }
+    EXPECT_EQ("Hello", output);
+  }
+}
+
 TEST(WebSocketInflaterTest, InflateInvalidData) {
   WebSocketInflater inflater;
   ASSERT_TRUE(inflater.Initialize(15));

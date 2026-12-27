@@ -2668,6 +2668,16 @@ TEST_P(HttpNetworkTransactionTest, KeepAlive408) {
   KeepAliveConnectionResendRequestTest(nullptr, &read_failure);
 }
 
+// A delayed 408 on a reused HTTP/1 connection must take the same retry path.
+TEST_P(HttpNetworkTransactionTest, KeepAlive408AsyncRead) {
+  MockRead read_failure(ASYNC,
+                        "HTTP/1.1 408 Request Timeout\r\n"
+                        "Connection: Keep-Alive\r\n"
+                        "Content-Length: 6\r\n\r\n"
+                        "Pickle");
+  KeepAliveConnectionResendRequestTest(nullptr, &read_failure);
+}
+
 // When a reused keep-alive connection is closed after receiving a 100 Continue
 // response, but before the final response, the request should fail rather
 // than succeed with a made up response, and should not be retried.
@@ -3951,6 +3961,103 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthKeepAliveLargeBody) {
 
 // Test the request-challenge-retry sequence for basic auth, over a keep-alive
 // connection, but the server gets impatient and closes the connection.
+
+// A failed asynchronous drain must discard the first stream, then restart
+// the server-auth request on a new connection using the supplied credentials.
+
+TEST_P(HttpNetworkTransactionTest, DestroyDuringAsyncAuthDrainCancelsCallback) {
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+  MockWrite writes[] = {
+      MockWrite(ASYNC, 0,
+                "GET / HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Connection: keep-alive\r\n\r\n"),
+  };
+  MockRead reads[] = {
+      MockRead(ASYNC, 1,
+               "HTTP/1.1 401 Unauthorized\r\n"
+               "WWW-Authenticate: Basic realm=\"MyRealm1\"\r\n"
+               "Content-Length: 8\r\n\r\n"),
+      MockRead(ASYNC, 2, "bodybody"),
+  };
+  SequencedSocketData data(reads, writes);
+  session_deps_.socket_factory->AddSocketDataProvider(&data);
+  auto trans =
+      std::make_unique<HttpNetworkTransaction>(DEFAULT_PRIORITY, session.get());
+  TestCompletionCallback first_callback;
+  ASSERT_THAT(first_callback.GetResult(trans->Start(
+                  &request, first_callback.callback(), NetLogWithSource())),
+              IsOk());
+  ASSERT_TRUE(trans->GetResponseInfo()->auth_challenge.has_value());
+  TestCompletionCallback retry_callback;
+  EXPECT_EQ(ERR_IO_PENDING, trans->RestartWithAuth(AuthCredentials(kFoo, kBar),
+                                                   retry_callback.callback()));
+  trans.reset();
+  base::RunLoop().RunUntilIdle();
+  EXPECT_FALSE(retry_callback.have_result());
+}
+
+// A failed asynchronous drain discards the first stream and restarts the
+// server-auth request on a new connection using the supplied credentials.
+TEST_P(HttpNetworkTransactionTest, ServerAuthAsyncDrainErrorReconnects) {
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+
+  MockWrite first_writes[] = {
+      MockWrite("GET / HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Connection: keep-alive\r\n\r\n"),
+  };
+  MockRead first_reads[] = {
+      MockRead("HTTP/1.1 401 Unauthorized\r\n"
+               "WWW-Authenticate: Basic realm=\"MyRealm1\"\r\n"
+               "Content-Length: 8\r\n\r\n"),
+      MockRead(ASYNC, "abc"),
+      MockRead(ASYNC, ERR_CONNECTION_RESET),
+  };
+  MockWrite second_writes[] = {
+      MockWrite("GET / HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Connection: keep-alive\r\n"
+                "Authorization: Basic Zm9vOmJhcg==\r\n\r\n"),
+  };
+  MockRead second_reads[] = {
+      MockRead("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"),
+      MockRead(ASYNC, "ok"),
+  };
+  StaticSocketDataProvider first(first_reads, first_writes);
+  StaticSocketDataProvider second(second_reads, second_writes);
+  session_deps_.socket_factory->AddSocketDataProvider(&first);
+  session_deps_.socket_factory->AddSocketDataProvider(&second);
+
+  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+  TestCompletionCallback first_callback;
+  ASSERT_THAT(first_callback.GetResult(trans.Start(
+                  &request, first_callback.callback(), NetLogWithSource())),
+              IsOk());
+  ASSERT_TRUE(trans.GetResponseInfo()->auth_challenge.has_value());
+  TestCompletionCallback retry_callback;
+  ASSERT_THAT(retry_callback.GetResult(trans.RestartWithAuth(
+                  AuthCredentials(kFoo, kBar), retry_callback.callback())),
+              IsOk());
+  ASSERT_TRUE(trans.GetResponseInfo()->headers);
+  EXPECT_EQ(200, trans.GetResponseInfo()->headers->response_code());
+  EXPECT_FALSE(trans.GetResponseInfo()->auth_challenge.has_value());
+  std::string body;
+  EXPECT_THAT(ReadTransaction(&trans, &body), IsOk());
+  EXPECT_EQ("ok", body);
+}
+
+// A server can close a keep-alive connection before the auth retry finishes.
 TEST_P(HttpNetworkTransactionTest, BasicAuthKeepAliveImpatientServer) {
   HttpRequestInfo request;
   request.method = "GET";

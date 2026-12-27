@@ -59,6 +59,7 @@
 #include "net/disk_cache/disk_cache.h"
 #include "net/disk_cache/memory_entry_data_hints.h"
 #include "net/http/cache_body_decompressor.h"
+#include "net/http/cache_network_transaction.rs.h"
 #include "net/http/cache_transaction_policy.rs.h"
 #include "net/http/http_cache.h"
 #include "net/http/http_cache_util.h"
@@ -146,8 +147,46 @@ const scoped_refptr<base::SingleThreadTaskRunner>& TaskRunner(
 
 //-----------------------------------------------------------------------------
 
+struct HttpCache::Transaction::RustState {
+  rust::Box<cache_transaction::TransactionState> lifecycle =
+      cache_transaction::new_transaction_state();
+};
+
+HttpCache::Transaction::State HttpCache::Transaction::NextState() const {
+  static_assert(STATE_UNSET == 0 && STATE_NONE == 1 &&
+                STATE_NETWORK_READ_COMPLETE <= UINT8_MAX);
+  return static_cast<State>(rust_state_->lifecycle->state());
+}
+
+void HttpCache::Transaction::SetNextState(State state) {
+  rust_state_->lifecycle->set_state(static_cast<uint8_t>(state));
+}
+
+HttpCache::Transaction::Mode HttpCache::Transaction::CurrentMode() const {
+  static_assert(NONE == 0 && READ == 3 && WRITE == 4 && READ_WRITE == 7 &&
+                UPDATE == 5);
+  return static_cast<Mode>(rust_state_->lifecycle->mode());
+}
+
+void HttpCache::Transaction::SetMode(Mode mode) {
+  rust_state_->lifecycle->set_mode(static_cast<uint8_t>(mode));
+}
+
+void HttpCache::Transaction::ResetCachePendingState() {
+  rust_state_->lifecycle->set_cache_pending(false);
+}
+
+int HttpCache::Transaction::ReadOffset() const {
+  return rust_state_->lifecycle->read_offset();
+}
+
+size_t HttpCache::Transaction::CompressedOffset() const {
+  return rust_state_->lifecycle->compressed_offset();
+}
+
 HttpCache::Transaction::Transaction(RequestPriority priority, HttpCache* cache)
-    : track_for_state_change_(base::trace_event::GetNextGlobalTraceId()),
+    : rust_state_(std::make_unique<RustState>()),
+      track_for_state_change_(base::trace_event::GetNextGlobalTraceId()),
       priority_(priority),
       cache_(cache->GetWeakPtr()),
       read_no_vary_search_cache_(cache->no_vary_search_cache_) {
@@ -175,14 +214,14 @@ HttpCache::Transaction::~Transaction() {
   if (cache_) {
     if (entry_) {
       DoneWithEntry(false /* entry_is_complete */);
-    } else if (cache_pending_) {
+    } else if (rust_state_->lifecycle->cache_pending()) {
       cache_->RemovePendingTransaction(this);
     }
   }
 }
 
 HttpCache::Transaction::Mode HttpCache::Transaction::mode() const {
-  return mode_;
+  return CurrentMode();
 }
 
 LoadState HttpCache::Transaction::GetWriterLoadState() const {
@@ -217,7 +256,7 @@ int HttpCache::Transaction::Start(const HttpRequestInfo* request,
   DCHECK(!reading_);
   DCHECK(!network_trans_.get());
   DCHECK(!entry_);
-  DCHECK_EQ(next_state_, STATE_NONE);
+  DCHECK_EQ(NextState(), STATE_NONE);
 
   if (!cache_.get()) {
     return ERR_UNEXPECTED;
@@ -227,7 +266,7 @@ int HttpCache::Transaction::Start(const HttpRequestInfo* request,
   SetRequest(net_log);
 
   // We have to wait until the backend is initialized so we start the SM.
-  next_state_ = STATE_GET_BACKEND;
+  SetNextState(STATE_GET_BACKEND);
   int rv = DoLoop(OK);
 
   // Setting this here allows us to check for the existence of a callback_ to
@@ -319,7 +358,7 @@ int HttpCache::Transaction::Read(IOBuffer* buf,
   TRACE_EVENT_INSTANT(TRACE_DISABLED_BY_DEFAULT("net"), "Read",
                       track_for_state_change_, "buf_len", buf_len);
 
-  DCHECK_EQ(next_state_, STATE_NONE);
+  DCHECK_EQ(NextState(), STATE_NONE);
   DCHECK(buf);
   DCHECK_GT(buf_len, 0);
   DCHECK(!callback.is_null());
@@ -333,10 +372,10 @@ int HttpCache::Transaction::Read(IOBuffer* buf,
   // If we have an intermediate auth response at this point, then it means the
   // user wishes to read the network response (the error page).  If there is a
   // previous response in the cache then we should leave it intact.
-  if (auth_response_.headers.get() && mode_ != NONE) {
+  if (auth_response_.headers.get() && CurrentMode() != NONE) {
     UpdateCacheEntryStatusToOther(OtherStatusReason::kReadingAuthResponse);
-    DCHECK(mode_ & WRITE);
-    bool stopped = StopCachingImpl(mode_ == READ_WRITE);
+    DCHECK(CurrentMode() & WRITE);
+    bool stopped = StopCachingImpl(CurrentMode() == READ_WRITE);
     DCHECK(stopped);
   }
 
@@ -344,7 +383,7 @@ int HttpCache::Transaction::Read(IOBuffer* buf,
   read_buf_ = buf;
   read_buf_len_ = buf_len;
   int rv = TransitionToReadingState();
-  if (rv != OK || next_state_ == STATE_NONE) {
+  if (rv != OK || NextState() == STATE_NONE) {
     return rv;
   }
 
@@ -358,66 +397,49 @@ int HttpCache::Transaction::Read(IOBuffer* buf,
 }
 
 int HttpCache::Transaction::TransitionToReadingState() {
-  if (!entry_) {
-    if (network_trans_) {
-      // This can happen when the request should be handled exclusively by
-      // the network layer (skipping the cache entirely using
-      // LOAD_DISABLE_CACHE) or there was an error during the headers phase
-      // due to which the transaction cannot write to the cache or the consumer
-      // is reading the auth response from the network.
-      // TODO(http://crbug.com/740947) to get rid of this state in future.
-      next_state_ = STATE_NETWORK_READ;
+  const bool writer = entry_ && InWriters();
+  const bool partial = partial_ != nullptr;
+  bool network = network_trans_ != nullptr;
+  int disk_entry_size = 0;
+  bool network_only = false;
+  bool compressed = false;
 
-      return OK;
-    }
-
-    // If there is no network, and no cache entry, then there is nothing to read
-    // from.
-    next_state_ = STATE_NONE;
-
-    // An error state should be set for the next read, else this transaction
-    // should have been terminated once it reached this state. To assert we
-    // could dcheck that shared_writing_error_ is set to a valid error value but
-    // in some specific conditions (http://crbug.com/806344) it's possible that
-    // the consumer does an extra Read in which case the assert will fail.
-    return shared_writing_error_;
-  }
-
-  // If entry_ is present, the transaction is either a member of entry_->writers
-  // or readers.
-  if (!InWriters()) {
-    // Since transaction is not a writer and we are in Read(), it must be a
-    // reader.
-    DCHECK(entry_->TransactionInReaders(this));
-    DCHECK(mode_ == READ || (mode_ == READ_WRITE && partial_));
-    next_state_ = STATE_CACHE_READ_DATA;
-    return OK;
-  }
-
-  DCHECK(mode_ & WRITE || mode_ == NONE);
-
-  // If it's a writer and it is partial then it may need to read from the cache
-  // or from the network based on whether network transaction is present or not.
-  if (partial_) {
-    if (entry_->writers()->network_transaction()) {
-      next_state_ = STATE_NETWORK_READ_CACHE_WRITE;
+  if (entry_) {
+    if (!writer) {
+      DCHECK(entry_->TransactionInReaders(this));
+      DCHECK(CurrentMode() == READ || (CurrentMode() == READ_WRITE && partial));
     } else {
-      next_state_ = STATE_CACHE_READ_DATA;
+      DCHECK(CurrentMode() & WRITE || CurrentMode() == NONE);
+      if (partial) {
+        network = entry_->writers()->network_transaction() != nullptr;
+      } else {
+        disk_entry_size =
+            entry_->GetEntry()->GetDataSize(kResponseContentIndex);
+        if (ReadOffset() != disk_entry_size) {
+          network_only = entry_->writers()->network_read_only();
+          compressed =
+              !network_only && entry_->writers()->compressing_for_cache();
+        }
+      }
     }
-    return OK;
   }
 
-  // Full request.
-  // If it's a writer and a full request then it may read from the cache if its
-  // offset is behind the current offset else from the network.
-  int disk_entry_size = entry_->GetEntry()->GetDataSize(kResponseContentIndex);
-  if (read_offset_ == disk_entry_size ||
-      entry_->writers()->network_read_only() ||
-      entry_->writers()->compressing_for_cache()) {
-    next_state_ = STATE_NETWORK_READ_CACHE_WRITE;
-  } else {
-    DCHECK_LT(read_offset_, disk_entry_size);
-    next_state_ = STATE_CACHE_READ_DATA;
+  using cache_transaction::ReadTarget;
+  switch (rust_state_->lifecycle->read_target(!!entry_, network, writer,
+                                              partial, disk_entry_size,
+                                              network_only, compressed)) {
+    case ReadTarget::None:
+      SetNextState(STATE_NONE);
+      return shared_writing_error_;
+    case ReadTarget::Network:
+      SetNextState(STATE_NETWORK_READ);
+      break;
+    case ReadTarget::Cache:
+      SetNextState(STATE_CACHE_READ_DATA);
+      break;
+    case ReadTarget::Writer:
+      SetNextState(STATE_NETWORK_READ_CACHE_WRITE);
+      break;
   }
   return OK;
 }
@@ -431,8 +453,8 @@ void HttpCache::Transaction::StopCaching() {
   // entry how it is (it will be marked as truncated at destruction), and let
   // the next piece of code that executes know that we are now reading directly
   // from the net.
-  if (cache_.get() && (mode_ & WRITE) && !is_sparse_ && !range_requested_ &&
-      network_transaction()) {
+  if (cache_.get() && (CurrentMode() & WRITE) && !is_sparse_ &&
+      !range_requested_ && network_transaction()) {
     StopCachingImpl(false);
   }
 }
@@ -468,7 +490,7 @@ base::ByteSize HttpCache::Transaction::GetReceivedBodyBytes() const {
 
 void HttpCache::Transaction::DoneReading() {
   if (cache_.get() && entry_) {
-    DCHECK_NE(mode_, UPDATE);
+    DCHECK_NE(CurrentMode(), UPDATE);
     DoneWithEntry(true);
   }
 }
@@ -640,9 +662,9 @@ void HttpCache::Transaction::CloseConnectionOnDestruction() {
 void HttpCache::Transaction::SetValidatingCannotProceed() {
   DCHECK(!reading_);
   // Ensure this transaction is waiting for a callback.
-  DCHECK_NE(STATE_UNSET, next_state_);
+  DCHECK_NE(STATE_UNSET, NextState());
 
-  next_state_ = STATE_HEADERS_PHASE_CANNOT_PROCEED;
+  SetNextState(STATE_HEADERS_PHASE_CANNOT_PROCEED);
   entry_.reset();
 }
 
@@ -658,7 +680,7 @@ void HttpCache::Transaction::WriterAboutToBeRemovedFromEntry(int result) {
   }
 
   entry_.reset();
-  mode_ = NONE;
+  SetMode(NONE);
 
   // Transactions in the midst of a Read call through writers will get any error
   // code through the IO callback but for idle transactions/transactions reading
@@ -672,7 +694,7 @@ void HttpCache::Transaction::WriteModeTransactionAboutToBecomeReader() {
   TRACE_EVENT_INSTANT(TRACE_DISABLED_BY_DEFAULT("net"),
                       "WriteModeTransactionAboutToBecomeReader",
                       track_for_state_change_);
-  mode_ = READ;
+  SetMode(READ);
   if (moved_network_transaction_to_writers_ &&
       entry_->writers()->network_transaction()) {
     SaveNetworkTransactionInfo(*(entry_->writers()->network_transaction()));
@@ -818,15 +840,14 @@ void HttpCache::Transaction::AddDiskCacheWriteTime(base::TimeDelta elapsed) {
 //   Like examples 2-4, only CacheToggleUnusedSincePrefetch* is inserted between
 //   CacheReadResponse* and CacheDispatchValidation.
 int HttpCache::Transaction::DoLoop(int result) {
-  DCHECK_NE(STATE_UNSET, next_state_);
-  DCHECK_NE(STATE_NONE, next_state_);
+  DCHECK_NE(STATE_UNSET, NextState());
+  DCHECK_NE(STATE_NONE, NextState());
   DCHECK(!in_do_loop_);
 
   int rv = result;
-  State state = next_state_;
+  State state = NextState();
   do {
-    state = next_state_;
-    next_state_ = STATE_UNSET;
+    state = static_cast<State>(rust_state_->lifecycle->take_state());
     base::AutoReset<bool> scoped_in_do_loop(&in_do_loop_, true);
 
     switch (state) {
@@ -1001,8 +1022,8 @@ int HttpCache::Transaction::DoLoop(int result) {
       default:
         NOTREACHED() << "bad state " << state;
     }
-    DCHECK(next_state_ != STATE_UNSET) << "Previous state was " << state;
-  } while (rv != ERR_IO_PENDING && next_state_ != STATE_NONE);
+    DCHECK(NextState() != STATE_UNSET) << "Previous state was " << state;
+  } while (rv != ERR_IO_PENDING && NextState() != STATE_NONE);
 
   // Assert Start() state machine's allowed last state in successful cases when
   // caching is happening.
@@ -1018,7 +1039,7 @@ int HttpCache::Transaction::DoLoop(int result) {
 }
 
 int HttpCache::Transaction::DoGetBackend() {
-  cache_pending_ = true;
+  rust_state_->lifecycle->set_cache_pending(true);
   TransitionToState(STATE_GET_BACKEND_COMPLETE);
   net_log_.BeginEvent(NetLogEventType::HTTP_CACHE_GET_BACKEND);
   return cache_->GetBackendForTransaction(this);
@@ -1028,11 +1049,10 @@ int HttpCache::Transaction::DoGetBackendComplete(int result) {
   DCHECK(result == OK || result == ERR_FAILED);
   net_log_.EndEventWithNetErrorCode(NetLogEventType::HTTP_CACHE_GET_BACKEND,
                                     result);
-  cache_pending_ = false;
+  rust_state_->lifecycle->set_cache_pending(false);
 
-  // Reset mode_ that might get set in this function. This is done because this
-  // function can be invoked multiple times for a transaction.
-  mode_ = NONE;
+  // A transaction can enter this function more than once, so reset the mode.
+  SetMode(NONE);
   const bool should_pass_through = ShouldPassThrough();
 
   std::optional<std::string> cache_key =
@@ -1064,9 +1084,9 @@ int HttpCache::Transaction::DoGetBackendComplete(int result) {
   static_assert(WRITE == static_cast<int>(policy::CacheMode::Write));
   static_assert(READ_WRITE == static_cast<int>(policy::CacheMode::ReadWrite));
   static_assert(UPDATE == static_cast<int>(policy::CacheMode::Update));
-  mode_ = static_cast<Mode>(selection.mode);
+  SetMode(static_cast<Mode>(selection.mode));
 
-  if (mode_ == NONE) {
+  if (CurrentMode() == NONE) {
     if (partial_) {
       partial_->RestoreHeaders(&mutable_request_->extra_headers);
       partial_.reset();
@@ -1080,7 +1100,7 @@ int HttpCache::Transaction::DoGetBackendComplete(int result) {
   range_requested_ = (partial_.get() != nullptr);
 
   TRACE_EVENT_INSTANT(TRACE_DISABLED_BY_DEFAULT("net"), "DoGetBackendComplete",
-                      track_for_state_change_, "mode", mode_,
+                      track_for_state_change_, "mode", CurrentMode(),
                       "should_pass_through", should_pass_through);
   return OK;
 }
@@ -1095,7 +1115,7 @@ int HttpCache::Transaction::DoInitEntry() {
     return ERR_UNEXPECTED;
   }
 
-  if (mode_ == WRITE) {
+  if (CurrentMode() == WRITE) {
     TransitionToState(STATE_DOOM_ENTRY);
     return OK;
   }
@@ -1104,7 +1124,7 @@ int HttpCache::Transaction::DoInitEntry() {
   // enable it for externally conditionalized requests as it may be useful if
   // JavaScript is doing its own cache revalidation, and it will provide more
   // consistent behavior.
-  if ((mode_ & READ_META) && read_no_vary_search_cache_ &&
+  if ((CurrentMode() & READ_META) && read_no_vary_search_cache_ &&
       IsNoVarySearchApplicable()) {
     no_vary_search_use_result_ = LookupRequestInNoVarySearchCache();
     if (no_vary_search_use_result_ == NoVarySearchUseResult::kUsed &&
@@ -1148,7 +1168,7 @@ int HttpCache::Transaction::DoOpenOrCreateEntry() {
                       track_for_state_change_);
   DCHECK(!new_entry_);
   TransitionToState(STATE_OPEN_OR_CREATE_ENTRY_COMPLETE);
-  cache_pending_ = true;
+  rust_state_->lifecycle->set_cache_pending(true);
   net_log_.BeginEvent(NetLogEventType::HTTP_CACHE_OPEN_OR_CREATE_ENTRY);
   first_cache_access_since_ = TimeTicks::Now();
   const bool has_opened_or_created_entry = has_opened_or_created_entry_;
@@ -1180,7 +1200,7 @@ int HttpCache::Transaction::DoOpenOrCreateEntry() {
     }
     entry_not_suitable = true;
     // Documents the case this applies in
-    DCHECK_EQ(mode_, READ_WRITE);
+    DCHECK_EQ(CurrentMode(), READ_WRITE);
     // Record this as CantConditionalize, but otherwise proceed as we would
     // below --- as we've already dropped the old entry.
     couldnt_conditionalize_request_ = true;
@@ -1204,13 +1224,12 @@ int HttpCache::Transaction::DoOpenOrCreateEntry() {
     }
   }
 
-  // mode_ can be anything but NONE or WRITE at this point (READ, UPDATE, or
-  // READ_WRITE).
+  // At this point the mode is READ, UPDATE, or READ_WRITE.
   // READ, UPDATE, certain READ_WRITEs, and some methods shouldn't create, so
   // try only opening.
-  CHECK_NE(mode_, NONE);
-  CHECK_NE(mode_, WRITE);
-  if (mode_ != READ_WRITE || ShouldOpenOnlyMethods()) {
+  CHECK_NE(CurrentMode(), NONE);
+  CHECK_NE(CurrentMode(), WRITE);
+  if (CurrentMode() != READ_WRITE || ShouldOpenOnlyMethods()) {
     if (entry_not_suitable) {
       // The entry isn't suitable and we can't create a new one.
       return ERR_CACHE_ENTRY_NOT_SUITABLE;
@@ -1257,7 +1276,7 @@ int HttpCache::Transaction::DoOpenOrCreateEntryComplete(int result) {
     return params;
   });
 
-  cache_pending_ = false;
+  rust_state_->lifecycle->set_cache_pending(false);
 
   if (result == OK) {
     if (new_entry_->opened()) {
@@ -1276,7 +1295,7 @@ int HttpCache::Transaction::DoOpenOrCreateEntryComplete(int result) {
       CHECK(!IsUsingURLFromNoVarySearchCache());
 
       // Entry was created so mode changes to WRITE.
-      mode_ = WRITE;
+      SetMode(WRITE);
     }
 
     TransitionToState(STATE_ADD_TO_ENTRY);
@@ -1303,16 +1322,15 @@ int HttpCache::Transaction::DoOpenOrCreateEntryComplete(int result) {
 
   if (ShouldOpenOnlyMethods() || result == ERR_CACHE_ENTRY_NOT_SUITABLE) {
     // Bypassing the cache.
-    mode_ = NONE;
+    SetMode(NONE);
     TransitionToState(STATE_SEND_REQUEST);
     return OK;
   }
 
-  // Since the operation failed, what we do next depends on the mode_ which
-  // can be the following: READ, READ_WRITE, or UPDATE. Note: mode_ cannot be
-  // WRITE or NONE at this point as DoInitEntry() handled those cases.
+  // After a failure, the next action depends on the mode: READ, READ_WRITE,
+  // or UPDATE. DoInitEntry() has already handled WRITE and NONE.
 
-  switch (mode_) {
+  switch (CurrentMode()) {
     case READ:
       // The entry does not exist, and we are not permitted to create a new
       // entry, so we must fail.
@@ -1321,7 +1339,7 @@ int HttpCache::Transaction::DoOpenOrCreateEntryComplete(int result) {
     case READ_WRITE:
       // Unable to open or create; set the mode to NONE in order to bypass the
       // cache entry and read from the network directly.
-      mode_ = NONE;
+      SetMode(NONE);
       if (partial_) {
         partial_->RestoreHeaders(&mutable_request_->extra_headers);
       }
@@ -1331,7 +1349,7 @@ int HttpCache::Transaction::DoOpenOrCreateEntryComplete(int result) {
       // There is no cache entry to update; proceed without caching.
       DCHECK(!partial_);
       UpdateCacheEntryStatus(CacheEntryStatus::ENTRY_NOT_IN_CACHE);
-      mode_ = NONE;
+      SetMode(NONE);
       TransitionToState(STATE_SEND_REQUEST);
       break;
     default:
@@ -1345,7 +1363,7 @@ int HttpCache::Transaction::DoDoomEntry() {
   TRACE_EVENT_INSTANT(TRACE_DISABLED_BY_DEFAULT("net"), "DoDoomEntry",
                       track_for_state_change_);
   TransitionToState(STATE_DOOM_ENTRY_COMPLETE);
-  cache_pending_ = true;
+  rust_state_->lifecycle->set_cache_pending(true);
   if (first_cache_access_since_.is_null()) {
     first_cache_access_since_ = TimeTicks::Now();
   }
@@ -1358,7 +1376,7 @@ int HttpCache::Transaction::DoDoomEntryComplete(int result) {
                       track_for_state_change_, "result", result);
   net_log_.EndEventWithNetErrorCode(NetLogEventType::HTTP_CACHE_DOOM_ENTRY,
                                     result);
-  cache_pending_ = false;
+  rust_state_->lifecycle->set_cache_pending(false);
   TransitionToState(result == ERR_CACHE_RACE
                         ? STATE_HEADERS_PHASE_CANNOT_PROCEED
                         : STATE_CREATE_ENTRY);
@@ -1370,7 +1388,7 @@ int HttpCache::Transaction::DoCreateEntry() {
                       track_for_state_change_);
   DCHECK(!new_entry_);
   TransitionToState(STATE_CREATE_ENTRY_COMPLETE);
-  cache_pending_ = true;
+  rust_state_->lifecycle->set_cache_pending(true);
   net_log_.BeginEvent(NetLogEventType::HTTP_CACHE_CREATE_ENTRY);
   return cache_->CreateEntry(cache_key_, &new_entry_, this);
 }
@@ -1383,7 +1401,7 @@ int HttpCache::Transaction::DoCreateEntryComplete(int result) {
   // transaction attached.
   net_log_.EndEventWithNetErrorCode(NetLogEventType::HTTP_CACHE_CREATE_ENTRY,
                                     result);
-  cache_pending_ = false;
+  rust_state_->lifecycle->set_cache_pending(false);
   switch (result) {
     case OK:
       TransitionToState(STATE_ADD_TO_ENTRY);
@@ -1398,7 +1416,7 @@ int HttpCache::Transaction::DoCreateEntryComplete(int result) {
 
       // Set the mode to NONE in order to bypass the cache entry and read from
       // the network directly.
-      mode_ = NONE;
+      SetMode(NONE);
       if (!done_headers_create_new_entry_) {
         if (partial_) {
           partial_->RestoreHeaders(&mutable_request_->extra_headers);
@@ -1409,8 +1427,8 @@ int HttpCache::Transaction::DoCreateEntryComplete(int result) {
       }
       // The headers have already been received as a result of validation,
       // triggering the doom of the old entry.  So no network request needs to
-      // be sent. Note that since mode_ is NONE, the response won't be written
-      // to cache. Transition to STATE_CACHE_WRITE_RESPONSE as that's the state
+      // be sent. Mode NONE bypasses writing the response to the cache.
+      // Transition to STATE_CACHE_WRITE_RESPONSE as that's the state
       // the transaction left off on when it tried to create the new entry.
       done_headers_create_new_entry_ = false;
       TransitionToState(STATE_CACHE_WRITE_RESPONSE);
@@ -1422,7 +1440,7 @@ int HttpCache::Transaction::DoAddToEntry() {
   TRACE_EVENT_INSTANT(TRACE_DISABLED_BY_DEFAULT("net"), "DoAddToEntry",
                       track_for_state_change_);
   DCHECK(new_entry_);
-  cache_pending_ = true;
+  rust_state_->lifecycle->set_cache_pending(true);
   net_log_.BeginEvent(NetLogEventType::HTTP_CACHE_ADD_TO_ENTRY);
   DCHECK(entry_lock_waiting_since_.is_null());
 
@@ -1440,7 +1458,7 @@ int HttpCache::Transaction::DoAddToEntry() {
   // first transaction of that new entry and thus it will not have cache lock
   // delays, thus returning early from here.
   if (done_headers_create_new_entry_) {
-    CHECK_EQ(mode_, WRITE);
+    CHECK_EQ(CurrentMode(), WRITE);
     TransitionToState(STATE_DONE_HEADERS_ADD_TO_ENTRY_COMPLETE);
     return rv;
   }
@@ -1451,9 +1469,9 @@ int HttpCache::Transaction::DoAddToEntry() {
   // AddTransactionToEntry in parallel with sending the network request to
   // hide the latency. This will run until the next ERR_IO_PENDING (or
   // failure).
-  if (!partial_ && mode_ == WRITE) {
-    CHECK(!waiting_for_cache_io_);
-    waiting_for_cache_io_ = true;
+  if (!partial_ && CurrentMode() == WRITE) {
+    CHECK(!rust_state_->lifecycle->waiting_for_cache());
+    rust_state_->lifecycle->begin_parallel_cache_io();
     rv = OK;
   }
 
@@ -1463,11 +1481,11 @@ int HttpCache::Transaction::DoAddToEntry() {
 }
 
 void HttpCache::Transaction::AddCacheLockTimeoutHandler(ActiveEntry* entry) {
-  CHECK(next_state_ == STATE_ADD_TO_ENTRY_COMPLETE ||
-        next_state_ == STATE_FINISH_HEADERS_COMPLETE);
-  if ((bypass_lock_for_test_ && next_state_ == STATE_ADD_TO_ENTRY_COMPLETE) ||
+  CHECK(NextState() == STATE_ADD_TO_ENTRY_COMPLETE ||
+        NextState() == STATE_FINISH_HEADERS_COMPLETE);
+  if ((bypass_lock_for_test_ && NextState() == STATE_ADD_TO_ENTRY_COMPLETE) ||
       (bypass_lock_after_headers_for_test_ &&
-       next_state_ == STATE_FINISH_HEADERS_COMPLETE)) {
+       NextState() == STATE_FINISH_HEADERS_COMPLETE)) {
     TaskRunner(priority_)->PostTask(
         FROM_HERE,
         base::BindOnce(&HttpCache::Transaction::OnCacheLockTimeout,
@@ -1517,9 +1535,9 @@ int HttpCache::Transaction::DoAddToEntryComplete(int result) {
 
   DCHECK(new_entry_);
 
-  if (!waiting_for_cache_io_) {
+  if (!rust_state_->lifecycle->waiting_for_cache()) {
     entry_lock_waiting_since_ = TimeTicks();
-    cache_pending_ = false;
+    rust_state_->lifecycle->set_cache_pending(false);
 
     if (result == OK) {
       entry_ = std::move(new_entry_);
@@ -1535,7 +1553,7 @@ int HttpCache::Transaction::DoAddToEntryComplete(int result) {
   }
 
   if (result == ERR_CACHE_LOCK_TIMEOUT) {
-    if (mode_ == READ) {
+    if (CurrentMode() == READ) {
       TransitionToState(STATE_FINISH_HEADERS);
       return ERR_CACHE_MISS;
     }
@@ -1551,7 +1569,7 @@ int HttpCache::Transaction::DoAddToEntryComplete(int result) {
     }
 
     // The cache is busy, bypass it for this transaction.
-    mode_ = NONE;
+    SetMode(NONE);
     TransitionToState(STATE_SEND_REQUEST);
     if (partial_) {
       partial_->RestoreHeaders(&mutable_request_->extra_headers);
@@ -1564,14 +1582,14 @@ int HttpCache::Transaction::DoAddToEntryComplete(int result) {
     NOTREACHED();
   }
 
-  if (mode_ == WRITE) {
+  if (CurrentMode() == WRITE) {
     if (partial_) {
       partial_->RestoreHeaders(&mutable_request_->extra_headers);
     }
     TransitionToState(STATE_SEND_REQUEST);
   } else {
     // We have to read the headers from the cached entry.
-    DCHECK(mode_ & READ_META);
+    DCHECK(CurrentMode() & READ_META);
     TransitionToState(STATE_CACHE_READ_RESPONSE);
   }
   return OK;
@@ -1588,11 +1606,11 @@ int HttpCache::Transaction::DoDoneHeadersAddToEntryComplete(int result) {
   // one). Now that the new entry has been created, start writing the response.
 
   CHECK(result == OK || result == ERR_CACHE_RACE);
-  DCHECK_EQ(mode_, WRITE);
+  DCHECK_EQ(CurrentMode(), WRITE);
   DCHECK(new_entry_);
   DCHECK(response_.headers);
 
-  cache_pending_ = false;
+  rust_state_->lifecycle->set_cache_pending(false);
 
   // It is unclear exactly how this state is reached with an ERR_CACHE_RACE, but
   // this check appears to fix a rare crash. See crbug.com/959194.
@@ -1707,7 +1725,7 @@ int HttpCache::Transaction::DoCacheReadResponseComplete(int result) {
     // destroyed, so the compressed disk offset should always be untouched
     // here. Guard against future reuse patterns silently inheriting stale
     // offsets from a prior read.
-    CHECK_EQ(compressed_disk_offset_, 0u);
+    CHECK_EQ(CompressedOffset(), 0u);
     decompressor_ = std::make_unique<CacheBodyDecompressor>();
     if (!decompressor_->Init()) {
       decompressor_.reset();
@@ -1864,7 +1882,7 @@ int HttpCache::Transaction::DoCacheDispatchValidation() {
   //    if the request headers define a validation request.
   //
   int result = ERR_FAILED;
-  switch (mode_) {
+  switch (CurrentMode()) {
     case READ:
       UpdateCacheEntryStatus(CacheEntryStatus::ENTRY_USED);
       result = BeginCacheRead();
@@ -1899,7 +1917,7 @@ int HttpCache::Transaction::DoCacheQueryDataComplete(int result) {
 
 // We may end up here multiple times for a given request.
 int HttpCache::Transaction::DoStartPartialCacheValidation() {
-  if (mode_ == NONE) {
+  if (CurrentMode() == NONE) {
     TransitionToState(STATE_FINISH_HEADERS);
     return OK;
   }
@@ -1963,7 +1981,7 @@ int HttpCache::Transaction::DoSendRequest() {
               NetLogWithSourceToFlow(net_log_));
   TRACE_EVENT_INSTANT(TRACE_DISABLED_BY_DEFAULT("net"), "DoSendRequest",
                       track_for_state_change_);
-  DCHECK(mode_ & WRITE || mode_ == NONE);
+  DCHECK(CurrentMode() & WRITE || CurrentMode() == NONE);
   DCHECK(!network_trans_.get());
 
   send_request_since_ = TimeTicks::Now();
@@ -1994,17 +2012,17 @@ int HttpCache::Transaction::DoSendRequest() {
   if (IsUsingURLFromNoVarySearchCache()) {
     // If we are using the NoVarySearchCache, double-check that the network
     // request we are about to send is conditionalized and not a range request.
-    CHECK(mode_ & READ_META);
+    CHECK(CurrentMode() & READ_META);
     CHECK(!couldnt_conditionalize_request_);
     CHECK(!partial_);
   }
 
   TransitionToState(STATE_SEND_REQUEST_COMPLETE);
   int rv = network_trans_->Start(request_, io_callback_, net_log_);
-  if (rv != ERR_IO_PENDING && waiting_for_cache_io_) {
+  if (rv != ERR_IO_PENDING && rust_state_->lifecycle->waiting_for_cache()) {
     // queue the state transition until the HttpCache transaction completes
-    DCHECK(!pending_io_result_);
-    pending_io_result_ = rv;
+    DCHECK(!rust_state_->lifecycle->has_deferred_result());
+    rust_state_->lifecycle->defer_network_result(rv);
     rv = ERR_IO_PENDING;
   }
   return rv;
@@ -2022,7 +2040,7 @@ int HttpCache::Transaction::DoSendRequestComplete(int result) {
   // If we tried to conditionalize the request and failed, we know
   // we won't be reading from the cache after this point.
   if (couldnt_conditionalize_request_) {
-    mode_ = WRITE;
+    SetMode(WRITE);
   }
 
   if (result == OK) {
@@ -2096,7 +2114,7 @@ int HttpCache::Transaction::DoSuccessfulSendRequest() {
     if (entry_) {
       DoomPartialEntry(false);
     }
-    mode_ = NONE;
+    SetMode(NONE);
     partial_.reset();
     ResetNetworkTransaction();
     TransitionToState(STATE_FINISH_HEADERS);
@@ -2118,20 +2136,21 @@ int HttpCache::Transaction::DoSuccessfulSendRequest() {
     return OK;
   }
 
-  if (handling_206_ && mode_ == READ_WRITE && !truncated_ && !is_sparse_) {
+  if (handling_206_ && CurrentMode() == READ_WRITE && !truncated_ &&
+      !is_sparse_) {
     // We have stored the full entry, but it changed and the server is
     // sending a range. We have to delete the old entry.
     UpdateCacheEntryStatusToOther(OtherStatusReason::kDeleteFullEntry);
     DoneWithEntry(false);
   }
 
-  if (mode_ == WRITE &&
+  if (CurrentMode() == WRITE &&
       cache_entry_status_ != CacheEntryStatus::ENTRY_CANT_CONDITIONALIZE) {
     UpdateCacheEntryStatus(CacheEntryStatus::ENTRY_NOT_IN_CACHE);
   }
 
   // Invalidate any cached GET with a successful PUT, DELETE, or PATCH.
-  if (mode_ == WRITE &&
+  if (CurrentMode() == WRITE &&
       (method_ == "PUT" || method_ == "DELETE" || method_ == "PATCH")) {
     if (NonErrorResponse(new_response_->headers->response_code()) &&
         (entry_ && !entry_->IsDoomed())) {
@@ -2156,7 +2175,7 @@ int HttpCache::Transaction::DoSuccessfulSendRequest() {
   }
 
   switch (policy::received_response(
-      static_cast<policy::CacheMode>(mode_), MethodBytes(method_),
+      static_cast<policy::CacheMode>(CurrentMode()), MethodBytes(method_),
       new_response_->headers->response_code(), handling_206_)) {
     case policy::ReceivedResponse::RangeNotSatisfiable:
       SetResponse(*new_response_);
@@ -2168,7 +2187,7 @@ int HttpCache::Transaction::DoSuccessfulSendRequest() {
       return OK;
     case policy::ReceivedResponse::ReplaceEntry:
       UpdateCacheEntryStatus(CacheEntryStatus::ENTRY_UPDATED);
-      mode_ = WRITE;
+      SetMode(WRITE);
       break;
     case policy::ReceivedResponse::OverwriteResponse:
       break;
@@ -2242,7 +2261,7 @@ int HttpCache::Transaction::DoUpdateCachedResponseComplete(int result) {
   TRACE_EVENT_INSTANT(TRACE_DISABLED_BY_DEFAULT("net"),
                       "DoUpdateCachedResponseComplete", track_for_state_change_,
                       "result", result);
-  if (mode_ == UPDATE) {
+  if (CurrentMode() == UPDATE) {
     DCHECK(!handling_206_);
     // We got a "not modified" response and already updated the corresponding
     // cache entry above.
@@ -2252,10 +2271,10 @@ int HttpCache::Transaction::DoUpdateCachedResponseComplete(int result) {
     UpdateSecurityHeadersBeforeForwarding();
     DoneWithEntry(true);
   } else if (entry_ && !handling_206_) {
-    DCHECK_EQ(READ_WRITE, mode_);
+    DCHECK_EQ(READ_WRITE, CurrentMode());
     if ((!partial_ && !entry_->IsWritingInProgress()) ||
         (partial_ && partial_->IsLastRange())) {
-      mode_ = READ;
+      SetMode(READ);
     }
     // We no longer need the network transaction, so destroy it.
     if (network_trans_) {
@@ -2281,7 +2300,7 @@ int HttpCache::Transaction::DoUpdateCachedResponseComplete(int result) {
 int HttpCache::Transaction::DoOverwriteCachedResponse() {
   TRACE_EVENT_INSTANT(TRACE_DISABLED_BY_DEFAULT("net"),
                       "DoOverwriteCachedResponse", track_for_state_change_);
-  if (mode_ & READ) {
+  if (CurrentMode() & READ) {
     TransitionToState(STATE_PARTIAL_HEADERS_RECEIVED);
     return OK;
   }
@@ -2330,10 +2349,10 @@ int HttpCache::Transaction::DoCacheWriteResponse() {
 
     // The transaction needs to overwrite this response. Doom the current entry,
     // create a new one (by going to STATE_INIT_ENTRY), and then jump straight
-    // to writing out the response, bypassing the headers checks. The mode_ is
-    // set to WRITE in order to doom any other existing entries that might exist
-    // so that this transaction can go straight to writing a response.
-    mode_ = WRITE;
+    // to writing out the response, bypassing the header checks. Set the mode
+    // to WRITE so this transaction can doom other entries for this key and
+    // go straight to writing a response.
+    SetMode(WRITE);
     TransitionToState(STATE_INIT_ENTRY);
     cache_->DoomEntryValidationNoMatch(std::move(entry_));
     entry_.reset();
@@ -2386,7 +2405,7 @@ int HttpCache::Transaction::DoPartialHeadersReceived() {
                       "DoPartialHeadersReceived", track_for_state_change_);
   new_response_ = nullptr;
 
-  if (partial_ && mode_ != NONE && !reading_) {
+  if (partial_ && CurrentMode() != NONE && !reading_) {
     // We are about to return the headers for a byte-range request to the user,
     // so let's fix them.
     partial_->FixResponseHeaders(response_.headers.get(), true);
@@ -2407,12 +2426,12 @@ int HttpCache::Transaction::DoHeadersPhaseCannotProceed(int result) {
   // If response headers were already received from the network during
   // validation and we were only attempting to create a new replacement cache
   // entry, do not restart the transaction over the network. Instead, fall back
-  // to un-cached pass-through (mode_ = NONE) and return the received response
+  // to un-cached pass-through and return the received response
   // directly to the consumer without issuing a duplicate network fetch.
   if (done_headers_create_new_entry_) {
     base::UmaHistogramBoolean("HttpCache.RaceAfterHeadersHandled", true);
     done_headers_create_new_entry_ = false;
-    mode_ = NONE;
+    SetMode(NONE);
 
     // Safety invariant: Ensure the caller has a live network stream to read
     // the response body from.
@@ -2513,7 +2532,7 @@ int HttpCache::Transaction::DoFinishHeadersComplete(int rv) {
 int HttpCache::Transaction::DoNetworkReadCacheWrite() {
   TRACE_EVENT_INSTANT(TRACE_DISABLED_BY_DEFAULT("net"),
                       "DoNetworkReadCacheWrite", track_for_state_change_,
-                      "read_offset", read_offset_, "read_buf_len",
+                      "read_offset", ReadOffset(), "read_buf_len",
                       read_buf_len_);
   DCHECK(InWriters());
   TransitionToState(STATE_NETWORK_READ_CACHE_WRITE_COMPLETE);
@@ -2535,7 +2554,7 @@ int HttpCache::Transaction::DoNetworkReadCacheWriteComplete(int result) {
   if (result < 0) {
     // We should have discovered this error in WriterAboutToBeRemovedFromEntry
     DCHECK_EQ(result, shared_writing_error_);
-    DCHECK_EQ(NONE, mode_);
+    DCHECK_EQ(NONE, CurrentMode());
     DCHECK(!entry_);
     TransitionToState(STATE_NONE);
     return result;
@@ -2546,10 +2565,10 @@ int HttpCache::Transaction::DoNetworkReadCacheWriteComplete(int result) {
   }
 
   if (result == 0) {
-    DCHECK_EQ(NONE, mode_);
+    DCHECK_EQ(NONE, CurrentMode());
     DCHECK(!entry_);
   } else {
-    read_offset_ += result;
+    rust_state_->lifecycle->advance_read(result);
   }
   TransitionToState(STATE_NONE);
   return result;
@@ -2565,8 +2584,8 @@ int HttpCache::Transaction::DoPartialNetworkReadCompleted(int result) {
   // Go to the next range if nothing returned or return the result.
   // TODO(shivanisha) Simplify this condition if possible. It was introduced
   // in https://codereview.chromium.org/545101
-  if (result != 0 || truncated_ ||
-      !(partial_->IsLastRange() || mode_ == WRITE)) {
+  if (result != 0 || !rust_state_->lifecycle->partial_read_finished(
+                         truncated_, !truncated_ && partial_->IsLastRange())) {
     partial_->OnNetworkReadCompleted(result);
 
     if (result == 0) {
@@ -2595,7 +2614,7 @@ int HttpCache::Transaction::DoPartialNetworkReadCompleted(int result) {
 
 int HttpCache::Transaction::DoNetworkRead() {
   TRACE_EVENT_INSTANT(TRACE_DISABLED_BY_DEFAULT("net"), "DoNetworkRead",
-                      track_for_state_change_, "read_offset", read_offset_,
+                      track_for_state_change_, "read_offset", ReadOffset(),
                       "read_buf_len", read_buf_len_);
   TransitionToState(STATE_NETWORK_READ_COMPLETE);
   return network_trans_->Read(read_buf_.get(), read_buf_len_, io_callback_);
@@ -2624,7 +2643,7 @@ int HttpCache::Transaction::DoCacheReadData() {
   }
 
   TRACE_EVENT_INSTANT(TRACE_DISABLED_BY_DEFAULT("net"), "DoCacheReadData",
-                      track_for_state_change_, "read_offset", read_offset_,
+                      track_for_state_change_, "read_offset", ReadOffset(),
                       "read_buf_len", read_buf_len_);
 
   if (method_ == "HEAD") {
@@ -2665,12 +2684,12 @@ int HttpCache::Transaction::DoCacheReadData() {
     BeginDiskCacheAccessTimeCount();
     // ReadData takes int for the disk offset; checked_cast at the boundary.
     return entry_->GetEntry()->ReadData(
-        kResponseContentIndex, base::checked_cast<int>(compressed_disk_offset_),
+        kResponseContentIndex, base::checked_cast<int>(CompressedOffset()),
         decompressor_->input_buffer(), read_buf_len_, io_callback_);
   }
 
   BeginDiskCacheAccessTimeCount();
-  return entry_->GetEntry()->ReadData(kResponseContentIndex, read_offset_,
+  return entry_->GetEntry()->ReadData(kResponseContentIndex, ReadOffset(),
                                       read_buf_.get(), read_buf_len_,
                                       io_callback_);
 }
@@ -2703,15 +2722,9 @@ int HttpCache::Transaction::DoCacheReadDataComplete(int result) {
     // If decompressing, decompress from decompressor's input buffer into
     // read_buf_. The decompressor handles all zstd state internally.
     //
-    // Disk-position bookkeeping on the decompressed path uses
-    // compressed_disk_offset_ (advanced by `bytes_consumed`, the compressed
-    // bytes zstd ate from disk). read_offset_ is intentionally NOT advanced:
-    // the compressed path does not share the "disk cursor" role of
-    // read_offset_ on the uncompressed path — compressed entries skip the
-    // writer/partial code paths that read read_offset_, and the only disk
-    // read on this path is keyed off compressed_disk_offset_ above. Keeping
-    // read_offset_ at 0 here avoids pretending it has a coherent meaning
-    // when it doesn't (mixing compressed and decompressed byte counts).
+    // Advance the compressed disk offset by the encoded bytes zstd consumes.
+    // The uncompressed offset stays at zero because this path bypasses the
+    // writer and partial-read paths that use it.
     if (decompressor_) {
       size_t bytes_consumed = 0;
       int decompressed_bytes;
@@ -2745,7 +2758,7 @@ int HttpCache::Transaction::DoCacheReadDataComplete(int result) {
       }
 
       // Advance the compressed-side disk offset by the bytes zstd consumed.
-      compressed_disk_offset_ += bytes_consumed;
+      rust_state_->lifecycle->advance_compressed(bytes_consumed);
 
       if (decompressed_bytes == 0) {
         // zstd consumed input but produced no output (e.g., parsing a frame
@@ -2758,7 +2771,7 @@ int HttpCache::Transaction::DoCacheReadDataComplete(int result) {
 
       result = decompressed_bytes;
     } else {
-      read_offset_ += result;
+      rust_state_->lifecycle->advance_read(result);
     }
   } else if (result == 0) {  // End of file.
     // If decompressing, validate that the full body was produced and the
@@ -2798,7 +2811,7 @@ int HttpCache::Transaction::DoCacheReadDataComplete(int result) {
         // cap; log via NetLogNumberValue to avoid silent truncation.
         params.Set("compressed_bytes",
                    NetLogNumberValue(
-                       base::checked_cast<uint64_t>(compressed_disk_offset_)));
+                       base::checked_cast<uint64_t>(CompressedOffset())));
         params.Set("decompressed_bytes",
                    NetLogNumberValue(decompressor_->total_output_bytes()));
         return params;
@@ -2830,7 +2843,7 @@ void HttpCache::Transaction::SetRequest(const NetLogWithSource& net_log) {
   // That state is reachable from DoCacheDispatchValidation (line 1850) when
   // the entry vanishes mid-flow — and crucially, that's *after* decompressor_
   // was created in DoCacheReadResponseComplete (line 1701). Drop the stale
-  // decompressor before opening a new entry. compressed_disk_offset_ is
+  // decompressor before opening a new entry. The compressed disk offset is
   // always 0 here (it's only advanced in the data phase, which the
   // DCHECK(!reading_) at the caller forbids), but TeardownDecompressor
   // resets it for symmetry and emits the matching HTTP_CACHE_DECOMPRESS
@@ -2962,7 +2975,7 @@ int HttpCache::Transaction::BeginCacheRead() {
 }
 
 int HttpCache::Transaction::BeginCacheValidation() {
-  DCHECK_EQ(mode_, READ_WRITE);
+  DCHECK_EQ(CurrentMode(), READ_WRITE);
 
   ValidationType required_validation = RequiresValidation();
 
@@ -2995,7 +3008,7 @@ int HttpCache::Transaction::BeginCacheValidation() {
   if (plan.action == policy::ValidationAction::SendHead) {
     DCHECK(!partial_);
     TransitionToState(STATE_SEND_REQUEST);
-    mode_ = NONE;
+    SetMode(NONE);
     return OK;
   }
 
@@ -3064,7 +3077,7 @@ int HttpCache::Transaction::BeginCacheValidation() {
 }
 
 int HttpCache::Transaction::BeginPartialCacheValidation() {
-  DCHECK_EQ(mode_, READ_WRITE);
+  DCHECK_EQ(CurrentMode(), READ_WRITE);
 
   if (response_.headers->response_code() != HTTP_PARTIAL_CONTENT && !partial_ &&
       !truncated_) {
@@ -3091,7 +3104,7 @@ int HttpCache::Transaction::BeginPartialCacheValidation() {
 
 // This should only be called once per request.
 int HttpCache::Transaction::ValidateEntryHeadersAndContinue() {
-  DCHECK_EQ(mode_, READ_WRITE);
+  DCHECK_EQ(CurrentMode(), READ_WRITE);
 
   if (!partial_->UpdateFromStoredHeaders(response_.headers.get(),
                                          entry_->GetEntry(), truncated_,
@@ -3113,7 +3126,7 @@ int HttpCache::Transaction::ValidateEntryHeadersAndContinue() {
 }
 
 int HttpCache::Transaction::BeginExternallyConditionalizedRequest() {
-  DCHECK_EQ(UPDATE, mode_);
+  DCHECK_EQ(UPDATE, CurrentMode());
   CHECK(external_validation_);
 
   if (response_.headers->response_code() != HTTP_OK || truncated_ ||
@@ -3134,11 +3147,11 @@ int HttpCache::Transaction::BeginExternallyConditionalizedRequest() {
 }
 
 int HttpCache::Transaction::RestartNetworkRequest() {
-  DCHECK(mode_ & WRITE || mode_ == NONE);
+  DCHECK(CurrentMode() & WRITE || CurrentMode() == NONE);
   DCHECK(network_trans_.get());
-  DCHECK_EQ(STATE_NONE, next_state_);
+  DCHECK_EQ(STATE_NONE, NextState());
 
-  next_state_ = STATE_SEND_REQUEST_COMPLETE;
+  SetNextState(STATE_SEND_REQUEST_COMPLETE);
   int rv = network_trans_->RestartIgnoringLastError(io_callback_);
   if (rv != ERR_IO_PENDING) {
     return DoLoop(rv);
@@ -3149,11 +3162,11 @@ int HttpCache::Transaction::RestartNetworkRequest() {
 int HttpCache::Transaction::RestartNetworkRequestWithCertificate(
     scoped_refptr<X509Certificate> client_cert,
     scoped_refptr<SSLPrivateKey> client_private_key) {
-  DCHECK(mode_ & WRITE || mode_ == NONE);
+  DCHECK(CurrentMode() & WRITE || CurrentMode() == NONE);
   DCHECK(network_trans_.get());
-  DCHECK_EQ(STATE_NONE, next_state_);
+  DCHECK_EQ(STATE_NONE, NextState());
 
-  next_state_ = STATE_SEND_REQUEST_COMPLETE;
+  SetNextState(STATE_SEND_REQUEST_COMPLETE);
   int rv = network_trans_->RestartWithCertificate(
       std::move(client_cert), std::move(client_private_key), io_callback_);
   if (rv != ERR_IO_PENDING) {
@@ -3164,11 +3177,11 @@ int HttpCache::Transaction::RestartNetworkRequestWithCertificate(
 
 int HttpCache::Transaction::RestartNetworkRequestWithAuth(
     const AuthCredentials& credentials) {
-  DCHECK(mode_ & WRITE || mode_ == NONE);
+  DCHECK(CurrentMode() & WRITE || CurrentMode() == NONE);
   DCHECK(network_trans_.get());
-  DCHECK_EQ(STATE_NONE, next_state_);
+  DCHECK_EQ(STATE_NONE, NextState());
 
-  next_state_ = STATE_SEND_REQUEST_COMPLETE;
+  SetNextState(STATE_SEND_REQUEST_COMPLETE);
   int rv = network_trans_->RestartWithAuth(credentials, io_callback_);
   if (rv != ERR_IO_PENDING) {
     return DoLoop(rv);
@@ -3241,8 +3254,8 @@ bool HttpCache::Transaction::IsResponseConditionalizable(
 }
 
 bool HttpCache::Transaction::ShouldOpenOnlyMethods() const {
-  return policy::should_open_only(MethodBytes(method_),
-                                  static_cast<policy::CacheMode>(mode_));
+  return policy::should_open_only(
+      MethodBytes(method_), static_cast<policy::CacheMode>(CurrentMode()));
 }
 
 bool HttpCache::Transaction::ConditionalizeRequest() {
@@ -3302,8 +3315,8 @@ HttpCache::Transaction::GetHttpCacheEntryRejectionStatus(
   // modify the cache, including deleting an old entry. Only the READ_WRITE
   // and WRITE modes permit that... and WRITE never tries to open entries in the
   // first place, so we shouldn't see it here.
-  DCHECK_NE(mode_, WRITE);
-  if (mode_ != READ_WRITE) {
+  DCHECK_NE(CurrentMode(), WRITE);
+  if (CurrentMode() != READ_WRITE) {
     return HttpCacheEntryRejectionStatus::kNoRejectionNonReadWriteMode;
   }
 
@@ -3420,7 +3433,7 @@ bool HttpCache::Transaction::ValidatePartialResponse() {
     case policy::PartialResponse::DoomInvalidRange:
       DoomPartialEntry(true);
       CHECK(!IsUsingURLFromNoVarySearchCache());
-      mode_ = NONE;
+      SetMode(NONE);
       return true;
     case policy::PartialResponse::FixInvalidRange:
       SetResponse(*new_response_);
@@ -3447,7 +3460,7 @@ bool HttpCache::Transaction::ValidatePartialResponse() {
       [[fallthrough]];
     case policy::PartialResponse::RejectRange:
       UpdateCacheEntryStatusToOther(OtherStatusReason::kValidatePartial);
-      mode_ = NONE;
+      SetMode(NONE);
       if (is_sparse_ || truncated_) {
         // Restart only before returning headers and before the last range.
         if (!reading_ && !partial_->IsLastRange()) {
@@ -3468,7 +3481,7 @@ void HttpCache::Transaction::IgnoreRangeRequest() {
   // using the cache and see what happens. Most likely this is the first
   // response from the server (it's not changing its mind midway, right?).
   UpdateCacheEntryStatusToOther(OtherStatusReason::kIgnoreRangeRequest);
-  DoneWithEntry(mode_ != WRITE);
+  DoneWithEntry(CurrentMode() != WRITE);
   partial_.reset(nullptr);
 }
 
@@ -3580,7 +3593,7 @@ int HttpCache::Transaction::DoSetupEntryForRead() {
   }
 
   if (!entry_->IsWritingInProgress()) {
-    mode_ = READ;
+    SetMode(READ);
   }
 
   if (method_ == "HEAD") {
@@ -3687,7 +3700,7 @@ bool HttpCache::Transaction::StopCachingImpl(bool success) {
   if (InWriters()) {
     stopped = entry_->writers()->StopCaching(success /* keep_entry */);
     if (stopped) {
-      mode_ = NONE;
+      SetMode(NONE);
     }
   } else if (entry_) {
     stopped = true;
@@ -3710,7 +3723,7 @@ void HttpCache::Transaction::DoneWithEntry(bool entry_is_complete) {
   // `this`'s `entry_` member.
   cache_->DoneWithEntry(entry_, this, entry_is_complete, partial_ != nullptr);
   entry_.reset();
-  mode_ = NONE;  // switch to 'pass through' mode
+  SetMode(NONE);  // switch to 'pass through' mode
 }
 
 int HttpCache::Transaction::OnCacheReadError(int result, bool restart) {
@@ -3749,7 +3762,7 @@ int HttpCache::Transaction::OnCacheReadError(int result, bool restart) {
     // FPS filter mismatch in DoCacheReadResponseComplete), which can run
     // *after* decompressor_ has been created at line 1701. Drop that state
     // so the retry doesn't inherit a decompressor tied to the now-doomed
-    // entry. compressed_disk_offset_ is provably zero here (it's only
+    // entry. The compressed disk offset is provably zero here (it's only
     // advanced in DoCacheReadDataComplete, which can't run before the
     // headers phase completes); TeardownDecompressor resets it for clarity
     // and emits the HTTP_CACHE_DECOMPRESS EndEvent so the open phase
@@ -3768,14 +3781,16 @@ void HttpCache::Transaction::OnCacheLockTimeout(base::TimeTicks start_time) {
     return;
   }
 
-  DCHECK(next_state_ == STATE_ADD_TO_ENTRY_COMPLETE ||
-         next_state_ == STATE_FINISH_HEADERS_COMPLETE || waiting_for_cache_io_);
+  DCHECK(NextState() == STATE_ADD_TO_ENTRY_COMPLETE ||
+         NextState() == STATE_FINISH_HEADERS_COMPLETE ||
+         rust_state_->lifecycle->waiting_for_cache());
 
   if (!cache_) {
     return;
   }
 
-  if (next_state_ == STATE_ADD_TO_ENTRY_COMPLETE || waiting_for_cache_io_) {
+  if (NextState() == STATE_ADD_TO_ENTRY_COMPLETE ||
+      rust_state_->lifecycle->waiting_for_cache()) {
     cache_->RemovePendingTransaction(this);
   } else {
     DoneWithEntry(false /* entry_is_complete */);
@@ -3807,7 +3822,7 @@ void HttpCache::Transaction::DoomPartialEntry(bool delete_object) {
 int HttpCache::Transaction::DoPartialCacheReadCompleted(int result) {
   partial_->OnCacheReadCompleted(result);
 
-  if (result == 0 && mode_ == READ_WRITE) {
+  if (result == 0 && CurrentMode() == READ_WRITE) {
     // We need to move on to the next range.
     TransitionToState(STATE_START_PARTIAL_CACHE_VALIDATION);
   } else if (result < 0) {
@@ -3830,7 +3845,7 @@ int HttpCache::Transaction::DoRestartPartialRequest() {
 
   // Change mode to WRITE after ResetPartialState as that may have changed the
   // mode to NONE.
-  mode_ = WRITE;
+  SetMode(WRITE);
   TransitionToState(STATE_CREATE_ENTRY);
   return OK;
 }
@@ -4203,22 +4218,21 @@ void HttpCache::Transaction::SaveNetworkTransactionInfo(
 }
 
 void HttpCache::Transaction::OnIOComplete(int result) {
-  if (waiting_for_cache_io_) {
+  if (rust_state_->lifecycle->waiting_for_cache()) {
     CHECK_NE(result, ERR_CACHE_RACE);
     // If the HttpCache IO hasn't completed yet, queue the IO result
     // to be processed when the HttpCache IO completes (or times out).
-    pending_io_result_ = result;
+    rust_state_->lifecycle->defer_network_result(result);
   } else {
     DoLoop(result);
   }
 }
 
 void HttpCache::Transaction::OnCacheIOComplete(int result) {
-  if (waiting_for_cache_io_) {
+  if (rust_state_->lifecycle->waiting_for_cache()) {
     // Handle the case of parallel HttpCache transactions being run against
     // network IO.
-    waiting_for_cache_io_ = false;
-    cache_pending_ = false;
+    rust_state_->lifecycle->end_parallel_cache_io();
     entry_lock_waiting_since_ = TimeTicks();
 
     if (result == OK) {
@@ -4226,16 +4240,15 @@ void HttpCache::Transaction::OnCacheIOComplete(int result) {
     } else {
       // The HttpCache transaction failed or timed out. Bypass the cache in
       // this case independent of the state of the network IO callback.
-      mode_ = NONE;
+      SetMode(NONE);
     }
     new_entry_.reset();
 
     // See if there is a pending IO result that completed while the HttpCache
     // transaction was being processed that now needs to be processed.
-    if (pending_io_result_) {
-      int stored_result = pending_io_result_.value();
-      pending_io_result_ = std::nullopt;
-      OnIOComplete(stored_result);
+    const auto deferred = rust_state_->lifecycle->take_deferred_result();
+    if (deferred.present) {
+      OnIOComplete(deferred.value);
     }
   } else {
     DoLoop(result);
@@ -4245,8 +4258,8 @@ void HttpCache::Transaction::OnCacheIOComplete(int result) {
 void HttpCache::Transaction::TransitionToState(State state) {
   // Ensure that the state is only set once per Do* state.
   DCHECK(in_do_loop_);
-  DCHECK_EQ(STATE_UNSET, next_state_) << "Next state is " << state;
-  next_state_ = state;
+  DCHECK_EQ(STATE_UNSET, NextState()) << "Next state is " << state;
+  SetNextState(state);
 }
 
 bool HttpCache::Transaction::UpdateAndReportCacheability(
@@ -4493,7 +4506,7 @@ void HttpCache::Transaction::TeardownDecompressor(std::string_view reason) {
     return params;
   });
   decompressor_.reset();
-  compressed_disk_offset_ = 0;
+  rust_state_->lifecycle->reset_compressed();
 }
 
 void HttpCache::Transaction::EnsureMutableRequest() {

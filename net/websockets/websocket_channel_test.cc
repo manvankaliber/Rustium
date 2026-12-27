@@ -2673,6 +2673,37 @@ TEST_F(WebSocketChannelEventInterfaceTest, DataFramesNonEmptyOrFinal) {
   CreateChannelAndConnectSuccessfully();
 }
 
+// Control frames do not interrupt a fragmented text message. Empty
+// fragments are suppressed without losing the original text opcode or the
+// partial UTF-8 character.
+TEST_F(WebSocketChannelEventInterfaceTest, EmptyTextFragmentsAndPong) {
+  auto stream = std::make_unique<ReadableFakeWebSocketStream>();
+  static const InitFrame frames[] = {
+      {NOT_FINAL_FRAME, WebSocketFrameHeader::kOpCodeText, NOT_MASKED, ""},
+      {FINAL_FRAME, WebSocketFrameHeader::kOpCodePong, NOT_MASKED, ""},
+      {NOT_FINAL_FRAME, WebSocketFrameHeader::kOpCodeContinuation, NOT_MASKED,
+       "\xe2"},
+      {NOT_FINAL_FRAME, WebSocketFrameHeader::kOpCodeContinuation, NOT_MASKED,
+       ""},
+      {FINAL_FRAME, WebSocketFrameHeader::kOpCodeContinuation, NOT_MASKED,
+       "\x82\xac"}};
+  stream->PrepareReadFrames(ReadableFakeWebSocketStream::SYNC, OK, frames);
+  set_stream(std::move(stream));
+
+  EXPECT_CALL(*event_interface_, OnAddChannelResponse(_, _, _));
+  {
+    testing::InSequence sequence;
+    EXPECT_CALL(*event_interface_,
+                OnDataFrameVector(false, WebSocketFrameHeader::kOpCodeText,
+                                  AsVector("\xe2")));
+    EXPECT_CALL(
+        *event_interface_,
+        OnDataFrameVector(true, WebSocketFrameHeader::kOpCodeContinuation,
+                          AsVector("\x82\xac")));
+  }
+  CreateChannelAndConnectSuccessfully();
+}
+
 // Calls to OnSSLCertificateError() must be passed through to the event
 // interface with the correct URL attached.
 TEST_F(WebSocketChannelEventInterfaceTest, OnSSLCertificateErrorCalled) {

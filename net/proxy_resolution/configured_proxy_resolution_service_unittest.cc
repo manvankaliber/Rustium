@@ -686,6 +686,46 @@ void SimulatePacTerminatedWithSyncReinit(TestResolveRequest& req1,
 
 }  // namespace
 
+TEST_F(ConfiguredProxyResolutionServiceTest,
+       AsyncPacDownloadThenSynchronousResolverFailure) {
+  for (bool mandatory : {false, true}) {
+    SCOPED_TRACE(mandatory);
+    ProxyConfig config =
+        ProxyConfig::CreateFromCustomPacURL(GURL("http://foopy/proxy.pac"));
+    config.set_pac_mandatory(mandatory);
+    config.proxy_rules().ParseFromString("fallback:80");
+    auto config_service = std::make_unique<MockProxyConfigService>(config);
+    auto factory = std::make_unique<SyncFailProxyResolverFactory>(true);
+    factory->set_synchronous_fail(true);
+    ConfiguredProxyResolutionService service(
+        std::move(config_service), std::move(factory),
+        mock_host_resolver_.get(), nullptr, /*quick_check_enabled=*/true);
+    auto fetcher = std::make_unique<MockPacFileFetcher>();
+    auto* fetcher_ptr = fetcher.get();
+    service.SetPacFileFetchers(std::move(fetcher),
+                               std::make_unique<DoNothingDhcpPacFileFetcher>());
+
+    ProxyInfo info;
+    TestCompletionCallback callback;
+    std::unique_ptr<ProxyResolutionRequest> request;
+    EXPECT_EQ(ERR_IO_PENDING,
+              service.ResolveProxy(GURL("http://example.test/"), std::string(),
+                                   NetworkAnonymizationKey(),
+                                   handles::kInvalidNetworkHandle, &info,
+                                   callback.callback(), &request,
+                                   NetLogWithSource(), DEFAULT_PRIORITY));
+    ASSERT_TRUE(fetcher_ptr->has_pending_request());
+    fetcher_ptr->NotifyFetchCompletion(OK, kValidPacScript1);
+    EXPECT_EQ(mandatory ? ERR_MANDATORY_PROXY_CONFIGURATION_FAILED : OK,
+              callback.WaitForResult());
+    if (!mandatory) {
+      EXPECT_EQ("PROXY fallback:80", info.ToDebugString());
+    } else {
+      EXPECT_FALSE(info.is_direct());
+    }
+  }
+}
+
 // When a PAC runtime error occurs (ERR_PAC_SCRIPT_FAILED), subsequent
 // resolutions during the backoff window should not invoke the resolver. For a
 // non-mandatory PAC, they should return DIRECT synchronously.
@@ -4491,6 +4531,25 @@ TEST_F(ConfiguredProxyResolutionServiceTest, PACScriptPollingPolicy) {
             mode);
 }
 
+TEST_F(ConfiguredProxyResolutionServiceTest,
+       PACScriptPollingPolicyFractionalAndUnexpectedDelays) {
+  auto policy = ConfiguredProxyResolutionService::CreateDefaultPacPollPolicy();
+  base::TimeDelta delay;
+  using Policy = ConfiguredProxyResolutionService::PacPollPolicy;
+  EXPECT_EQ(Policy::MODE_USE_TIMER,
+            policy->GetNextDelay(ERR_FAILED, base::Microseconds(-1), &delay));
+  EXPECT_EQ(base::Seconds(8), delay);
+  EXPECT_EQ(Policy::MODE_START_AFTER_ACTIVITY,
+            policy->GetNextDelay(ERR_FAILED, base::Milliseconds(8999), &delay));
+  EXPECT_EQ(base::Seconds(32), delay);
+  EXPECT_EQ(Policy::MODE_START_AFTER_ACTIVITY,
+            policy->GetNextDelay(ERR_FAILED, base::Seconds(9), &delay));
+  EXPECT_EQ(base::Hours(4), delay);
+  EXPECT_EQ(Policy::MODE_START_AFTER_ACTIVITY,
+            policy->GetNextDelay(OK, base::Microseconds(-1), &delay));
+  EXPECT_EQ(base::Hours(12), delay);
+}
+
 // This tests the polling of the PAC script. Specifically, it tests that
 // polling occurs in response to user activity.
 TEST_F(ConfiguredProxyResolutionServiceTest, PACScriptRefetchAfterActivity) {
@@ -6065,6 +6124,10 @@ TEST_F(ConfiguredProxyResolutionServiceTest, OverrideRuleWithHostCancelled) {
 
   ASSERT_TRUE(mock_host_resolver_->has_pending_requests());
 
+  // The DNS probe is in flight, but there is no ProxyResolver job yet.
+  ASSERT_TRUE(request);
+  EXPECT_EQ(LOAD_STATE_RESOLVING_PROXY_FOR_URL, request->GetLoadState());
+
   // Verify the pending request's parameters.
   size_t request_id = mock_host_resolver_->last_id();
   EXPECT_EQ(mock_host_resolver_->request_network_anonymization_key(request_id),
@@ -7225,6 +7288,36 @@ TEST_F(ConfiguredProxyResolutionServiceTest,
   EXPECT_EQ(
       "[override_proxy:80]",
       ResolveProxySynchronously(service.get(), GURL("http://www.google.com"))
+          .proxy_chain()
+          .ToDebugString());
+}
+
+TEST_F(ConfiguredProxyResolutionServiceTest,
+       NonmatchingOverrideThenDynamicThenManualFallback) {
+  mock_host_resolver_ = std::make_unique<MockHostResolver>();
+  ProxyConfig config;
+  config.proxy_rules().ParseFromString("manual_proxy:80");
+  config.set_proxy_override_rules({CreateOverrideRule(
+      "override.example", CreateProxyList("PROXY override_proxy:80"))});
+  ProxyConfig::DynamicRoutingConfig dynamic_config;
+  dynamic_config.routing_rules.push_back(
+      CreateDynamicRoutingRule("dynamic.example", "dynamic_proxy:80"));
+  config.set_dynamic_routing_config(dynamic_config);
+  auto [service, config_service] = CreateServiceWithSystemResolver(config);
+
+  EXPECT_EQ(
+      "[override_proxy:80]",
+      ResolveProxySynchronously(service.get(), GURL("http://override.example"))
+          .proxy_chain()
+          .ToDebugString());
+  EXPECT_EQ(
+      "[dynamic_proxy:80]",
+      ResolveProxySynchronously(service.get(), GURL("http://dynamic.example"))
+          .proxy_chain()
+          .ToDebugString());
+  EXPECT_EQ(
+      "[manual_proxy:80]",
+      ResolveProxySynchronously(service.get(), GURL("http://other.example"))
           .proxy_chain()
           .ToDebugString());
 }

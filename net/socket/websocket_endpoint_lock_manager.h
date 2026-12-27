@@ -6,13 +6,14 @@
 #define NET_SOCKET_WEBSOCKET_ENDPOINT_LOCK_MANAGER_H_
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include <map>
 #include <memory>
 
-#include "base/containers/linked_list.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/time/time.h"
 #include "net/base/ip_endpoint.h"
 #include "net/base/net_export.h"
@@ -39,15 +40,14 @@ class NET_EXPORT_PRIVATE WebSocketEndpointLockManager {
   struct LockInfo;
 
  public:
-  // Single-use class that is be used to wait until an endpoint is available
+  // Waits until an endpoint is available
   // without blocking, at which point it will obtain the lock to the endpoint
   // and inform the caller. On destruction, EndpointLock will call
   // UnlockEndpoint(), but only if it has both obtained a lock and that lock has
   // not already been released. Only one EndpointLock object may have a lock for
   // any endpoint at a time. It is safe to destroy an EndpointLock at any time,
   // including before it has a lock.
-  class NET_EXPORT_PRIVATE EndpointLock final
-      : public base::UnsafeLinkNode<EndpointLock> {
+  class NET_EXPORT_PRIVATE EndpointLock final {
    public:
     EndpointLock(WebSocketEndpointLockManager* websocket_endpoint_lock_manager,
                  const IPEndPoint& endpoint,
@@ -58,14 +58,21 @@ class NET_EXPORT_PRIVATE WebSocketEndpointLockManager {
 
     ~EndpointLock();
 
+    // Returns ERR_ABORTED if the manager was destroyed before this call.
+    // Manager destruction abandons queued requests without running callbacks.
     int LockEndpoint(base::OnceClosure lock_callback);
+
+    // Cancels a pending callback or releases a held lock. The same object
+    // can subsequently acquire the endpoint again.
+    void Reset();
 
    private:
     friend class WebSocketEndpointLockManager;
 
     void GotEndpointLock();
 
-    raw_ptr<WebSocketEndpointLockManager> websocket_endpoint_lock_manager_;
+    base::WeakPtr<WebSocketEndpointLockManager>
+        websocket_endpoint_lock_manager_;
     const IPEndPoint endpoint_;
     const NetworkAnonymizationKey network_anonymization_key_;
 
@@ -75,6 +82,12 @@ class NET_EXPORT_PRIVATE WebSocketEndpointLockManager {
     //
     // May only be modified SetLock() / ClearLock().
     raw_ptr<LockInfo> lock_info_;
+
+    // Non-null only while this lock is queued. The map entry is stable until
+    // the queued token is removed, handed the endpoint, or the manager is
+    // destroyed and detaches its waiters.
+    raw_ptr<LockInfo> queued_lock_info_ = nullptr;
+    uint64_t queued_token_ = 0;
   };
 
   WebSocketEndpointLockManager();
@@ -100,22 +113,17 @@ class NET_EXPORT_PRIVATE WebSocketEndpointLockManager {
 
  private:
   struct LockInfo {
-    typedef base::UnsafeLinkedList<EndpointLock> WaiterQueue;
-
     LockInfo();
     ~LockInfo();
 
-    // This object must be copyable to be placed in the map, but it cannot be
-    // copied after |queue| has been assigned to.
+    // This object can only be copied before its Rust state is initialized.
     LockInfo(const LockInfo& rhs);
 
     // Not used.
     LockInfo& operator=(const LockInfo& rhs);
 
-    // Must be NULL to copy this object into the map. Must be set to non-NULL
-    // after the object is inserted into the map then point to the same list
-    // until this object is deleted.
-    std::unique_ptr<WaiterQueue> queue;
+    struct RustState;
+    std::unique_ptr<RustState> state;
 
     // This pointer is non-NULL if an EndpointLock object has been constructed
     // since the last call to UnlockEndpoint().  If non-null,

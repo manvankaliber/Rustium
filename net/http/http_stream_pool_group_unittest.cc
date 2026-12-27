@@ -5,6 +5,7 @@
 #include "net/http/http_stream_pool_group.h"
 
 #include <memory>
+#include <string>
 
 #include "base/functional/callback_helpers.h"
 #include "base/test/scoped_feature_list.h"
@@ -273,6 +274,61 @@ TEST_F(HttpStreamPoolGroupTest, GetIdleStreamSocketPreferUsed) {
   int rv = socket->GetPeerAddress(&peer);
   EXPECT_THAT(rv, IsOk());
   EXPECT_THAT(peer, IPEndPoint(IPAddress(192, 0, 2, 3), 80));
+}
+
+TEST_F(HttpStreamPoolGroupTest, ReuseSurvivorsAfterErasingInvalidSockets) {
+  class RecordingSocket : public FakeStreamSocket {
+   public:
+    bool WasEverUsed() const override {
+      calls += 'u';
+      return FakeStreamSocket::WasEverUsed();
+    }
+    bool IsConnectedAndIdle() const override {
+      calls += 'i';
+      return FakeStreamSocket::IsConnectedAndIdle();
+    }
+    bool IsConnected() const override {
+      calls += 'c';
+      return FakeStreamSocket::IsConnected();
+    }
+    mutable std::string calls;
+  };
+
+  Group& group = GetOrCreateTestGroup();
+  auto add = [&](bool used) {
+    auto socket = std::make_unique<RecordingSocket>();
+    auto* raw = socket.get();
+    socket->set_was_ever_used(used);
+    group.AddIdleStreamSocket(std::move(socket));
+    return raw;
+  };
+  auto* disconnected = add(false);
+  auto* oldest_unused = add(false);
+  auto* used = add(true);
+  auto* received_data = add(true);
+  auto* newest_unused = add(false);
+  disconnected->set_is_connected(false);
+  received_data->set_is_idle(false);
+  oldest_unused->calls.clear();
+  used->calls.clear();
+  newest_unused->calls.clear();
+  ASSERT_EQ(pool().TotalIdleStreamCount(), 5u);
+
+  // The iterator must survive erasures on either side of the selected socket.
+  auto first = group.GetIdleStreamSocket();
+  ASSERT_EQ(first.get(), used);
+  EXPECT_EQ(group.IdleStreamSocketCount(), 2u);
+  EXPECT_EQ(pool().TotalIdleStreamCount(), 2u);
+  // A connected unused socket does not need an idle probe. The fake's idle
+  // probe itself calls IsConnected(), so the used socket needs only one 'c'.
+  EXPECT_EQ(used->calls, "uuicu");
+  EXPECT_EQ(oldest_unused->calls, "uucu");
+  EXPECT_EQ(newest_unused->calls, "uucu");
+  auto second = group.GetIdleStreamSocket();
+  EXPECT_EQ(second.get(), oldest_unused);
+  auto third = group.GetIdleStreamSocket();
+  EXPECT_EQ(third.get(), newest_unused);
+  EXPECT_EQ(pool().TotalIdleStreamCount(), 0u);
 }
 
 TEST_F(HttpStreamPoolGroupTest, GetIdleStreamSocketDisconnectedDuringIdle) {

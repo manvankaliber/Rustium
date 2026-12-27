@@ -6,13 +6,20 @@
 #define NET_DNS_DNS_SERVER_ITERATOR_H_
 
 #include <stddef.h>
+
 #include <vector>
 
 #include "base/memory/weak_ptr.h"
 #include "net/base/net_export.h"
 #include "net/dns/public/secure_dns_mode.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace dns_server_state {
+struct Attempts;
+struct Server;
+}  // namespace dns_server_state
 
 class DnsSession;
 class ResolveContext;
@@ -51,18 +58,8 @@ class NET_EXPORT_PRIVATE DnsServerIterator {
   virtual bool AttemptAvailable() = 0;
 
  protected:
-  // The number of times each server index was returned.
-  std::vector<int> times_returned_;
-  // The number of attempts that will be made per server.
-  int max_times_returned_;
-  // The failure limit before a server is skipped in the attempt ordering.
-  // Servers past their failure limit will only be used once all remaining
-  // servers are also past their failure limit.
-  int max_failures_;
+  rust::Box<dns_server_state::Attempts> attempts_;
   base::WeakPtr<const ResolveContext> resolve_context_;
-  // The first server index to try when GetNextAttemptIndex() is called.
-  size_t next_index_;
-
   base::WeakPtr<const DnsSession> session_;
 };
 
@@ -111,6 +108,7 @@ class NET_EXPORT_PRIVATE DohDnsServerIterator : public DnsServerIterator {
   bool AttemptAvailable() override;
 
  private:
+  std::vector<dns_server_state::Server> ObserveServers() const;
   SecureDnsMode secure_dns_mode_;
 };
 
@@ -152,6 +150,9 @@ class NET_EXPORT_PRIVATE ClassicDnsServerIterator : public DnsServerIterator {
   // False otherwise. An attempt is possible if any server is under
   // max_times_returned_ tries.
   bool AttemptAvailable() override;
+
+ private:
+  std::vector<dns_server_state::Server> ObserveServers() const;
 };
 
 // Iterator that can be used when the query is sent via APIs that do not allow

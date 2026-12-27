@@ -4,8 +4,6 @@
 
 #ifndef NET_DNS_HOST_RESOLVER_MANAGER_JOB_H_
 #define NET_DNS_HOST_RESOLVER_MANAGER_JOB_H_
-#include "net/dns/dns_resolution_policy_ffi.h"
-
 #include <array>
 #include <deque>
 #include <memory>
@@ -22,6 +20,7 @@
 #include "net/base/network_anonymization_key.h"
 #include "net/base/network_handle.h"
 #include "net/base/prioritized_dispatcher.h"
+#include "net/dns/dns_resolution_policy_ffi.h"
 #include "net/dns/dns_task_results_manager.h"
 #include "net/dns/host_cache.h"
 #include "net/dns/host_resolver.h"
@@ -30,10 +29,15 @@
 #include "net/dns/public/dns_query_type.h"
 #include "net/dns/public/secure_dns_mode.h"
 #include "net/log/net_log_with_source.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net { class DnsResolutionFamilyRustPeer; }
 
 namespace net {
+
+namespace dns_manager_job {
+struct JobState;
+}
 
 class ResolveContext;
 class HostResolverInternalResult;
@@ -244,77 +248,6 @@ class HostResolverManager::Job : public PrioritizedDispatcher::Job,
   };
   // LINT.ThenChange(//tools/metrics/histograms/metadata/net/enums.xml:HttpsNotAttemptedReason)
 
-  // Keeps track of the highest priority.
-  class PriorityTracker {
-   public:
-    explicit PriorityTracker(RequestPriority initial_priority)
-        : highest_priority_(initial_priority) {}
-
-    RequestPriority highest_priority() const { return highest_priority_; }
-
-    size_t total_count() const { return total_count_; }
-
-    void Add(RequestPriority req_priority) {
-  using RWords = DnsResolutionWords;
-
-
-
-  auto native_service = [&](uint32_t operation, [[maybe_unused]] RWords args) -> RWords {
-    switch (operation) {
-      case 1: { return RWords::Unsigned(static_cast<uint64_t>(total_count_)); }
-      case 2: { total_count_=args.a;
-        return {}; }
-      case 3: { return RWords::Unsigned(static_cast<uint64_t>(counts_.at(req_priority))); }
-      case 4: { counts_.at(req_priority)=args.a;
-        return {}; }
-      case 5: { return RWords::Unsigned(static_cast<uint64_t>(highest_priority_)); }
-      case 6: { return RWords::Unsigned(static_cast<uint64_t>(req_priority)); }
-      case 7: { highest_priority_=static_cast<RequestPriority>(args.a);
-        return {}; }
-      default: NOTREACHED();
-    }
-    return {};
-  };
-  const RWords rust_reply = DnsResolutionRun(2, 40, native_service);
-  (void)rust_reply;
-}
-
-    void Remove(RequestPriority req_priority) {
-  using RWords = DnsResolutionWords;
-
-
-
-  auto native_service = [&](uint32_t operation, [[maybe_unused]] RWords args) -> RWords {
-    switch (operation) {
-      case 1: { DCHECK_GT(total_count_,0u);DCHECK_GT(counts_.at(req_priority),0u);
-        return {}; }
-      case 2: { return RWords::Unsigned(static_cast<uint64_t>(total_count_)); }
-      case 3: { total_count_=args.a;
-        return {}; }
-      case 4: { return RWords::Unsigned(static_cast<uint64_t>(counts_.at(req_priority))); }
-      case 5: { counts_.at(req_priority)=args.a;
-        return {}; }
-      case 6: { return RWords::Unsigned(static_cast<uint64_t>(highest_priority_)); }
-      case 7: { return RWords::Unsigned(static_cast<uint64_t>(MINIMUM_PRIORITY)); }
-      case 8: { return RWords::Unsigned(static_cast<uint64_t>(counts_.at(args.a))); }
-      case 9: { highest_priority_=static_cast<RequestPriority>(args.a);
-        return {}; }
-      case 10: { DCHECK_EQ(MINIMUM_PRIORITY,highest_priority_);
-        return {}; }
-      default: NOTREACHED();
-    }
-    return {};
-  };
-  const RWords rust_reply = DnsResolutionRun(2, 41, native_service);
-  (void)rust_reply;
-}
-
-   private:
-    RequestPriority highest_priority_;
-    size_t total_count_ = 0;
-    std::array<size_t, NUM_PRIORITIES> counts_ = {};
-  };
-
   // This is private static, instead of being in an anonymous namespace, to have
   // access to HostResolverManager::TaskType. Otherwise,
   // HostResolverManager::TaskType would need to be made public.
@@ -430,7 +363,7 @@ class HostResolverManager::Job : public PrioritizedDispatcher::Job,
   RequestPriority priority() const override;
 
   // Number of non-canceled requests in |requests_|.
-  size_t num_active_requests() const { return priority_tracker_.total_count(); }
+  size_t num_active_requests() const;
 
   base::WeakPtr<HostResolverManager> resolver_;
 
@@ -453,19 +386,17 @@ class HostResolverManager::Job : public PrioritizedDispatcher::Job,
   // The sequence of tasks to run in this Job. Tasks may be aborted and removed
   // from the sequence, but otherwise the tasks will run in order until a
   // successful result is found.
-  std::deque<TaskType> tasks_;
+  rust::Box<dns_manager_job::JobState> scheduling_;
 
   // Whether the job is running.
   bool job_running_ = false;
 
   // Tracks the highest priority across |requests_|.
-  PriorityTracker priority_tracker_;
 
   bool had_non_speculative_request_ = false;
 
   // Number of slots occupied by this Job in |dispatcher_|. Should be 0 when
   // the job is not registered with any dispatcher.
-  int num_occupied_job_slots_ = 0;
 
   // True once this Job has been sent to `resolver_->dispatcher_`.
   bool dispatched_ = false;

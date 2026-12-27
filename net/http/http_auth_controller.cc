@@ -17,6 +17,7 @@
 #include "net/base/url_util.h"
 #include "net/cert/x509_certificate.h"
 #include "net/dns/host_resolver.h"
+#include "net/http/http_auth_flow.rs.h"
 #include "net/http/http_auth_handler.h"
 #include "net/http/http_auth_handler_factory.h"
 #include "net/http/http_network_session.h"
@@ -253,110 +254,100 @@ int HttpAuthController::HandleAuthChallenge(
     std::string challenge_used;
     HttpAuth::AuthorizationResult result = HttpAuth::HandleChallengeResponse(
         handler_.get(), *headers, target_, disabled_schemes_, &challenge_used);
-    switch (result) {
-      case HttpAuth::AUTHORIZATION_RESULT_ACCEPT:
+    using ChallengeResult = http_auth_flow::ChallengeResult;
+    using OldHandlerAction = http_auth_flow::OldHandlerAction;
+    static_assert(static_cast<int>(ChallengeResult::Accept) ==
+                  HttpAuth::AUTHORIZATION_RESULT_ACCEPT);
+    static_assert(static_cast<int>(ChallengeResult::Reject) ==
+                  HttpAuth::AUTHORIZATION_RESULT_REJECT);
+    static_assert(static_cast<int>(ChallengeResult::Stale) ==
+                  HttpAuth::AUTHORIZATION_RESULT_STALE);
+    static_assert(static_cast<int>(ChallengeResult::Invalid) ==
+                  HttpAuth::AUTHORIZATION_RESULT_INVALID);
+    static_assert(static_cast<int>(ChallengeResult::DifferentRealm) ==
+                  HttpAuth::AUTHORIZATION_RESULT_DIFFERENT_REALM);
+    switch (http_auth_flow::old_handler_action(
+        static_cast<ChallengeResult>(result),
+        identity_.source == HttpAuth::IDENT_SRC_PATH_LOOKUP)) {
+      case OldHandlerAction::Keep:
         break;
-      case HttpAuth::AUTHORIZATION_RESULT_INVALID:
-        InvalidateCurrentHandler(INVALIDATE_HANDLER_AND_CACHED_CREDENTIALS);
-        break;
-      case HttpAuth::AUTHORIZATION_RESULT_REJECT:
+      case OldHandlerAction::RejectAndEvict:
         HistogramAuthEvent(AUTH_EVENT_REJECT);
+        [[fallthrough]];
+      case OldHandlerAction::DropAndEvict:
+      case OldHandlerAction::DropAndEvictRealm:
         InvalidateCurrentHandler(INVALIDATE_HANDLER_AND_CACHED_CREDENTIALS);
         break;
-      case HttpAuth::AUTHORIZATION_RESULT_STALE:
+      case OldHandlerAction::UpdateStale:
         if (http_auth_cache_->UpdateStaleChallenge(
                 auth_scheme_host_port_, target_, handler_->realm(),
                 handler_->auth_scheme(), network_anonymization_key_,
                 challenge_used)) {
           InvalidateCurrentHandler(INVALIDATE_HANDLER);
         } else {
-          // It's possible that a server could incorrectly issue a stale
-          // response when the entry is not in the cache. Just evict the
-          // current value from the cache.
           InvalidateCurrentHandler(INVALIDATE_HANDLER_AND_CACHED_CREDENTIALS);
         }
         break;
-      case HttpAuth::AUTHORIZATION_RESULT_DIFFERENT_REALM:
-        // If the server changes the authentication realm in a
-        // subsequent challenge, invalidate cached credentials for the
-        // previous realm.  If the server rejects a preemptive
-        // authorization and requests credentials for a different
-        // realm, we keep the cached credentials.
-        InvalidateCurrentHandler(
-            (identity_.source == HttpAuth::IDENT_SRC_PATH_LOOKUP) ?
-            INVALIDATE_HANDLER :
-            INVALIDATE_HANDLER_AND_CACHED_CREDENTIALS);
+      case OldHandlerAction::DropKeepIdentity:
+        InvalidateCurrentHandler(INVALIDATE_HANDLER);
         break;
-      default:
+      case OldHandlerAction::Unexpected:
         NOTREACHED();
     }
   }
 
   identity_.invalid = true;
-  bool can_send_auth = (target_ != HttpAuth::AUTH_SERVER ||
-                        !do_not_send_server_auth);
-
-  do {
-    if (!handler_.get() && can_send_auth) {
-      // Find the best authentication challenge that we support.
-      HttpAuth::ChooseBestChallenge(
-          http_auth_handler_factory_, *headers, ssl_info,
-          network_anonymization_key_, target_, auth_scheme_host_port_,
-          disabled_schemes_, net_log_, host_resolver_, &handler_);
-      if (handler_.get()) {
-        handler_server_cert_ = ssl_info.cert;
-        HistogramAuthEvent(AUTH_EVENT_START);
-      }
-    }
-
-    if (!handler_.get()) {
-      if (establishing_tunnel) {
-        // We are establishing a tunnel, we can't show the error page because an
-        // active network attacker could control its contents.  Instead, we just
-        // fail to establish the tunnel.
+  const bool can_send_auth =
+      target_ != HttpAuth::AUTH_SERVER || !do_not_send_server_auth;
+  auto flow =
+      http_auth_flow::new_challenge_flow(can_send_auth, establishing_tunnel);
+  bool value = handler_.get() != nullptr;
+  for (;;) {
+    switch (http_auth_flow::challenge_step(flow, value)) {
+      case http_auth_flow::Action::Choose:
+        HttpAuth::ChooseBestChallenge(
+            http_auth_handler_factory_, *headers, ssl_info,
+            network_anonymization_key_, target_, auth_scheme_host_port_,
+            disabled_schemes_, net_log_, host_resolver_, &handler_);
+        if (handler_) {
+          handler_server_cert_ = ssl_info.cert;
+          HistogramAuthEvent(AUTH_EVENT_START);
+        }
+        value = handler_.get() != nullptr;
+        break;
+      case http_auth_flow::Action::CheckIdentity:
+        value = handler_->NeedsIdentity();
+        break;
+      case http_auth_flow::Action::SelectIdentity:
+        SelectNextAuthIdentityToTry();
+        value = identity_.invalid;
+        break;
+      case http_auth_flow::Action::MarkValid:
+        identity_.invalid = false;
+        value = false;
+        break;
+      case http_auth_flow::Action::CheckExplicit:
+        value = handler_->AllowsExplicitCredentials();
+        break;
+      case http_auth_flow::Action::Prompt:
+        PopulateAuthChallenge();
+        net_log_.EndEvent(NetLogEventType::AUTH_HANDLE_CHALLENGE);
+        return OK;
+      case http_auth_flow::Action::Disable:
+        HistogramAuthEvent(AUTH_EVENT_REJECT);
+        InvalidateCurrentHandler(INVALIDATE_HANDLER_AND_DISABLE_SCHEME);
+        value = false;
+        break;
+      case http_auth_flow::Action::Unsupported:
         DCHECK_EQ(target_, HttpAuth::AUTH_PROXY);
         net_log_.EndEventWithNetErrorCode(
             NetLogEventType::AUTH_HANDLE_CHALLENGE, ERR_PROXY_AUTH_UNSUPPORTED);
         return ERR_PROXY_AUTH_UNSUPPORTED;
-      }
-      // We found no supported challenge -- let the transaction continue so we
-      // end up displaying the error page.
-      net_log_.EndEvent(NetLogEventType::AUTH_HANDLE_CHALLENGE);
-      return OK;
+      case http_auth_flow::Action::Done:
+        net_log_.EndEvent(NetLogEventType::AUTH_HANDLE_CHALLENGE);
+        return OK;
     }
-
-    if (handler_->NeedsIdentity()) {
-      // Pick a new auth identity to try, by looking to the URL and auth cache.
-      // If an identity to try is found, it is saved to identity_.
-      SelectNextAuthIdentityToTry();
-    } else {
-      // Proceed with the existing identity or a null identity.
-      identity_.invalid = false;
-    }
-
-    // From this point on, we are restartable.
-
-    if (identity_.invalid) {
-      // We have exhausted all identity possibilities.
-      if (!handler_->AllowsExplicitCredentials()) {
-        // If the handler doesn't accept explicit credentials, then we need to
-        // choose a different auth scheme.
-        HistogramAuthEvent(AUTH_EVENT_REJECT);
-        InvalidateCurrentHandler(INVALIDATE_HANDLER_AND_DISABLE_SCHEME);
-      } else {
-        // Pass the challenge information back to the client.
-        PopulateAuthChallenge();
-      }
-    }
-
-    // If we get here and we don't have a handler_, that's because we
-    // invalidated it due to not having any viable identities to use with it. Go
-    // back and try again.
-    // TODO(asanka): Instead we should create a priority list of
-    //     <handler,identity> and iterate through that.
-  } while(!handler_.get());
-  net_log_.EndEvent(NetLogEventType::AUTH_HANDLE_CHALLENGE);
-  return OK;
+  }
 }
 
 void HttpAuthController::ResetAuth(const AuthCredentials& credentials) {
@@ -478,47 +469,47 @@ bool HttpAuthController::SelectNextAuthIdentityToTry() {
   DCHECK(handler_.get());
   DCHECK(identity_.invalid);
 
-  // Try to use the username:password encoded into the URL first.
-  if (target_ == HttpAuth::AUTH_SERVER && auth_url_.has_username() &&
-      !embedded_identity_used_) {
-    identity_.source = HttpAuth::IDENT_SRC_URL;
-    identity_.invalid = false;
-    // Extract the username:password from the URL.
-    std::u16string username;
-    std::u16string password;
-    GetIdentityFromURL(auth_url_, &username, &password);
-    identity_.credentials.Set(username, password);
-    embedded_identity_used_ = true;
-    // TODO(eroman): If the password is blank, should we also try combining
-    // with a password from the cache?
-    return true;
+  auto flow = http_auth_flow::new_identity_flow(
+      target_ == HttpAuth::AUTH_SERVER && auth_url_.has_username() &&
+      !embedded_identity_used_);
+  HttpAuthCache::Entry* entry = nullptr;
+  bool value = false;
+  for (;;) {
+    switch (http_auth_flow::identity_step(flow, value)) {
+      case http_auth_flow::IdentityAction::UseUrl: {
+        identity_.source = HttpAuth::IDENT_SRC_URL;
+        identity_.invalid = false;
+        std::u16string username;
+        std::u16string password;
+        GetIdentityFromURL(auth_url_, &username, &password);
+        identity_.credentials.Set(username, password);
+        embedded_identity_used_ = true;
+        return true;
+      }
+      case http_auth_flow::IdentityAction::LookupCache:
+        entry = http_auth_cache_->Lookup(
+            auth_scheme_host_port_, target_, handler_->realm(),
+            handler_->auth_scheme(), network_anonymization_key_);
+        value = entry != nullptr;
+        break;
+      case http_auth_flow::IdentityAction::UseCache:
+        identity_.source = HttpAuth::IDENT_SRC_REALM_LOOKUP;
+        identity_.invalid = false;
+        identity_.credentials = entry->credentials();
+        return true;
+      case http_auth_flow::IdentityAction::CheckDefault:
+        value =
+            !default_credentials_used_ && handler_->AllowsDefaultCredentials();
+        break;
+      case http_auth_flow::IdentityAction::UseDefault:
+        identity_.source = HttpAuth::IDENT_SRC_DEFAULT_CREDENTIALS;
+        identity_.invalid = false;
+        default_credentials_used_ = true;
+        return true;
+      case http_auth_flow::IdentityAction::Exhausted:
+        return false;
+    }
   }
-
-  // Check the auth cache for a realm entry.
-  HttpAuthCache::Entry* entry = http_auth_cache_->Lookup(
-      auth_scheme_host_port_, target_, handler_->realm(),
-      handler_->auth_scheme(), network_anonymization_key_);
-
-  if (entry) {
-    identity_.source = HttpAuth::IDENT_SRC_REALM_LOOKUP;
-    identity_.invalid = false;
-    identity_.credentials = entry->credentials();
-    return true;
-  }
-
-  // Use default credentials (single sign-on) if they're allowed and this is the
-  // first attempt at using an identity. Do not allow multiple times as it will
-  // infinite loop. We use default credentials after checking the auth cache so
-  // that if single sign-on doesn't work, we won't try default credentials for
-  // future transactions.
-  if (!default_credentials_used_ && handler_->AllowsDefaultCredentials()) {
-    identity_.source = HttpAuth::IDENT_SRC_DEFAULT_CREDENTIALS;
-    identity_.invalid = false;
-    default_credentials_used_ = true;
-    return true;
-  }
-
-  return false;
 }
 
 void HttpAuthController::PopulateAuthChallenge() {
@@ -540,62 +531,32 @@ int HttpAuthController::HandleGenerateTokenResult(int result) {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
   net_log_.EndEventWithNetErrorCode(NetLogEventType::AUTH_GENERATE_TOKEN,
                                     result);
-  switch (result) {
-    // Occurs if the credential handle is found to be invalid at the point it is
-    // exercised (i.e. GenerateAuthToken stage). We are going to consider this
-    // to be an error that invalidates the identity but not necessarily the
-    // scheme. Doing so allows a different identity to be used with the same
-    // scheme. See https://crbug.com/648366.
-    case ERR_INVALID_HANDLE:
-
-    // If the GenerateAuthToken call fails with this error, this means that the
-    // handler can no longer be used. However, the authentication scheme is
-    // considered still usable. This allows a scheme that attempted and failed
-    // to use default credentials to recover and use explicit credentials.
-    //
-    // The current handler may be tied to external state that is no longer
-    // valid, hence should be discarded. Since the scheme is still valid, a new
-    // handler can be created for the current scheme.
-    case ERR_INVALID_AUTH_CREDENTIALS:
-      InvalidateCurrentHandler(INVALIDATE_HANDLER_AND_CACHED_CREDENTIALS);
-      auth_token_.clear();
-      return OK;
-
-    // Occurs with GSSAPI, if the user has not already logged in.
-    case ERR_MISSING_AUTH_CREDENTIALS:
-      // Usually, GSSAPI doesn't allow explicit credentials and the scheme
-      // cannot succeed anymore hence it gets disabled. However, on ChromeOS
-      // it's not the case so we invalidate the current handler and can ask for
-      // explicit credentials later. (See b/260522530).
-      if (!handler_->AllowsExplicitCredentials()) {
-        InvalidateCurrentHandler(INVALIDATE_HANDLER_AND_DISABLE_SCHEME);
-      } else {
-        InvalidateCurrentHandler(INVALIDATE_HANDLER_AND_CACHED_CREDENTIALS);
-      }
-      auth_token_.clear();
-      return OK;
-
-    // Can occur with GSSAPI or SSPI if the underlying library reports
-    // a permanent error.
-    case ERR_UNSUPPORTED_AUTH_SCHEME:
-
-    // These two error codes represent failures we aren't handling.
-    case ERR_UNEXPECTED_SECURITY_LIBRARY_STATUS:
-    case ERR_UNDOCUMENTED_SECURITY_LIBRARY_STATUS:
-
-    // Can be returned by SSPI if the authenticating authority or
-    // target is not known.
-    case ERR_MISCONFIGURED_AUTH_ENVIRONMENT:
-
-      // In these cases, disable the current scheme as it cannot
-      // succeed.
-      InvalidateCurrentHandler(INVALIDATE_HANDLER_AND_DISABLE_SCHEME);
-      auth_token_.clear();
-      return OK;
-
-    default:
+  const http_auth_flow::TokenCodes codes{
+      .invalid_handle = ERR_INVALID_HANDLE,
+      .invalid_credentials = ERR_INVALID_AUTH_CREDENTIALS,
+      .missing_credentials = ERR_MISSING_AUTH_CREDENTIALS,
+      .unsupported = ERR_UNSUPPORTED_AUTH_SCHEME,
+      .unexpected = ERR_UNEXPECTED_SECURITY_LIBRARY_STATUS,
+      .undocumented = ERR_UNDOCUMENTED_SECURITY_LIBRARY_STATUS,
+      .misconfigured = ERR_MISCONFIGURED_AUTH_ENVIRONMENT,
+  };
+  switch (http_auth_flow::token_action(result, codes)) {
+    case http_auth_flow::TokenAction::Propagate:
       return result;
+    case http_auth_flow::TokenAction::DropAndEvict:
+      InvalidateCurrentHandler(INVALIDATE_HANDLER_AND_CACHED_CREDENTIALS);
+      break;
+    case http_auth_flow::TokenAction::DropAndDisable:
+      InvalidateCurrentHandler(INVALIDATE_HANDLER_AND_DISABLE_SCHEME);
+      break;
+    case http_auth_flow::TokenAction::CheckExplicit:
+      InvalidateCurrentHandler(handler_->AllowsExplicitCredentials()
+                                   ? INVALIDATE_HANDLER_AND_CACHED_CREDENTIALS
+                                   : INVALIDATE_HANDLER_AND_DISABLE_SCHEME);
+      break;
   }
+  auth_token_.clear();
+  return OK;
 }
 
 void HttpAuthController::OnGenerateAuthTokenDone(int result) {

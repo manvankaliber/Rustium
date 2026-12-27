@@ -45,6 +45,7 @@
 #include "net/websockets/websocket_event_interface.h"
 #include "net/websockets/websocket_handshake_constants.h"
 #include "net/websockets/websocket_handshake_response_info.h"
+#include "net/websockets/websocket_handshake_state.rs.h"
 #include "net/websockets/websocket_handshake_stream_base.h"
 #include "net/websockets/websocket_handshake_stream_create_helper.h"
 #include "net/websockets/websocket_http2_handshake_stream.h"
@@ -61,14 +62,8 @@ namespace {
 
 namespace connection = websocket_connection;
 
-// Keep the values consumed by the Rust connection policy in sync.
-static_assert(OK == 0 && ERR_IO_PENDING == -1 && ERR_FAILED == -2 &&
-              ERR_ABORTED == -3 && ERR_TIMED_OUT == -7 &&
-              ERR_CONNECTION_CLOSED == -100 &&
-              ERR_TUNNEL_CONNECTION_FAILED == -111);
-static_assert(HTTP_SWITCHING_PROTOCOLS == 101 && HTTP_OK == 200 &&
-              HTTP_UNAUTHORIZED == 401 &&
-              HTTP_PROXY_AUTHENTICATION_REQUIRED == 407);
+static_assert(OK == 0 && ERR_IO_PENDING == -1 && ERR_ABORTED == -3 &&
+              ERR_TIMED_OUT == -7 && ERR_TUNNEL_CONNECTION_FAILED == -111);
 
 // The timeout duration of WebSocket handshake.
 // It is defined as the same value as the TCP connection timeout value in
@@ -215,7 +210,7 @@ class WebSocketStreamRequestImpl : public WebSocketStreamRequestAPI {
   // Destroying this object destroys the URLRequest, which cancels the request
   // and so terminates the handshake if it is incomplete.
   ~WebSocketStreamRequestImpl() override {
-    if (ws_upgrade_success_) {
+    if (request_state_->upgrade_succeeded()) {
       CHECK(url_request_);
       // "Cancel" the request with an error code indicating the upgrade
       // succeeded.
@@ -250,9 +245,8 @@ class WebSocketStreamRequestImpl : public WebSocketStreamRequestAPI {
   void OnFailure(const std::string& message,
                  int net_error,
                  std::optional<int> response_code) override {
-    if (api_delegate_) {
+    if (api_delegate_)
       api_delegate_->OnFailure(message, net_error, response_code);
-    }
     failure_message_ = message;
     failure_net_error_ = net_error;
     failure_response_code_ = response_code;
@@ -275,16 +269,23 @@ class WebSocketStreamRequestImpl : public WebSocketStreamRequestAPI {
     timer_->Stop();
 
     const bool has_stream = !!handshake_stream_;
-    const auto result = connection::check_upgrade(
-        has_stream, has_stream && handshake_stream_->CanReadFromStream());
-    if (result.net_error != OK) {
-      ReportFailureWithMessage(
-          std::string(result.message.data(), result.message.size()),
-          result.net_error, std::nullopt);
-      return;
+    const bool can_read = has_stream && handshake_stream_->CanReadFromStream();
+    switch (request_state_->prepare_upgrade(has_stream, can_read)) {
+      case websocket_handshake::UpgradeAction::MissingStream:
+        ReportFailureWithMessage(
+            "No handshake stream has been created or handshake stream is "
+            "already "
+            "destroyed.",
+            ERR_FAILED, std::nullopt);
+        return;
+      case websocket_handshake::UpgradeAction::NotReadable:
+        ReportFailureWithMessage("Handshake stream is not readable.",
+                                 ERR_CONNECTION_CLOSED, std::nullopt);
+        return;
+      case websocket_handshake::UpgradeAction::Ready:
+        break;
     }
 
-    ws_upgrade_success_ = true;
     WebSocketHandshakeStreamBase* handshake_stream = handshake_stream_.get();
     handshake_stream_.reset();
     auto handshake_response_info =
@@ -325,7 +326,9 @@ class WebSocketStreamRequestImpl : public WebSocketStreamRequestAPI {
     return connect_delegate_.get();
   }
 
-  void OnTimeout() { url_request_->CancelWithError(ERR_TIMED_OUT); }
+  void OnTimeout() {
+    url_request_->CancelWithError(ERR_TIMED_OUT);
+  }
 
  private:
   void OnHandshakeStreamCreated(
@@ -340,6 +343,9 @@ class WebSocketStreamRequestImpl : public WebSocketStreamRequestAPI {
   Delegate delegate_;
 
   std::unique_ptr<WebSocketStream::ConnectDelegate> connect_delegate_;
+
+  rust::Box<websocket_handshake::RequestState> request_state_ =
+      websocket_handshake::new_request_state();
 
   // Deleting the WebSocketStreamRequestImpl object deletes this URLRequest
   // object, cancelling the whole connection. Must be destroyed before
@@ -363,9 +369,6 @@ class WebSocketStreamRequestImpl : public WebSocketStreamRequestAPI {
   // A timer for handshake timeout.
   std::unique_ptr<base::OneShotTimer> timer_;
 
-  // Set to true if the websocket upgrade succeeded.
-  bool ws_upgrade_success_ = false;
-
   // A delegate for On*HandshakeCreated and OnFailure calls.
   std::unique_ptr<WebSocketStreamRequestAPI> api_delegate_;
 };
@@ -376,9 +379,8 @@ class SSLErrorCallbacks : public WebSocketEventInterface::SSLErrorCallbacks {
       : url_request_(url_request->GetWeakPtr()) {}
 
   void CancelSSLRequest(int error, const SSLInfo* ssl_info) override {
-    if (!url_request_) {
+    if (!url_request_)
       return;
-    }
 
     if (ssl_info) {
       url_request_->CancelWithSSLError(error, *ssl_info);
@@ -388,9 +390,8 @@ class SSLErrorCallbacks : public WebSocketEventInterface::SSLErrorCallbacks {
   }
 
   void ContinueSSLRequest() override {
-    if (url_request_) {
+    if (url_request_)
       url_request_->ContinueDespiteLastError();
-    }
   }
 
  private:
@@ -446,22 +447,30 @@ void Delegate::OnResponseStarted(URLRequest* request, int net_error) {
   const int response_code = request->GetResponseCode();
   DVLOG(3) << "OnResponseStarted (response code " << response_code << ")";
 
-  const auto decision =
-      connection::classify_response(is_http2 || is_http3, response_code);
-  if (decision.upgrade) {
-    owner_->PerformUpgrade();
-    return;
+  const auto transport = is_http2   ? websocket_handshake::Transport::Http2
+                         : is_http3 ? websocket_handshake::Transport::Http3
+                                    : websocket_handshake::Transport::Http1;
+  switch (websocket_handshake::request_response(transport, response_code)) {
+    case websocket_handshake::RequestAction::Upgrade:
+      owner_->PerformUpgrade();
+      return;
+    case websocket_handshake::RequestAction::Authentication:
+      owner_->ReportFailureWithMessage(
+          "HTTP Authentication failed; no valid credentials available",
+          net_error, response_code);
+      return;
+    case websocket_handshake::RequestAction::ProxyAuthentication:
+      owner_->ReportFailureWithMessage("Proxy authentication failed", net_error,
+                                       response_code);
+      return;
+    case websocket_handshake::RequestAction::MultiplexedFailure:
+      owner_->ReportFailure(net_error, std::nullopt);
+      return;
+    case websocket_handshake::RequestAction::Failure:
+      owner_->ReportFailure(net_error, response_code);
+      return;
   }
-  if (!decision.failure_message.empty()) {
-    owner_->ReportFailureWithMessage(
-        std::string(decision.failure_message.data(),
-                    decision.failure_message.size()),
-        net_error, response_code);
-    return;
-  }
-  owner_->ReportFailure(net_error, decision.report_response_code
-                                       ? std::optional<int>(response_code)
-                                       : std::nullopt);
+  NOTREACHED();
 }
 
 void Delegate::OnAuthRequired(URLRequest* request,

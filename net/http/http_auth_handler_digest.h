@@ -148,28 +148,11 @@ class NET_EXPORT_PRIVATE HttpAuthHandlerDigest : public HttpAuthHandler {
   // Returns true on success.
   bool ParseChallenge(HttpAuthChallengeTokenizer* challenge);
 
-  // Parse an individual property. Returns true on success.
-  bool ParseChallengeProperty(std::string_view name, std::string_view value);
-
-  // Generates a random string, to be used for client-nonce.
-  static std::string GenerateNonce();
-
-  // Convert enum value back to string.
-  static std::string QopToString(QualityOfProtection qop);
-  static std::string AlgorithmToString(Algorithm algorithm);
-
   // Extract the method and path of the request, as needed by
   // the 'A2' production. (path may be a hostname for proxy).
   void GetRequestMethodAndPath(const HttpRequestInfo* request,
                                std::string* method,
                                std::string* path) const;
-
-  // Build up  the 'response' production.
-  std::string AssembleResponseDigest(const std::string& method,
-                                     const std::string& path,
-                                     const AuthCredentials& credentials,
-                                     const std::string& cnonce,
-                                     const std::string& nc) const;
 
   // Build up  the value for (Authorization/Proxy-Authorization).
   std::string AssembleCredentials(const std::string& method,
@@ -194,8 +177,6 @@ class NET_EXPORT_PRIVATE HttpAuthHandlerDigest : public HttpAuthHandler {
 
   int nonce_count_;
   raw_ptr<const NonceGenerator> nonce_generator_;
-
-  class DigestContext;
 };
 
 }  // namespace net

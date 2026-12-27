@@ -171,7 +171,7 @@ mod ffi {
             cleared_cached_certificate: bool,
             is_server: bool,
             configured_client_certificate: bool,
-            protocol_retries: usize,
+            can_retry: bool,
         ) -> bool;
         fn admit_restart(restarts: &mut usize) -> bool;
         fn plan_auth_body(connection_reusable: bool, body_complete: bool) -> AuthBodyAction;
@@ -318,13 +318,13 @@ fn retry_client_auth_signature(
     cleared_cached_certificate: bool,
     is_server: bool,
     configured_client_certificate: bool,
-    protocol_retries: usize,
+    can_retry: bool,
 ) -> bool {
     cleared_cached_certificate
         && is_server
         && error == NetError::ClientAuthSignatureFailed
         && !configured_client_certificate
-        && protocol_retries < MAX_PROTOCOL_RETRIES
+        && can_retry
 }
 
 fn admit_restart(restarts: &mut usize) -> bool {

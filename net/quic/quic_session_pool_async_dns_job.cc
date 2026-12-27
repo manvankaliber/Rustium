@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "base/check_op.h"
+#include "base/containers/span_rust.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/function_ref.h"
@@ -17,6 +18,7 @@
 #include "base/metrics/histogram_functions.h"
 #include "base/no_destructor.h"
 #include "base/notreached.h"
+#include "base/pickle.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/values.h"
 #include "net/base/address_family.h"
@@ -25,6 +27,7 @@
 #include "net/base/net_errors.h"
 #include "net/log/net_log_event_type.h"
 #include "net/nqe/network_quality_estimator.h"
+#include "net/quic/quic_pool_state.rs.h"
 #include "net/quic/quic_session_pool_endpoint_connector.h"
 #include "net/ssl/ssl_config_service.h"
 #include "url/url_constants.h"
@@ -48,7 +51,8 @@ const char* QuicSessionPool::AsyncDnsJob::SuccessSourceToCompletionReason(
   }
 }
 
-QuicSessionPool::AsyncDnsJob::ConnectionState::ConnectionState() = default;
+QuicSessionPool::AsyncDnsJob::ConnectionState::ConnectionState()
+    : race(quic_pool_state::new_race()) {}
 QuicSessionPool::AsyncDnsJob::ConnectionState::~ConnectionState() = default;
 
 QuicSessionPool::AsyncDnsJob::ConnectionState&
@@ -135,6 +139,7 @@ QuicSessionPool::AsyncDnsJob::AsyncDnsJob(
           NetLogWithSource::Make(
               net_log.net_log(),
               NetLogSourceType::QUIC_SESSION_POOL_ASYNC_DNS_JOB)),
+      dns_state_(quic_pool_state::new_dns_job()),
       quic_version_(quic_version),
       host_resolver_(host_resolver),
       use_dns_aliases_(use_dns_aliases),
@@ -213,7 +218,7 @@ void QuicSessionPool::AsyncDnsJob::UpdatePriority(
     return;
   }
 
-  if (service_endpoint_request_ && !resolution_finished_) {
+  if (service_endpoint_request_ && !dns_state_->resolved()) {
     service_endpoint_request_->ChangeRequestPriority(new_priority);
   }
 }
@@ -286,7 +291,7 @@ void QuicSessionPool::AsyncDnsJob::OnServiceEndpointsUpdated() {
 }
 
 void QuicSessionPool::AsyncDnsJob::OnServiceEndpointRequestFinished(int rv) {
-  CHECK(!resolution_finished_);
+  CHECK(!dns_state_->resolved());
   usable_endpoints_.reset();
 
   LogServiceEndpointRequestFinished(rv);
@@ -459,15 +464,13 @@ QuicSessionPool::AsyncDnsJob::TakeNextCandidate(
   // candidates if their preferred family is exhausted.
   CHECK(&connector == state.primary_connector.get() ||
         &connector == state.secondary_connector.get());
-  const bool slots_are_exclusive =
-      state.secondary_connector != nullptr && !resolution_finished_;
-  const bool takes_ipv6 = state.secondary_connector
-                              ? &connector == state.primary_connector.get()
-                              : state.prefer_ipv6;
+  const auto families = state.race->families(
+      state.secondary_connector != nullptr,
+      &connector == state.primary_connector.get(), dns_state_->resolved());
 
   const std::vector<UsableEndpoint>& usable_endpoints = GetUsableEndpoints();
-  for (bool ipv6 : {takes_ipv6, !takes_ipv6}) {
-    if (slots_are_exclusive && ipv6 != takes_ipv6) {
+  for (bool ipv6 : {families.first_ipv6, !families.first_ipv6}) {
+    if (!families.fallback && ipv6 != families.first_ipv6) {
       continue;
     }
     // Endpoints and the IPs within them keep the resolver's order.
@@ -478,15 +481,30 @@ QuicSessionPool::AsyncDnsJob::TakeNextCandidate(
       for (const IPEndPoint& ip_endpoint : ip_endpoints) {
         Candidate candidate{ip_endpoint, usable.endpoint.metadata,
                             usable.quic_version};
-        if (std::ranges::contains(state.claimed_candidates_, candidate)) {
-          continue;
+        if (ClaimCandidate(state, candidate)) {
+          return candidate;
         }
-        state.claimed_candidates_.push_back(candidate);
-        return candidate;
       }
     }
   }
   return std::nullopt;
+}
+
+bool QuicSessionPool::AsyncDnsJob::ClaimCandidate(ConnectionState& state,
+                                                  const Candidate& candidate) {
+  // Encode exactly the fields used for candidate identity. Length-delimited
+  // ECH and trust anchors remain opaque bytes.
+  base::Pickle key;
+  key.WriteData(base::span(candidate.ip_endpoint.address().bytes()));
+  key.WriteUInt16(candidate.ip_endpoint.port());
+  key.WriteBool(candidate.ip_endpoint.scope_id().has_value());
+  key.WriteUInt32(candidate.ip_endpoint.scope_id().value_or(0));
+  key.WriteInt(candidate.quic_version.transport_version);
+  key.WriteData(candidate.metadata.ech_config_list);
+  for (const auto& id : candidate.metadata.trust_anchor_ids) {
+    key.WriteData(id);
+  }
+  return state.race->claim(base::SpanToRustSlice(key.AsBytes()));
 }
 
 void QuicSessionPool::AsyncDnsJob::OnAttemptFailed(
@@ -496,7 +514,7 @@ void QuicSessionPool::AsyncDnsJob::OnAttemptFailed(
   ConnectionState& state = GetState(connector);
   CHECK(&connector == state.primary_connector.get() ||
         &connector == state.secondary_connector.get());
-  state.prefer_ipv6 = !connector.is_attempting_ipv6();
+  state.race->failed_family(connector.is_attempting_ipv6());
   last_attempt_failure_ = AttemptFailure{rv, details};
 
   // Failures before the signals fired are reported through the signals
@@ -513,9 +531,7 @@ void QuicSessionPool::AsyncDnsJob::OnAttemptFailed(
     return;
   }
   // A report that is already posted carries the most recent failure.
-  const bool post_task = !pending_attempt_failure_rv_.has_value();
-  pending_attempt_failure_rv_ = rv;
-  if (!post_task) {
+  if (!dns_state_->report_failure(rv)) {
     return;
   }
   // Posted because this runs within the connector's state transitions, where
@@ -568,8 +584,9 @@ void QuicSessionPool::AsyncDnsJob::NotifyRequestsOfSessionCreation(int rv) {
 }
 
 void QuicSessionPool::AsyncDnsJob::NotifyRequestsOfAttemptFailure() {
-  CHECK(pending_attempt_failure_rv_.has_value());
-  const int rv = *std::exchange(pending_attempt_failure_rv_, std::nullopt);
+  const auto failure = dns_state_->take_failure();
+  CHECK(failure.present);
+  const int rv = failure.value;
 
   net_log_.AddEventWithIntParams(
       NetLogEventType::QUIC_SESSION_POOL_ASYNC_DNS_JOB_ATTEMPT_FAILURE_SIGNALED,
@@ -632,7 +649,7 @@ void QuicSessionPool::AsyncDnsJob::OnConnectorComplete(
   // This connector ran out of candidates. Keep the job going while any other
   // connector still runs an attempt, and while DNS can still deliver more
   // candidates.
-  if (!resolution_finished_ || HasAttemptInFlight()) {
+  if (!dns_state_->resolved() || HasAttemptInFlight()) {
     return;
   }
   CompleteJob(LastFailureResult().value_or(rv));
@@ -671,7 +688,7 @@ int QuicSessionPool::AsyncDnsJob::WillStartAttempt(
             .Set("quic_version",
                  quic::ParsedQuicVersionToString(candidate.quic_version))
             .Set("metadata", candidate.metadata.ToValue())
-            .Set("resolution_in_flight", !resolution_finished_)
+            .Set("resolution_in_flight", !dns_state_->resolved())
             .Set("is_stale", connector.is_stale());
       });
   return attempt_id;
@@ -841,9 +858,10 @@ void QuicSessionPool::AsyncDnsJob::DestroyOtherConnector(
 }
 
 void QuicSessionPool::AsyncDnsJob::MaybeStartSlowTimer(ConnectionState& state) {
-  if (state.slow_timer_started || state.secondary_connector ||
-      !state.primary_connector ||
-      !state.primary_connector->has_attempt_in_flight()) {
+  if (!state.race->can_arm(
+          state.secondary_connector != nullptr,
+          state.primary_connector &&
+              state.primary_connector->has_attempt_in_flight())) {
     return;
   }
   base::TimeDelta delay = features::kQuicSlowTimerDelay.Get();
@@ -866,17 +884,17 @@ void QuicSessionPool::AsyncDnsJob::MaybeStartSlowTimer(ConnectionState& state) {
     }
   }
 
-  if (!delay.is_positive()) {
-    // Two attempts at once are disabled. The primary connector walks the
-    // candidates by itself.
+  const base::TimeTicks start_time =
+      state.primary_connector->attempt_start_time();
+  const base::TimeDelta elapsed = start_time.is_null()
+                                      ? base::TimeDelta()
+                                      : base::TimeTicks::Now() - start_time;
+  const int64_t delay_micros =
+      state.race->arm(delay.InMicroseconds(), elapsed.InMicroseconds());
+  if (delay_micros < 0) {
     return;
   }
-  base::TimeTicks start_time = state.primary_connector->attempt_start_time();
-  if (!start_time.is_null()) {
-    base::TimeDelta elapsed = base::TimeTicks::Now() - start_time;
-    delay = std::max(base::TimeDelta(), delay - elapsed);
-  }
-  state.slow_timer_started = true;
+  delay = base::Microseconds(delay_micros);
   state.slow_timer.Start(FROM_HERE, delay,
                          base::BindOnce(&AsyncDnsJob::OnSlowTimer,
                                         base::Unretained(this), &state));
@@ -990,7 +1008,7 @@ int QuicSessionPool::AsyncDnsJob::DoResolveHost() {
 }
 
 int QuicSessionPool::AsyncDnsJob::DoResolveHostComplete(int rv) {
-  resolution_finished_ = true;
+  dns_state_->finish_dns();
   resolution_finished_time_ = base::TimeTicks::Now();
   MaybeSetDnsResolutionEndTime();
 
@@ -1050,10 +1068,7 @@ void QuicSessionPool::AsyncDnsJob::MaybePromoteStaleConnectors() {
               std::ranges::contains(usable.endpoint.ipv6_endpoints, *address)) {
             Candidate fresh_candidate{*address, usable.endpoint.metadata,
                                       usable.quic_version};
-            if (!std::ranges::contains(fresh_state_.claimed_candidates_,
-                                       fresh_candidate)) {
-              fresh_state_.claimed_candidates_.push_back(fresh_candidate);
-            }
+            ClaimCandidate(fresh_state_, fresh_candidate);
           }
         }
       }
@@ -1146,7 +1161,7 @@ QuicSessionPool::AsyncDnsJob::ProcessServiceEndpointResults() {
     }
     // If an attempt already failed and DNS has finished, no more candidates
     // can arrive, so report that failure.
-    if (resolution_finished_) {
+    if (dns_state_->resolved()) {
       return LastFailureResult();
     }
     return std::nullopt;
@@ -1168,7 +1183,7 @@ QuicSessionPool::AsyncDnsJob::ProcessServiceEndpointResults() {
 
   // Every visible candidate was already attempted. Fail only when DNS has
   // finished. Until then more candidates may arrive.
-  if (!resolution_finished_) {
+  if (!dns_state_->resolved()) {
     return std::nullopt;
   }
   if (HasAttemptInFlight()) {

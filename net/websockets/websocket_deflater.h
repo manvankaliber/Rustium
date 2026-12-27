@@ -67,12 +67,11 @@ class NET_EXPORT_PRIVATE WebSocketDeflater {
   void ResetContext();
   int Deflate(int flush);
 
+  struct RustState;
   std::unique_ptr<z_stream_s> stream_;
-  ContextTakeOverMode mode_;
+  std::unique_ptr<RustState> state_;
   base::circular_deque<uint8_t> buffer_;
   std::vector<uint8_t> fixed_buffer_;
-  // true if bytes were added after last Finish().
-  bool are_bytes_added_ = false;
 };
 
 }  // namespace net

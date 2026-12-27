@@ -26,6 +26,7 @@
 #include "net/log/net_log_event_type.h"
 #include "net/socket/client_socket_handle.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
+#include "net/websockets/websocket_basic_state.rs.h"
 #include "net/websockets/websocket_basic_stream_adapters.h"
 #include "net/websockets/websocket_errors.h"
 #include "net/websockets/websocket_frame.h"
@@ -87,23 +88,16 @@ constexpr double kThresholdInBytesPerSecond = 1200 * 1000;
 // Returns the total serialized size of |frames|. This function assumes that
 // |frames| will be serialized with mask field. This function forces the
 // masked bit of the frames on.
-int CalculateSerializedSizeAndTurnOnMaskBit(
-    std::vector<std::unique_ptr<WebSocketFrame>>* frames) {
-  constexpr uint64_t kMaximumTotalSize = std::numeric_limits<int>::max();
-
-  uint64_t total_size = 0;
+void CalculateSerializedSizeAndTurnOnMaskBit(
+    std::vector<std::unique_ptr<WebSocketFrame>>* frames,
+    websocket_basic::WriteBatch& batch) {
   for (const auto& frame : *frames) {
-    // Force the masked bit on.
     frame->header.masked = true;
-    // We enforce flow control so the renderer should never be able to force us
-    // to cache anywhere near 2GB of frames.
-    uint64_t frame_size = frame->header.payload_length +
-                          GetWebSocketFrameHeaderSize(frame->header);
-    CHECK_LE(frame_size, kMaximumTotalSize - total_size)
+    auto result = batch.add_frame(frame->header.payload_length,
+                                  GetWebSocketFrameHeaderSize(frame->header));
+    CHECK_LE(result.frame_size, result.remaining)
         << "Aborting to prevent overflow";
-    total_size += frame_size;
   }
-  return static_cast<int>(total_size);
 }
 
 base::DictValue NetLogBufferSizeParam(int buffer_size) {
@@ -126,36 +120,42 @@ base::DictValue NetLogFrameHeaderParam(const WebSocketFrameHeader* header) {
 
 }  // namespace
 
-WebSocketBasicStream::BufferSizeManager::BufferSizeManager() = default;
+struct WebSocketBasicStream::BufferSizeManager::RustState {
+  rust::Box<websocket_basic::BufferManager> core =
+      websocket_basic::new_buffer_manager();
+};
+
+WebSocketBasicStream::BufferSizeManager::BufferSizeManager()
+    : state_(std::make_unique<RustState>()) {}
 
 WebSocketBasicStream::BufferSizeManager::~BufferSizeManager() = default;
 
+WebSocketBasicStream::BufferSize
+WebSocketBasicStream::BufferSizeManager::buffer_size() const {
+  return state_->core->is_large() ? BufferSize::kLarge : BufferSize::kSmall;
+}
+
+void WebSocketBasicStream::BufferSizeManager::set_window_for_test(size_t size) {
+  state_->core->set_window(size);
+}
+
 void WebSocketBasicStream::BufferSizeManager::OnRead(base::TimeTicks now) {
-  read_start_timestamps_.push(now);
+  state_->core->on_read(now.ToInternalValue());
 }
 
 void WebSocketBasicStream::BufferSizeManager::OnReadComplete(
     base::TimeTicks now,
     int size) {
   DCHECK_GT(size, 0);
-  // This cannot overflow because the result is at most
-  // kLargeReadBufferSize*rolling_average_window_.
-  rolling_byte_total_ += size;
-  recent_read_sizes_.push(size);
-  DCHECK_LE(read_start_timestamps_.size(), rolling_average_window_);
-  if (read_start_timestamps_.size() == rolling_average_window_) {
-    DCHECK_EQ(read_start_timestamps_.size(), recent_read_sizes_.size());
-    base::TimeDelta duration = now - read_start_timestamps_.front();
+  auto sample = state_->core->on_complete(size);
+  DCHECK_LE(sample.pending_reads, sample.window);
+  if (sample.ready) {
+    DCHECK_EQ(sample.pending_reads, sample.completed_reads);
+    base::TimeDelta duration =
+        now - base::TimeTicks::FromInternalValue(sample.start_ticks);
     base::TimeDelta threshold_duration =
-        base::Seconds(rolling_byte_total_ / kThresholdInBytesPerSecond);
-    read_start_timestamps_.pop();
-    rolling_byte_total_ -= recent_read_sizes_.front();
-    recent_read_sizes_.pop();
-    if (threshold_duration < duration) {
-      buffer_size_ = BufferSize::kSmall;
-    } else {
-      buffer_size_ = BufferSize::kLarge;
-    }
+        base::Seconds(sample.byte_total / kThresholdInBytesPerSecond);
+    state_->core->set_large(!(threshold_duration < duration));
   }
 }
 
@@ -201,7 +201,9 @@ int WebSocketBasicStream::WriteFrames(
   // perform multiple writes with smaller buffers.
 
   // First calculate the size of the buffer we need to allocate.
-  int total_size = CalculateSerializedSizeAndTurnOnMaskBit(frames);
+  auto batch = websocket_basic::new_write_batch();
+  CalculateSerializedSizeAndTurnOnMaskBit(frames, *batch);
+  int total_size = batch->serialized_size();
   if (total_size == 0) {
     return OK;
   }
@@ -210,12 +212,10 @@ int WebSocketBasicStream::WriteFrames(
   base::span<uint8_t> dest = combined_buffer->span();
   // A Close frame is the last frame an endpoint may send, so writing one also
   // closes the send side of the transport.
-  bool is_final_write = false;
   for (const auto& frame : *frames) {
     net_log_.AddEvent(net::NetLogEventType::WEBSOCKET_SENT_FRAME_HEADER,
                       [&] { return NetLogFrameHeaderParam(&frame->header); });
-    is_final_write |=
-        frame->header.opcode == WebSocketFrameHeader::kOpCodeClose;
+    batch->record_opcode(frame->header.opcode);
     WebSocketMaskingKey mask = generate_websocket_masking_key_();
     int result = WriteWebSocketFrameHeader(frame->header, &mask, dest);
     DCHECK_NE(ERR_INVALID_ARGUMENT, result)
@@ -235,12 +235,12 @@ int WebSocketBasicStream::WriteFrames(
   DCHECK(dest.empty()) << "Buffer size calculation was wrong; " << dest.size()
                        << " bytes left over.";
 
-  // The adapter writes the whole buffer or fails, so `is_final_write` can never
-  // end up applied to a partial write. The buffer is carried by the callback to
-  // keep it alive until an asynchronous write completes.
+  // The adapter writes the whole buffer or fails, so the final-write flag can
+  // never end up applied to a partial write. The buffer is carried by the
+  // callback to keep it alive until an asynchronous write completes.
   IOBuffer* buf = combined_buffer.get();
   int result = connection_->Write(
-      buf, total_size, is_final_write,
+      buf, total_size, batch->final_write(),
       base::BindOnce(
           [](const scoped_refptr<IOBufferWithSize>& buffer,
              CompletionOnceCallback callback, int result) {
@@ -354,10 +354,14 @@ int WebSocketBasicStream::HandleReadResult(
   // https://crbug.com/393000981.
   CHECK(frames->empty());
 
-  if (result < 0)
-    return result;
-  if (result == 0)
-    return ERR_CONNECTION_CLOSED;
+  switch (websocket_basic::read_result(result)) {
+    case websocket_basic::ReadResult::Error:
+      return result;
+    case websocket_basic::ReadResult::Eof:
+      return ERR_CONNECTION_CLOSED;
+    case websocket_basic::ReadResult::Data:
+      break;
+  }
 
   buffer_size_manager_.OnReadComplete(base::TimeTicks::Now(), result);
 

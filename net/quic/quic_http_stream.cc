@@ -24,6 +24,7 @@
 #include "net/log/net_log_event_type.h"
 #include "net/log/net_log_source.h"
 #include "net/quic/quic_http_utils.h"
+#include "net/quic/quic_stream_state.rs.h"
 #include "net/spdy/spdy_http_utils.h"
 #include "net/ssl/ssl_info.h"
 #include "net/third_party/quiche/src/quiche/http2/core/spdy_frame_builder.h"
@@ -40,6 +41,7 @@ QuicHttpStream::QuicHttpStream(
     std::unique_ptr<QuicChromiumClientSession::Handle> session,
     base::flat_set<std::string> dns_aliases)
     : MultiplexedHttpStream(std::move(session)),
+      stream_state_(quic_stream_state::new_http_stream()),
       dns_aliases_(std::move(dns_aliases)) {}
 
 QuicHttpStream::~QuicHttpStream() {
@@ -106,7 +108,7 @@ int QuicHttpStream::InitializeStream(bool can_send_early,
 
   SaveSSLInfo();
 
-  next_state_ = STATE_REQUEST_STREAM;
+  SetNextState(STATE_REQUEST_STREAM);
   int rv = DoLoop(OK);
   if (rv == ERR_IO_PENDING) {
     callback_ = std::move(callback);
@@ -165,7 +167,7 @@ int QuicHttpStream::SendRequest(const HttpRequestHeaders& request_headers,
   }
   response_info_->remote_endpoint = address;
 
-  next_state_ = STATE_SET_REQUEST_PRIORITY;
+  SetNextState(STATE_SET_REQUEST_PRIORITY);
   rv = DoLoop(OK);
 
   if (rv == ERR_IO_PENDING) {
@@ -253,7 +255,7 @@ void QuicHttpStream::Close(bool /*not_reusable*/) {
 }
 
 bool QuicHttpStream::IsResponseBodyComplete() const {
-  return next_state_ == STATE_OPEN && stream_->IsDoneReading();
+  return next_state() == STATE_OPEN && stream_->IsDoneReading();
 }
 
 bool QuicHttpStream::IsConnectionReused() const {
@@ -410,14 +412,24 @@ void QuicHttpStream::DoCallback(int rv) {
   std::move(callback_).Run(MapStreamError(rv));
 }
 
+QuicHttpStream::State QuicHttpStream::next_state() const {
+  return static_cast<State>(stream_state_->http_phase());
+}
+
+void QuicHttpStream::SetNextState(State state) {
+  static_assert(STATE_NONE == 0 && STATE_READ_REQUEST_BODY == 6 &&
+                STATE_SEND_BODY == 8 && STATE_SEND_BODY_COMPLETE == 9 &&
+                STATE_OPEN == 10);
+  stream_state_->set_http_phase(static_cast<uint8_t>(state));
+}
+
 int QuicHttpStream::DoLoop(int rv) {
   CHECK(!in_loop_);
   base::AutoReset<bool> auto_reset_in_loop(&in_loop_, true);
   std::unique_ptr<quic::QuicConnection::ScopedPacketFlusher> packet_flusher =
       quic_session()->CreatePacketBundler();
   do {
-    State state = next_state_;
-    next_state_ = STATE_NONE;
+    const auto state = static_cast<State>(stream_state_->take_http_phase());
     switch (state) {
       case STATE_REQUEST_STREAM:
         CHECK_EQ(OK, rv);
@@ -455,16 +467,15 @@ int QuicHttpStream::DoLoop(int rv) {
         CHECK_EQ(OK, rv);
         break;
       default:
-        NOTREACHED() << "next_state_: " << next_state_;
+        NOTREACHED() << "next_state(): " << next_state();
     }
-  } while (next_state_ != STATE_NONE && next_state_ != STATE_OPEN &&
-           rv != ERR_IO_PENDING);
+  } while (stream_state_->continue_http(rv));
 
   return rv;
 }
 
 int QuicHttpStream::DoRequestStream() {
-  next_state_ = STATE_REQUEST_STREAM_COMPLETE;
+  SetNextState(STATE_REQUEST_STREAM_COMPLETE);
 
   return quic_session()->RequestStream(
       !can_send_early_,
@@ -506,7 +517,7 @@ int QuicHttpStream::DoSetRequestPriority() {
   bool incremental = request_info_->priority_incremental;
   stream_->SetPriority(
       quic::QuicStreamPriority(quic::HttpStreamPriority{urgency, incremental}));
-  next_state_ = STATE_SEND_HEADERS;
+  SetNextState(STATE_SEND_HEADERS);
   return OK;
 }
 
@@ -525,7 +536,7 @@ int QuicHttpStream::DoSendHeaders() {
   DispatchRequestHeadersCallback(request_headers_);
   bool has_upload_data = request_body_stream_ != nullptr;
 
-  next_state_ = STATE_SEND_HEADERS_COMPLETE;
+  SetNextState(STATE_SEND_HEADERS_COMPLETE);
   int rv = stream_->WriteHeaders(std::move(request_headers_), !has_upload_data,
                                  nullptr);
   if (rv > 0) {
@@ -537,17 +548,11 @@ int QuicHttpStream::DoSendHeaders() {
 }
 
 int QuicHttpStream::DoSendHeadersComplete(int rv) {
-  if (rv < 0) {
-    return rv;
-  }
-
-  next_state_ = request_body_stream_ ? STATE_READ_REQUEST_BODY : STATE_OPEN;
-
-  return OK;
+  return stream_state_->headers_complete(rv, request_body_stream_ != nullptr);
 }
 
 int QuicHttpStream::DoReadRequestBody() {
-  next_state_ = STATE_READ_REQUEST_BODY_COMPLETE;
+  SetNextState(STATE_READ_REQUEST_BODY_COMPLETE);
   return request_body_stream_->Read(
       raw_request_body_buf_.get(), raw_request_body_buf_->size(),
       base::BindOnce(&QuicHttpStream::OnIOComplete,
@@ -557,7 +562,7 @@ int QuicHttpStream::DoReadRequestBody() {
 int QuicHttpStream::DoReadRequestBodyComplete(int rv) {
   // |rv| is the result of read from the request body from the last call to
   // DoSendBody().
-  if (rv < 0) {
+  if (!stream_state_->read_upload_complete(rv)) {
     stream_->Reset(quic::QUIC_ERROR_PROCESSING_STREAM);
     ResetStream();
     return rv;
@@ -569,7 +574,6 @@ int QuicHttpStream::DoReadRequestBodyComplete(int rv) {
     DCHECK(request_body_stream_->IsEOF());
   }
 
-  next_state_ = STATE_SEND_BODY;
   return OK;
 }
 
@@ -578,8 +582,7 @@ int QuicHttpStream::DoSendBody() {
   CHECK(request_body_buf_.get());
   const bool eof = request_body_stream_->IsEOF();
   int len = request_body_buf_->BytesRemaining();
-  if (len > 0 || eof) {
-    next_state_ = STATE_SEND_BODY_COMPLETE;
+  if (stream_state_->should_write_upload(len, eof)) {
     std::string_view data(request_body_buf_->data(), len);
     return stream_->WriteStreamData(
         data, eof,
@@ -587,7 +590,6 @@ int QuicHttpStream::DoSendBody() {
                        weak_factory_.GetWeakPtr()));
   }
 
-  next_state_ = STATE_OPEN;
   return OK;
 }
 
@@ -598,12 +600,7 @@ int QuicHttpStream::DoSendBodyComplete(int rv) {
 
   request_body_buf_->DidConsume(request_body_buf_->BytesRemaining());
 
-  if (!request_body_stream_->IsEOF()) {
-    next_state_ = STATE_READ_REQUEST_BODY;
-    return OK;
-  }
-
-  next_state_ = STATE_OPEN;
+  stream_state_->upload_write_complete(request_body_stream_->IsEOF());
   return OK;
 }
 

@@ -33,6 +33,7 @@ mod ffi {
     }
 
     extern "Rust" {
+        fn supported(key: u16) -> bool;
         fn parse_record(priority_bytes: &[u8], params: &[u8], form: RecordForm) -> ParsedRecord;
     }
 }
@@ -48,6 +49,10 @@ const IPV4_HINT: u16 = 4;
 const ECH_CONFIG: u16 = 5;
 const IPV6_HINT: u16 = 6;
 const TRUST_ANCHOR_IDS: u16 = 13930;
+
+fn supported(key: u16) -> bool {
+    key <= IPV6_HINT || key == TRUST_ANCHOR_IDS
+}
 
 fn read_u16(input: &mut &[u8]) -> Option<u16> {
     let (bytes, remaining) = input.split_first_chunk::<2>()?;
@@ -159,3 +164,7 @@ fn parse(priority_bytes: &[u8], params: &[u8], form: RecordForm) -> Option<Parse
 fn parse_record(priority_bytes: &[u8], params: &[u8], form: RecordForm) -> ParsedRecord {
     parse(priority_bytes, params, form).unwrap_or_default()
 }
+
+#[cfg(test)]
+#[path = "dns_network_https.rs"]
+mod tests;

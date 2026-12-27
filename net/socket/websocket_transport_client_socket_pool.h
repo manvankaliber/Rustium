@@ -204,12 +204,11 @@ class NET_EXPORT_PRIVATE WebSocketTransportClientSocketPool
   std::unique_ptr<StalledRequest> PopStalledRequest();
   bool DeleteStalledRequest(ClientSocketHandle* handle);
 
-  std::set<ClientSocketHandleID> pending_callbacks_;
+  struct RustState;
+  std::unique_ptr<RustState> state_;
   PendingConnectsMap pending_connects_;
   StalledRequestQueue stalled_request_queue_;
   StalledRequestMap stalled_request_map_;
-  size_t handed_out_socket_count_ = 0;
-  bool flushing_ = false;
 
   base::WeakPtrFactory<WebSocketTransportClientSocketPool> weak_factory_{this};
 };

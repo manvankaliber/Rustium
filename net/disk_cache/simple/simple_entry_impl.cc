@@ -28,6 +28,7 @@
 #include "net/base/net_errors.h"
 #include "net/base/prioritized_task_runner.h"
 #include "net/disk_cache/backend_cleanup_tracker.h"
+#include "net/disk_cache/cache_backend_simple_entry.rs.h"
 #include "net/disk_cache/net_log_parameters.h"
 #include "net/disk_cache/simple/simple_backend_impl.h"
 #include "net/disk_cache/simple/simple_histogram_enums.h"
@@ -419,38 +420,17 @@ int SimpleEntryImpl::WriteData(int stream_index,
         net::NetLogEventPhase::NONE, stream_index, offset, buf_len, truncate);
   }
 
-  if (stream_index < 0 || stream_index >= kSimpleEntryStreamCount ||
-      offset < 0 || buf_len < 0 || (!buf && buf_len != 0)) {
+  const int valid = simple_entry_state::validate_write(
+      stream_index, kSimpleEntryStreamCount, offset, buf_len, !!buf,
+      backend_ ? backend_->MaxFileSize() : std::numeric_limits<int64_t>::max(),
+      kStream1SizeLimit);
+  if (valid < 0) {
     if (net_log_.IsCapturing()) {
       NetLogReadWriteComplete(
           net_log_, net::NetLogEventType::SIMPLE_CACHE_ENTRY_WRITE_END,
-          net::NetLogEventPhase::NONE, net::ERR_INVALID_ARGUMENT);
+          net::NetLogEventPhase::NONE, valid);
     }
-    return net::ERR_INVALID_ARGUMENT;
-  }
-
-  int64_t end_offset;
-  if (!base::CheckAdd(offset, buf_len).AssignIfValid(&end_offset) ||
-      (backend_.get() && end_offset > backend_->MaxFileSize()) ||
-      end_offset > kStream1SizeLimit) {
-    if (net_log_.IsCapturing()) {
-      NetLogReadWriteComplete(
-          net_log_, net::NetLogEventType::SIMPLE_CACHE_ENTRY_WRITE_END,
-          net::NetLogEventPhase::NONE, net::ERR_FAILED);
-    }
-    return net::ERR_FAILED;
-  }
-
-  // Stream 0 data size limitation is int32_t max.
-  // TODO(crbug.com/433856002): int32 max is too large for stream 0 where stream
-  // 0 needs consecutive memory space. Set the proper size limitation.
-  if (stream_index == 0 && end_offset > std::numeric_limits<int32_t>::max()) {
-    if (net_log_.IsCapturing()) {
-      NetLogReadWriteComplete(
-          net_log_, net::NetLogEventType::SIMPLE_CACHE_ENTRY_WRITE_END,
-          net::NetLogEventPhase::NONE, net::ERR_INVALID_ARGUMENT);
-    }
-    return net::ERR_INVALID_ARGUMENT;
+    return valid;
   }
 
   ScopedOperationRunner operation_runner(this);

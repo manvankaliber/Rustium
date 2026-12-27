@@ -30,6 +30,7 @@
 #include "net/quic/address_utils.h"
 #include "net/quic/crypto/proof_verifier_chromium.h"
 #include "net/quic/quic_chromium_alarm_factory.h"
+#include "net/quic/quic_stream_state.rs.h"
 #include "net/quic/web_transport_send_stats_tracker.h"
 #include "net/spdy/spdy_http_utils.h"
 #include "net/third_party/quiche/src/quiche/quic/core/http/web_transport_http3.h"
@@ -489,7 +490,8 @@ DedicatedWebTransportHttp3Client::DedicatedWebTransportHttp3Client(
     handles::NetworkHandle target_network,
     URLRequestContext* context,
     const WebTransportParameters& parameters)
-    : url_(url),
+    : transport_state_(quic_stream_state::new_transport()),
+      url_(url),
       origin_(origin),
       anonymization_key_(anonymization_key),
       target_network_(target_network),
@@ -537,13 +539,13 @@ DedicatedWebTransportHttp3Client::~DedicatedWebTransportHttp3Client() {
 }
 
 void DedicatedWebTransportHttp3Client::Connect() {
-  if (state_ != WebTransportState::NEW ||
-      next_connect_state_ != CONNECT_STATE_NONE) {
+  if (state() != WebTransportState::NEW ||
+      next_connect_state() != CONNECT_STATE_NONE) {
     NOTREACHED();
   }
 
   TransitionToState(WebTransportState::CONNECTING);
-  next_connect_state_ = CONNECT_STATE_INIT;
+  SetNextConnectState(CONNECT_STATE_INIT);
   DoLoop(OK);
 }
 
@@ -625,7 +627,7 @@ DedicatedWebTransportHttp3Client::ExportKeyingMaterial(
     base::span<const uint8_t> label,
     base::span<const uint8_t> context,
     size_t result_length) {
-  if (state_ != WebTransportState::CONNECTED || !connect_stream_id_ ||
+  if (state() != WebTransportState::CONNECTED || !connect_stream_id_ ||
       !session_) {
     return std::nullopt;
   }
@@ -646,8 +648,8 @@ DedicatedWebTransportHttp3Client::ExportKeyingMaterial(
 
 void DedicatedWebTransportHttp3Client::DoLoop(int rv) {
   do {
-    ConnectState connect_state = next_connect_state_;
-    next_connect_state_ = CONNECT_STATE_NONE;
+    const auto connect_state =
+        static_cast<ConnectState>(transport_state_->take_connect_phase());
     switch (connect_state) {
       case CONNECT_STATE_INIT:
         DCHECK_EQ(rv, OK);
@@ -694,7 +696,7 @@ void DedicatedWebTransportHttp3Client::DoLoop(int rv) {
       default:
         NOTREACHED() << "Invalid state reached: " << connect_state;
     }
-  } while (rv == OK && next_connect_state_ != CONNECT_STATE_NONE);
+  } while (transport_state_->continue_connect(rv));
 
   if (rv == OK || rv == ERR_IO_PENDING)
     return;
@@ -737,12 +739,12 @@ int DedicatedWebTransportHttp3Client::DoInit() {
     return ERR_NOT_IMPLEMENTED;
   }
 
-  next_connect_state_ = CONNECT_STATE_CHECK_PROXY;
+  SetNextConnectState(CONNECT_STATE_CHECK_PROXY);
   return OK;
 }
 
 int DedicatedWebTransportHttp3Client::DoCheckProxy() {
-  next_connect_state_ = CONNECT_STATE_CHECK_PROXY_COMPLETE;
+  SetNextConnectState(CONNECT_STATE_CHECK_PROXY_COMPLETE);
   return context_->proxy_resolution_service()->ResolveProxy(
       url_, /* method */ "CONNECT", anonymization_key_, target_network_,
       &proxy_info_,
@@ -759,12 +761,12 @@ int DedicatedWebTransportHttp3Client::DoCheckProxyComplete(int rv) {
   if (!proxy_info_.is_direct())
     return ERR_TUNNEL_CONNECTION_FAILED;
 
-  next_connect_state_ = CONNECT_STATE_RESOLVE_HOST;
+  SetNextConnectState(CONNECT_STATE_RESOLVE_HOST);
   return OK;
 }
 
 int DedicatedWebTransportHttp3Client::DoResolveHost() {
-  next_connect_state_ = CONNECT_STATE_RESOLVE_HOST_COMPLETE;
+  SetNextConnectState(CONNECT_STATE_RESOLVE_HOST_COMPLETE);
   HostResolver::ResolveHostParameters parameters;
   resolve_host_request_ = context_->host_resolver()->CreateRequest(
       url::SchemeHostPort(url_), anonymization_key_, target_network_, net_log_,
@@ -778,12 +780,12 @@ int DedicatedWebTransportHttp3Client::DoResolveHostComplete(int rv) {
     return rv;
 
   DCHECK(!resolve_host_request_->GetAddressResults().empty());
-  next_connect_state_ = CONNECT_STATE_CHECK_LOCAL_NETWORK_ACCESS;
+  SetNextConnectState(CONNECT_STATE_CHECK_LOCAL_NETWORK_ACCESS);
   return OK;
 }
 
 int DedicatedWebTransportHttp3Client::DoLocalNetworkAccessCheck() {
-  next_connect_state_ = CONNECT_STATE_CHECK_LOCAL_NETWORK_ACCESS_COMPLETE;
+  SetNextConnectState(CONNECT_STATE_CHECK_LOCAL_NETWORK_ACCESS_COMPLETE);
   IPEndPoint server_address =
       resolve_host_request_->GetAddressResults().front();
   visitor_->OnLocalNetworkAccessCheck(
@@ -799,12 +801,12 @@ int DedicatedWebTransportHttp3Client::DoLocalNetworkAccessCheckComplete(
     return rv;
   }
 
-  next_connect_state_ = CONNECT_STATE_CONNECT;
+  SetNextConnectState(CONNECT_STATE_CONNECT);
   return OK;
 }
 
 int DedicatedWebTransportHttp3Client::DoConnect() {
-  next_connect_state_ = CONNECT_STATE_CONNECT_CONFIGURE;
+  SetNextConnectState(CONNECT_STATE_CONNECT_CONFIGURE);
 
   // TODO(vasilvv): consider unifying parts of this code with QuicSocketFactory
   // (which currently has a lot of code specific to QuicChromiumClientSession).
@@ -899,7 +901,7 @@ int DedicatedWebTransportHttp3Client::DoConnectComplete() {
     return ERR_METHOD_NOT_SUPPORTED;
   }
   safe_to_report_error_details_ = true;
-  next_connect_state_ = CONNECT_STATE_SEND_REQUEST;
+  SetNextConnectState(CONNECT_STATE_SEND_REQUEST);
   return OK;
 }
 
@@ -926,13 +928,13 @@ int DedicatedWebTransportHttp3Client::DoConnectConfigure(int rv) {
     return rv;
   }
 
-  next_connect_state_ = CONNECT_STATE_CONNECT_COMPLETE;
+  SetNextConnectState(CONNECT_STATE_CONNECT_COMPLETE);
   CreateConnection();
   return ERR_IO_PENDING;
 }
 
 void DedicatedWebTransportHttp3Client::OnSettingsReceived() {
-  DCHECK_EQ(next_connect_state_, CONNECT_STATE_CONNECT_COMPLETE);
+  DCHECK_EQ(next_connect_state(), CONNECT_STATE_CONNECT_COMPLETE);
   // Wait until the SETTINGS parser is finished, and then send the request.
   task_runner_->PostTask(
       FROM_HERE, base::BindOnce(&DedicatedWebTransportHttp3Client::DoLoop,
@@ -953,7 +955,7 @@ void DedicatedWebTransportHttp3Client::OnHeadersComplete(
   DCHECK(http_response_info_->headers);
   http_response_info_->headers->RemoveHeader("sec-webtransport-http3-draft");
 
-  DCHECK_EQ(next_connect_state_, CONNECT_STATE_CONFIRM_CONNECTION);
+  DCHECK_EQ(next_connect_state(), CONNECT_STATE_CONFIRM_CONNECTION);
   DoLoop(OK);
 }
 
@@ -1031,7 +1033,7 @@ int DedicatedWebTransportHttp3Client::DoSendRequest() {
         }
       });
 
-  next_connect_state_ = CONNECT_STATE_CONFIRM_CONNECTION;
+  SetNextConnectState(CONNECT_STATE_CONFIRM_CONNECTION);
   return ERR_IO_PENDING;
 }
 
@@ -1044,56 +1046,65 @@ int DedicatedWebTransportHttp3Client::DoConfirmConnection() {
   return OK;
 }
 
+WebTransportState DedicatedWebTransportHttp3Client::state() const {
+  return static_cast<WebTransportState>(transport_state_->session_phase());
+}
+
+DedicatedWebTransportHttp3Client::ConnectState
+DedicatedWebTransportHttp3Client::next_connect_state() const {
+  return static_cast<ConnectState>(transport_state_->connect_phase());
+}
+
+void DedicatedWebTransportHttp3Client::SetNextConnectState(ConnectState state) {
+  static_assert(CONNECT_STATE_NONE == 0);
+  transport_state_->set_connect_phase(static_cast<uint8_t>(state));
+}
+
 void DedicatedWebTransportHttp3Client::TransitionToState(
     WebTransportState next_state) {
-  // Ignore all state transition requests if we have reached the terminal
-  // state.
-  if (IsTerminalState(state_)) {
-    DCHECK(IsTerminalState(next_state))
-        << "from: " << state_ << ", to: " << next_state;
+  static_assert(static_cast<int>(WebTransportState::NEW) == 0 &&
+                static_cast<int>(WebTransportState::CONNECTING) == 1 &&
+                static_cast<int>(WebTransportState::CONNECTED) == 2 &&
+                static_cast<int>(WebTransportState::CLOSED) == 3 &&
+                static_cast<int>(WebTransportState::FAILED) == 4);
+  using quic_stream_state::Notice;
+  const auto change =
+      transport_state_->transition(static_cast<uint8_t>(next_state));
+  const auto last_state = static_cast<WebTransportState>(change.previous);
+  DCHECK(change.legal) << "from: " << last_state << ", to: " << next_state;
+  if (change.notice == Notice::Ignore) {
     return;
   }
-
-  DCHECK_NE(state_, next_state);
-  const WebTransportState last_state = state_;
-  state_ = next_state;
   RecordNetLogQuicSessionClientStateChanged(net_log_, last_state, next_state,
                                             error_);
-  switch (next_state) {
-    case WebTransportState::CONNECTING:
-      DCHECK_EQ(last_state, WebTransportState::NEW);
-      break;
-
-    case WebTransportState::CONNECTED:
-      DCHECK_EQ(last_state, WebTransportState::CONNECTING);
+  switch (change.notice) {
+    case Notice::Start:
+      return;
+    case Notice::Connected:
       visitor_->OnConnected(http_response_info_->headers);
-      break;
-
-    case WebTransportState::CLOSED:
-      DCHECK_EQ(last_state, WebTransportState::CONNECTED);
+      return;
+    case Notice::Closed:
       connection_->CloseConnection(quic::QUIC_NO_ERROR,
                                    "WebTransport client terminated",
                                    quic::ConnectionCloseBehavior::SILENT_CLOSE);
       visitor_->OnClosed(close_info_);
-      break;
-
-    case WebTransportState::FAILED:
+      return;
+    case Notice::ConnectFailed:
       DCHECK(error_.has_value());
-      if (last_state == WebTransportState::CONNECTING) {
-        visitor_->OnConnectionFailed(*error_);
-        break;
-      }
-      DCHECK_EQ(last_state, WebTransportState::CONNECTED);
-      // Ensure the connection is properly closed before deleting it.
+      visitor_->OnConnectionFailed(*error_);
+      return;
+    case Notice::Failed:
+      DCHECK(error_.has_value());
       connection_->CloseConnection(
           quic::QUIC_INTERNAL_ERROR,
           "WebTransportState::ERROR reached but the connection still open",
           quic::ConnectionCloseBehavior::SILENT_CLOSE);
       visitor_->OnError(*error_);
-      break;
-
-    default:
+      return;
+    case Notice::Ignore:
+    case Notice::Invalid:
       NOTREACHED() << "Invalid state reached: " << next_state;
+      return;
   }
 }
 
@@ -1143,7 +1154,7 @@ void DedicatedWebTransportHttp3Client::OnSessionClosed(
 }
 
 void DedicatedWebTransportHttp3Client::OnSessionDraining() {
-  if (IsTerminalState(state_)) {
+  if (IsTerminalState(state())) {
     return;
   }
   visitor_->OnDraining();
@@ -1214,7 +1225,7 @@ void DedicatedWebTransportHttp3Client::OnConnectionClosed(
   // If the session is already in a terminal state due to reasons other than
   // connection close, we should ignore it; otherwise we risk re-entering the
   // connection teardown process.
-  if (IsTerminalState(state_)) {
+  if (IsTerminalState(state())) {
     return;
   }
 
@@ -1248,7 +1259,7 @@ void DedicatedWebTransportHttp3Client::OnConnectionClosed(
 
   SetErrorIfNecessary(ERR_QUIC_PROTOCOL_ERROR, error, error_details);
 
-  if (state_ == WebTransportState::CONNECTING) {
+  if (state() == WebTransportState::CONNECTING) {
     DoLoop(OK);
     return;
   }

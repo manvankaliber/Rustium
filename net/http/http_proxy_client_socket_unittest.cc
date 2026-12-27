@@ -8,6 +8,7 @@
 #include "net/base/address_list.h"
 #include "net/base/host_port_pair.h"
 #include "net/base/proxy_chain.h"
+#include "net/http/http_request_headers.h"
 #include "net/http/http_response_headers.h"
 #include "net/http/http_response_info.h"
 #include "net/http/proxy_client_socket.h"
@@ -23,8 +24,27 @@ namespace {
 
 class ProxyResponseForTest : public ProxyClientSocket {
  public:
+  using ProxyClientSocket::BuildTunnelRequest;
   using ProxyClientSocket::SanitizeProxyAuth;
 };
+
+TEST(HttpProxyClientSocketTest, TunnelRequestPreservesOverrides) {
+  HttpRequestHeaders overrides;
+  overrides.SetHeader("Host", "override.example:9");
+  overrides.SetHeader("Proxy-Connection", "close");
+  overrides.SetHeader("User-Agent", "override-agent");
+  overrides.SetHeader("Proxy-Authorization", "Basic dXNlcjpwYXNz");
+  HttpRequestHeaders headers;
+  std::string line;
+  ProxyResponseForTest::BuildTunnelRequest(HostPortPair("2001:db8::1", 443),
+                                           overrides, "default-agent", &line,
+                                           &headers);
+  EXPECT_EQ("CONNECT [2001:db8::1]:443 HTTP/1.1\r\n", line);
+  EXPECT_EQ("override.example:9", headers.GetHeader("Host"));
+  EXPECT_EQ("close", headers.GetHeader("Proxy-Connection"));
+  EXPECT_EQ("override-agent", headers.GetHeader("User-Agent"));
+  EXPECT_EQ("Basic dXNlcjpwYXNz", headers.GetHeader("Proxy-Authorization"));
+}
 
 TEST(HttpProxyClientSocketTest, ChallengePreservesFramingAndBothAuthFields) {
   HttpResponseInfo response;

@@ -52,10 +52,6 @@ class ProxyInfo;
 class SSLPrivateKey;
 struct HttpRequestInfo;
 
-namespace transaction_policy {
-enum class RetryReason : uint8_t;
-}  // namespace transaction_policy
-
 class NET_EXPORT_PRIVATE HttpNetworkTransaction
     : public HttpTransaction,
       public HttpStreamRequest::Delegate {
@@ -301,23 +297,40 @@ class NET_EXPORT_PRIVATE HttpNetworkTransaction
   // Gets the response headers from the HttpStream.
   HttpResponseHeaders* GetResponseHeaders() const;
 
-  // Returns true if any response, including an informational (1xx) one which
-  // may no longer be included in `response_.headers`, has been received for the
-  // current request. Used to decide whether a network error may be retried,
-  // since once the server has sent a response, the error is unlikely to be the
-  // result of a race with the server timing out an idle socket without having
-  // ever seen the request.
-  bool HasReceivedResponse() const;
+  // Returns true if there have already been |kMaxRetryAttempts| retries for
+  // HTTP2 or QUIC network errors, and no further retries should be attempted.
+  bool HasExceededMaxRetries() const;
 
   // Increments the number of restarts and returns true if the restart may
   // proceed.
   bool CheckMaxRestarts();
 
-  using RetryReason = transaction_policy::RetryReason;
+  // These values are persisted to logs. Entries should not be renumbered and
+  // numeric values should never be reused.
+  enum class RetryReason {
+    kHttpRequestTimeout = 0,
+    kHttpMisdirectedRequest = 1,
+    kHttp11Required = 2,
+    kSslClientAuthSignatureFailed = 3,
+    kConnectionReset = 4,
+    kConnectionClosed = 5,
+    kConnectionAborted = 6,
+    kSocketNotConnected = 7,
+    kEmptyResponse = 8,
+    kEarlyDataRejected = 9,
+    kWrongVersionOnEarlyData = 10,
+    kHttp2PingFailed = 11,
+    kHttp2ServerRefusedStream = 12,
+    // Entries 13, 14, 15 are removed.
+    kQuicHandshakeFailed = 16,
+    kQuicGoawayRequestCanBeRetried = 17,
+    kQuicProtocolError = 18,
+    kMaxValue = kQuicProtocolError,
+  };
+  static std::optional<RetryReason> GetRetryReasonForIOError(int error);
 
-  int RetryAfterConnectionError(int error, RetryReason retry_reason);
-
-  // Resets the connection and the request headers for resend.
+  // Resets the connection and the request headers for resend.  Called when
+  // A retry is permitted.
   void ResetConnectionAndRequestForResend(RetryReason retry_reason);
 
   // Sets up the state machine to restart the transaction with auth.
@@ -396,6 +409,10 @@ class NET_EXPORT_PRIVATE HttpNetworkTransaction
   static void SetProxyInfoInResponse(const ProxyInfo& proxy_info,
                                      HttpResponseInfo* response_info);
 
+  struct RustPolicy;
+  // Declared before callbacks and native resources so policy outlives them.
+  std::unique_ptr<RustPolicy> rust_policy_;
+
   std::array<scoped_refptr<HttpAuthController>, HttpAuth::AUTH_NUM_TARGETS>
       auth_controllers_;
 
@@ -430,14 +447,6 @@ class NET_EXPORT_PRIVATE HttpNetworkTransaction
   // `auth_controllers_` as well.
   ProxyInfo proxy_info_;
 
-  // Number of times auth controllers that have received auth challenges (and
-  // thus likely been used as part of an auth-related retry) have been discarded
-  // by SetProxyInfo() because of a proxy chain change. Used to prevent infinite
-  // auth loops, where we keep on seeing auth challenges, we then try to provide
-  // auth credentials, and then the proxy changes, forcing us to throw away auth
-  // state, and then restart the request.
-  size_t auth_controller_resets_on_proxy_change_ = 0;
-
   std::unique_ptr<HttpStreamRequest> stream_request_;
   std::optional<HttpStreamRequest::CompletionDetails>
       stream_request_completion_details_;
@@ -445,13 +454,6 @@ class NET_EXPORT_PRIVATE HttpNetworkTransaction
 
   // True if we've validated the headers that the stream parser has returned.
   bool headers_valid_ = false;
-
-  // True if an informational (1xx) response was received for the current
-  // request. `response_.headers` is cleared after 1xx responses, so that a
-  // connection close before the final response isn't treated as success. This
-  // is used to continue treating such requests as having received a response
-  // for the purposes of retry logic. See HasReceivedResponse().
-  bool received_informational_response_ = false;
 
   // True if we can send the request over early data.
   bool can_send_early_data_ = false;
@@ -505,8 +507,9 @@ class NET_EXPORT_PRIVATE HttpNetworkTransaction
   base::TimeTicks send_start_time_;
   base::TimeTicks send_end_time_;
 
-  // The next state in the state machine.
-  State next_state_ = STATE_NONE;
+  State next_state() const;
+  void SetNextState(State state);
+  State TakeNextState();
 
   // True when the tunnel is in the process of being established - we can't
   // read from the socket until the tunnel is done.
@@ -546,28 +549,6 @@ class NET_EXPORT_PRIVATE HttpNetworkTransaction
   // Network error details for this transaction.
   NetErrorDetails net_error_details_;
   NextProto negotiated_protocol_ = NextProto::kProtoUnknown;
-
-  // Number of retries made for network errors like ERR_HTTP2_PING_FAILED,
-  // ERR_HTTP2_SERVER_REFUSED_STREAM, ERR_QUIC_HANDSHAKE_FAILED and
-  // ERR_QUIC_PROTOCOL_ERROR. Currently we stop after 3 tries
-  // (including the initial request) and fail the request.
-  // This count excludes retries on reused sockets since a well
-  // behaved server may time those out and thus the number
-  // of times we can retry a request on reused sockets is limited.
-  size_t retry_attempts_ = 0;
-
-  // Number of retries made for connection errors on reused sockets like
-  // ERR_CONNECTION_RESET, ERR_CONNECTION_CLOSED, ERR_CONNECTION_ABORTED,
-  // ERR_SOCKET_NOT_CONNECTED and ERR_EMPTY_RESPONSE.
-  // The retry policy bounds this count to prevent infinite retry loops.
-  size_t retry_attempts_on_connection_errors_ = 0;
-
-  // The initial connection error encountered by this transaction. Stored on the
-  // first retry attempt.
-  int initial_connection_error_ = 0;
-
-  // Number of times the transaction was restarted via a RestartWith* call.
-  size_t num_restarts_ = 0;
 
   bool close_connection_on_destruction_ = false;
 

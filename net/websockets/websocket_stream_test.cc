@@ -1217,6 +1217,84 @@ TEST_P(WebSocketStreamCreateTest, AdditionalTokenInConnectionHeader) {
   EXPECT_TRUE(stream_);
 }
 
+// When several required headers are invalid, Upgrade must be checked first.
+// This also verifies the exact failure string and histogram outcome.
+TEST_P(WebSocketStreamCreateTest, InvalidHeadersReportUpgradeFirst) {
+  base::HistogramTester histogram_tester;
+  static constexpr char kResponse[] =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: close\r\n"
+      "Sec-WebSocket-Accept: wrong\r\n"
+      "\r\n";
+  CreateAndConnectCustomResponse("ws://www.example.org/", NoSubProtocols(), {},
+                                 {}, kResponse);
+  WaitUntilConnectDone();
+  EXPECT_TRUE(has_failed());
+  EXPECT_EQ(
+      "Error during WebSocket handshake: "
+      "'Upgrade' header must not appear more than once in a response",
+      failure_message());
+  stream_request_.reset();
+  histogram_tester.ExpectUniqueSample(
+      "Net.WebSocket.HandshakeResult2",
+      static_cast<int>(
+          WebSocketHandshakeStreamBase::HandshakeResult::FAILED_UPGRADE),
+      1);
+}
+
+// Accept validation precedes Connection and subprotocol validation.
+TEST_P(WebSocketStreamCreateTest, InvalidAcceptPrecedesConnectionAndProtocol) {
+  base::HistogramTester histogram_tester;
+  static constexpr char kResponse[] =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: WebSocket\r\n"
+      "Sec-WebSocket-Accept: wrong\r\n"
+      "Sec-WebSocket-Protocol: unsolicited\r\n"
+      "\r\n";
+  CreateAndConnectCustomResponse("ws://www.example.org/", NoSubProtocols(), {},
+                                 {}, kResponse);
+  WaitUntilConnectDone();
+  EXPECT_TRUE(has_failed());
+  EXPECT_EQ(
+      "Error during WebSocket handshake: "
+      "Incorrect 'Sec-WebSocket-Accept' header value",
+      failure_message());
+  stream_request_.reset();
+  histogram_tester.ExpectUniqueSample(
+      "Net.WebSocket.HandshakeResult2",
+      static_cast<int>(
+          WebSocketHandshakeStreamBase::HandshakeResult::FAILED_ACCEPT),
+      1);
+}
+
+// Connection validation precedes subprotocol validation after a valid Accept.
+TEST_P(WebSocketStreamCreateTest, InvalidConnectionPrecedesProtocol) {
+  base::HistogramTester histogram_tester;
+  static constexpr char kResponse[] =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\n"
+      "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+      "Connection: close\r\n"
+      "Sec-WebSocket-Protocol: unsolicited\r\n"
+      "\r\n";
+  CreateAndConnectCustomResponse("ws://www.example.org/", NoSubProtocols(), {},
+                                 {}, kResponse);
+  WaitUntilConnectDone();
+  EXPECT_TRUE(has_failed());
+  EXPECT_EQ(
+      "Error during WebSocket handshake: "
+      "'Connection' header value must contain 'Upgrade'",
+      failure_message());
+  stream_request_.reset();
+  histogram_tester.ExpectUniqueSample(
+      "Net.WebSocket.HandshakeResult2",
+      static_cast<int>(
+          WebSocketHandshakeStreamBase::HandshakeResult::FAILED_CONNECTION),
+      1);
+}
+
 // Sec-WebSocket-Accept header must be present.
 TEST_P(WebSocketStreamCreateTest, MissingSecWebSocketAccept) {
   base::HistogramTester histogram_tester;

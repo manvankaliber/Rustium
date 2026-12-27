@@ -34,7 +34,15 @@ class Clock;
 class OneShotTimer;
 }  // namespace base
 
+#include "third_party/rust/cxx/v1/cxx.h"
+
 namespace net {
+
+namespace dns_mdns_io {
+struct Sends;
+struct Refresh;
+struct RefreshPlan;
+}  // namespace dns_mdns_io
 
 class NetLog;
 
@@ -98,14 +106,16 @@ class NET_EXPORT_PRIVATE MDnsConnection {
 
     // Callback for when sending a query has finished.
     void SendDone(int rv);
+    void DrainSends();
 
     std::unique_ptr<DatagramServerSocket> socket_;
     raw_ptr<MDnsConnection> connection_;
     IPEndPoint recv_addr_;
     DnsResponse response_;
     IPEndPoint multicast_addr_;
-    bool send_in_progress_ = false;
-    base::queue<std::pair<scoped_refptr<IOBuffer>, unsigned>> send_queue_;
+    rust::Box<dns_mdns_io::Sends> sends_;
+    std::map<size_t, std::pair<scoped_refptr<IOBuffer>, unsigned>>
+        send_buffers_;
   };
 
   // Callback for handling a datagram being received on either ipv4 or ipv6.
@@ -283,7 +293,7 @@ class MDnsListenerImpl final : public MDnsListener {
   void AlertNsecRecord();
 
  private:
-  void ScheduleNextRefresh();
+  void ApplyRefresh(const dns_mdns_io::RefreshPlan& plan);
   void DoRefresh();
 
   uint16_t rrtype_;
@@ -292,10 +302,8 @@ class MDnsListenerImpl final : public MDnsListener {
   raw_ptr<MDnsClientImpl> client_;
   raw_ptr<MDnsListener::Delegate> delegate_;
 
-  base::Time last_update_;
-  uint32_t ttl_;
   bool started_ = false;
-  bool active_refresh_ = false;
+  rust::Box<dns_mdns_io::Refresh> refresh_;
 
   base::CancelableRepeatingClosure next_refresh_;
   base::WeakPtrFactory<MDnsListenerImpl> weak_ptr_factory_{this};

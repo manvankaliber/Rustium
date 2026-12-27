@@ -516,15 +516,6 @@ class NET_EXPORT HttpCache : public HttpTransactionFactory {
 
     void set_opened(bool opened) { opened_ = opened; }
 
-    bool will_process_queued_transactions() {
-      return will_process_queued_transactions_;
-    }
-
-    void set_will_process_queued_transactions(
-        bool will_process_queued_transactions) {
-      will_process_queued_transactions_ = will_process_queued_transactions;
-    }
-
     TransactionList& add_to_entry_queue() { return add_to_entry_queue_; }
 
     TransactionList& done_headers_queue() { return done_headers_queue_; }
@@ -630,8 +621,9 @@ class NET_EXPORT HttpCache : public HttpTransactionFactory {
     // readers can be non-empty at a time.
     TransactionSet readers_;
 
-    // The following variables are true if OnProcessQueuedTransactions is posted
-    bool will_process_queued_transactions_ = false;
+    friend class HttpCache;
+    struct RustSchedule;
+    std::unique_ptr<RustSchedule> schedule_;
 
     // True if entry is doomed.
     bool doomed_ = false;

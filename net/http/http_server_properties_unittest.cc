@@ -3487,6 +3487,30 @@ TEST_F(HttpServerPropertiesTest, RequiresHTTP11) {
   }
 }
 
+TEST_F(HttpServerPropertiesTest, ExactHintShadowsWildcardEvenWhenBroken) {
+  const url::SchemeHostPort server("https", "www.sub.test", 443);
+  impl_.SetTryQuicByDefault(true);
+  impl_.SetKnownQuicAlternativeService(".test", 443, 8443, true);
+  impl_.SetKnownQuicAlternativeService(".sub.test", 443, 9443, true);
+  impl_.ValidateAndMaybeAddQuicHint("WWW.SUB.TEST", "+0443", "1234");
+  impl_.ValidateAndMaybeAddQuicHint("www.sub.test", "443 ", "4321");
+  impl_.ValidateAndMaybeAddQuicHint("www.sub.test", "443", "65536");
+  auto selected =
+      impl_.GetAlternativeServiceInfos(server, network_anonymization_key1_);
+  ASSERT_EQ(1u, selected.size());
+  EXPECT_EQ(1234, selected[0].alternative_service().port);
+  impl_.MarkAlternativeServiceBroken(selected[0].alternative_service(),
+                                     network_anonymization_key1_);
+  EXPECT_TRUE(
+      impl_.GetAlternativeServiceInfos(server, network_anonymization_key1_)
+          .empty());
+  impl_.Clear(base::OnceClosure());
+  selected =
+      impl_.GetAlternativeServiceInfos(server, network_anonymization_key1_);
+  ASSERT_EQ(1u, selected.size());
+  EXPECT_EQ(1234, selected[0].alternative_service().port);
+}
+
 TEST_F(HttpServerPropertiesTest, TryQuicByDefault) {
   const url::SchemeHostPort kHttpsServer1("https", "foo.test", 443);
   const url::SchemeHostPort kHttpsServer2("https", "bar.test", 8443);

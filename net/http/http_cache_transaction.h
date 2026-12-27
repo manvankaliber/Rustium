@@ -180,7 +180,7 @@ class NET_EXPORT_PRIVATE HttpCache::Transaction : public HttpTransaction {
 
   // Invoked to remove the association between a transaction waiting to be
   // added to an entry and the entry.
-  void ResetCachePendingState() { cache_pending_ = false; }
+  void ResetCachePendingState();
 
   void CancelEntryLockTimeout() {
     entry_lock_waiting_since_ = base::TimeTicks();
@@ -679,7 +679,7 @@ class NET_EXPORT_PRIVATE HttpCache::Transaction : public HttpTransaction {
   // shallow copy of `request_`, and then modify `request_` to point to it.
   void EnsureMutableRequest();
 
-  // Tears down `decompressor_` and resets `compressed_disk_offset_`, ensuring
+  // Tears down `decompressor_` and resets the compressed disk offset, ensuring
   // the matching HTTP_CACHE_DECOMPRESS NetLog End event is emitted with the
   // given `reason`. No-op when `decompressor_` is null. Use this everywhere
   // a decompressor is destroyed outside the normal data-phase EOF/error
@@ -687,15 +687,14 @@ class NET_EXPORT_PRIVATE HttpCache::Transaction : public HttpTransaction {
   // every BeginEvent is paired with an EndEvent.
   void TeardownDecompressor(std::string_view reason);
 
-  State next_state_{STATE_NONE};
-
-  // Set when a HTTPCache transaction is pending in parallel with other IO.
-  bool waiting_for_cache_io_ = false;
-
-  // If a pending async HTTPCache transaction takes longer than the parallel
-  // Network IO, this will store the result of the Network IO operation until
-  // the cache transaction completes (or times out).
-  std::optional<int> pending_io_result_ = std::nullopt;
+  struct RustState;
+  std::unique_ptr<RustState> rust_state_;
+  State NextState() const;
+  void SetNextState(State state);
+  Mode CurrentMode() const;
+  void SetMode(Mode mode);
+  int ReadOffset() const;
+  size_t CompressedOffset() const;
 
   // Used for state change trace events.
   const perfetto::Track track_for_state_change_;
@@ -741,7 +740,6 @@ class NET_EXPORT_PRIVATE HttpCache::Transaction : public HttpTransaction {
   raw_ptr<const HttpResponseInfo, AcrossTasksDanglingUntriaged> new_response_ =
       nullptr;
   std::string cache_key_;
-  Mode mode_ = NONE;
   bool reading_ = false;          // We are already reading. Never reverts to
                                   // false once set.
   bool invalid_range_ = false;    // We may bypass the cache for this request.
@@ -749,7 +747,6 @@ class NET_EXPORT_PRIVATE HttpCache::Transaction : public HttpTransaction {
   bool is_sparse_ = false;        // The data is stored in sparse byte ranges.
   bool range_requested_ = false;  // The user requested a byte range.
   bool handling_206_ = false;     // We must deal with this 206 response.
-  bool cache_pending_ = false;    // We are waiting for the HttpCache.
 
   // Signals that response headers were received from the network during
   // validation that did not match the existing cache entry, and this
@@ -757,7 +754,7 @@ class NET_EXPORT_PRIVATE HttpCache::Transaction : public HttpTransaction {
   // replacement entry allocation fails with ERR_CACHE_RACE, this flag signals
   // to DoHeadersPhaseCannotProceed() that network headers were already
   // received, so the transaction should degrade cleanly to pass-through
-  // (mode_ = NONE) rather than restarting the request over the network.
+  // (mode NONE) rather than restarting the request over the network.
   bool done_headers_create_new_entry_ = false;
 
   bool vary_mismatch_ = false;  // The request doesn't match the stored vary
@@ -776,15 +773,6 @@ class NET_EXPORT_PRIVATE HttpCache::Transaction : public HttpTransaction {
 
   scoped_refptr<IOBuffer> cache_buf_;
   int io_buf_len_ = 0;
-  int read_offset_ = 0;
-  // Disk offset for reads on the compressed cache path. Advances by the
-  // number of compressed bytes consumed from disk on each decompression
-  // step. This is a disk position, not a count of bytes delivered to the
-  // consumer, so it must not be compared against Content-Length.
-  //
-  // size_t: accumulated from size_t bytes_consumed (zstd output);
-  // checked_cast<int> at the ReadData() call site.
-  size_t compressed_disk_offset_ = 0;
   int effective_load_flags_ = 0;
   std::unique_ptr<PartialData> partial_;  // We are dealing with range requests.
   CompletionRepeatingCallback io_callback_;

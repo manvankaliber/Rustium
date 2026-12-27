@@ -1995,7 +1995,7 @@ TEST(HttpUtilTest, TrimLWS) {
     size_t expected_begin_offset;
     size_t expected_end_offset;
   } kTestCases[] = {
-      /*{"", 0, 0, 0, 0},
+      {"", 0, 0, 0, 0},
       {" a ", 0, 3, 1, 2},
       {"\ta\t", 0, 3, 1, 2},
       {" a ", 1, 2, 1, 2},
@@ -2005,7 +2005,7 @@ TEST(HttpUtilTest, TrimLWS) {
       {" a ", 2, 3, 3, 3},
       {" \x01z\xFF ", 0, 5, 1, 4},
       {" a b ", 0, 5, 1, 4},
-      {"\ra\n", 0, 3, 0, 3},*/
+      {"\ra\n", 0, 3, 0, 3},
       {" \t a \t b\t \t", 0, 11, 3, 8},
   };
 
@@ -2018,8 +2018,13 @@ TEST(HttpUtilTest, TrimLWS) {
     HttpUtil::TrimLWS(test.input, begin_offset, end_offset);
     EXPECT_EQ(test.expected_begin_offset, begin_offset);
     EXPECT_EQ(test.expected_end_offset, end_offset);
-    EXPECT_EQ(test.expected_begin_offset, begin_offset);
-    EXPECT_EQ(test.expected_end_offset, end_offset);
+
+    std::string owned(test.input);
+    auto first = owned.cbegin() + test.begin_offset;
+    auto last = owned.cbegin() + test.end_offset;
+    HttpUtil::TrimLWS(&first, &last);
+    EXPECT_EQ(owned.cbegin() + test.expected_begin_offset, first);
+    EXPECT_EQ(owned.cbegin() + test.expected_end_offset, last);
 
     // Test the TrimLWS() overload that provides a string_view as the
     // output.
@@ -2048,6 +2053,27 @@ TEST(HttpUtilTest, IsControlChar) {
   EXPECT_TRUE(HttpUtil::IsControlChar('\t'));
   EXPECT_TRUE(HttpUtil::IsControlChar('\x01'));
   EXPECT_TRUE(HttpUtil::IsControlChar('\x7F'));
+}
+
+TEST(HttpUtilTest, CodingParseFailurePreservesOutputSemantics) {
+  std::set<std::string> codings{"prior"};
+  EXPECT_FALSE(HttpUtil::ParseAcceptEncoding("gzip,\"bad\"", &codings));
+  EXPECT_EQ((std::set<std::string>{"prior"}), codings);
+  EXPECT_FALSE(HttpUtil::ParseContentEncoding("gzip,*", &codings));
+  EXPECT_EQ((std::set<std::string>{"prior"}), codings);
+  EXPECT_FALSE(HttpUtil::ParseAcceptEncoding("GZIP,br;q=0.", &codings));
+  EXPECT_EQ((std::set<std::string>{"gzip"}), codings);
+  EXPECT_FALSE(HttpUtil::ParseContentEncoding("BR,foo bar", &codings));
+  EXPECT_EQ((std::set<std::string>{"br"}), codings);
+}
+
+TEST(HttpUtilTest, StrictUnquotePreservesAliasedOutputOnFailure) {
+  std::string value = "\"trailing\\\"";
+  EXPECT_FALSE(HttpUtil::StrictUnquote(value, &value));
+  EXPECT_EQ("\"trailing\\\"", value);
+  value = "\"escaped\\\"quote\"";
+  EXPECT_TRUE(HttpUtil::StrictUnquote(value, &value));
+  EXPECT_EQ("escaped\"quote", value);
 }
 
 TEST(HttpUtilTest, ParseAcceptEncoding) {

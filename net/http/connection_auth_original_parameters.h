@@ -8,12 +8,13 @@
 #include <string>
 #include <string_view>
 
+#include "base/component_export.h"
 #include "net/http/auth_challenge_reference_tokenizer.h"
 
 namespace net::auth_challenge_reference::frozen {
 
 // Comma-delimited HTTP values. Delimiters inside quotes are ignored.
-class ParameterValues {
+class COMPONENT_EXPORT(AUTH_CHALLENGE_REFERENCE) ParameterValues {
  public:
   explicit ParameterValues(std::string_view input);
   ~ParameterValues();
@@ -28,7 +29,7 @@ class ParameterValues {
 
 // Required-value, lenient-quote form of the original HttpUtil iterator.
 // The views returned by name() and value() expire on GetNext().
-class Parameters {
+class COMPONENT_EXPORT(AUTH_CHALLENGE_REFERENCE) Parameters {
  public:
   explicit Parameters(std::string_view input);
   Parameters(const Parameters&) = delete;
@@ -48,6 +49,7 @@ class Parameters {
   bool valid_ = true;
 };
 
+COMPONENT_EXPORT(AUTH_CHALLENGE_REFERENCE)
 std::string QuoteParameter(std::string_view value);
 
 }  // namespace net::auth_challenge_reference::frozen

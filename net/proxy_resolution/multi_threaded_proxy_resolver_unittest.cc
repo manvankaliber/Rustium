@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
+#include "base/location.h"
 #include "base/memory/raw_ptr.h"
 #include "base/run_loop.h"
 #include "base/strings/string_util.h"
@@ -17,6 +19,8 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/synchronization/condition_variable.h"
 #include "base/synchronization/lock.h"
+#include "base/task/single_thread_task_runner.h"
+#include "base/test/bind.h"
 #include "base/threading/platform_thread.h"
 #include "base/threading/thread_checker_impl.h"
 #include "base/time/time.h"
@@ -499,6 +503,81 @@ TEST_F(MultiThreadedProxyResolverTest, SingleThread_CancelRequest) {
   EXPECT_FALSE(callback2.have_result());
 }
 
+TEST_F(MultiThreadedProxyResolverTest, ReentrantRequestPreservesFifoOrder) {
+  ASSERT_NO_FATAL_FAILURE(Init(1));
+
+  TestCompletionCallback first;
+  TestCompletionCallback queued;
+  TestCompletionCallback reentrant;
+  ProxyInfo first_results;
+  ProxyInfo queued_results;
+  ProxyInfo reentrant_results;
+  std::unique_ptr<ProxyResolver::Request> first_request;
+
+  EXPECT_EQ(ERR_IO_PENDING,
+            resolver().GetProxyForURL(
+                GURL("http://first"), NetworkAnonymizationKey(), &first_results,
+                base::BindLambdaForTesting([&](int result) {
+                  first_request.reset();
+                  EXPECT_EQ(
+                      ERR_IO_PENDING,
+                      resolver().GetProxyForURL(
+                          GURL("http://reentrant"), NetworkAnonymizationKey(),
+                          &reentrant_results, reentrant.callback(), nullptr,
+                          NetLogWithSource()));
+                  first.callback().Run(result);
+                }),
+                &first_request, NetLogWithSource()));
+  EXPECT_EQ(ERR_IO_PENDING,
+            resolver().GetProxyForURL(GURL("http://queued"),
+                                      NetworkAnonymizationKey(),
+                                      &queued_results, queued.callback(),
+                                      nullptr, NetLogWithSource()));
+
+  EXPECT_EQ(0, first.WaitForResult());
+  EXPECT_EQ(1, queued.WaitForResult());
+  EXPECT_EQ(2, reentrant.WaitForResult());
+  EXPECT_EQ("PROXY queued:80", queued_results.ToDebugString());
+  EXPECT_EQ("PROXY reentrant:80", reentrant_results.ToDebugString());
+}
+
+TEST_F(MultiThreadedProxyResolverTest,
+       RejectReentryFromQueuedCallbackDestruction) {
+  ASSERT_NO_FATAL_FAILURE(Init(1));
+  // Keep the worker occupied until its reply is dispatched on this thread.
+  // No tasks run on this thread before ClearResolver().
+  ProxyResolver& instance = resolver();
+  ProxyInfo running_results;
+  ProxyInfo queued_results;
+  ProxyInfo nested_results;
+  TestCompletionCallback first;
+  TestCompletionCallback nested;
+  std::unique_ptr<ProxyResolver::Request> request;
+  int nested_result = OK;
+  ASSERT_EQ(ERR_IO_PENDING, instance.GetProxyForURL(
+                                GURL("http://running"),
+                                NetworkAnonymizationKey(), &running_results,
+                                first.callback(), nullptr, NetLogWithSource()));
+  base::ScopedClosureRunner on_destroy(base::BindLambdaForTesting([&] {
+    nested_result = instance.GetProxyForURL(
+        GURL("http://nested"), NetworkAnonymizationKey(), &nested_results,
+        nested.callback(), &request, NetLogWithSource());
+  }));
+  ASSERT_EQ(
+      ERR_IO_PENDING,
+      instance.GetProxyForURL(
+          GURL("http://queued"), NetworkAnonymizationKey(), &queued_results,
+          base::BindOnce([](base::ScopedClosureRunner, int) { ADD_FAILURE(); },
+                         std::move(on_destroy)),
+          nullptr, NetLogWithSource()));
+  ClearResolver();
+  EXPECT_EQ(ERR_CONTEXT_SHUT_DOWN, nested_result);
+  EXPECT_FALSE(request);
+  base::RunLoop().RunUntilIdle();
+  EXPECT_FALSE(first.have_result());
+  EXPECT_FALSE(nested.have_result());
+}
+
 // Make sure the NetworkAnonymizationKey makes it to the resolver.
 TEST_F(MultiThreadedProxyResolverTest,
        SingleThread_WithNetworkAnonymizationKey) {
@@ -771,6 +850,104 @@ class FailingProxyResolverFactory : public ProxyResolverFactory {
     return ERR_PAC_SCRIPT_FAILED;
   }
 };
+
+// First worker succeeds, second fails, and later workers succeed. The barrier
+// is posted from the worker after CreateResolverJob has posted its completion
+// to the origin sequence, so the test observes the failure deterministically.
+class FailSecondWorkerFactory : public ProxyResolverFactory {
+ public:
+  FailSecondWorkerFactory(scoped_refptr<base::SingleThreadTaskRunner> origin,
+                          base::OnceClosure failure_processed)
+      : ProxyResolverFactory(false),
+        origin_(std::move(origin)),
+        failure_processed_(std::move(failure_processed)) {}
+
+  int CreateProxyResolver(const scoped_refptr<PacFileData>& script_data,
+                          std::unique_ptr<ProxyResolver>* result,
+                          CompletionOnceCallback callback,
+                          std::unique_ptr<Request>* request) override {
+    base::AutoLock lock(lock_);
+    if (++create_count_ == 2) {
+      base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE, base::BindOnce(
+                         [](scoped_refptr<base::SingleThreadTaskRunner> origin,
+                            base::OnceClosure done) {
+                           origin->PostTask(FROM_HERE, std::move(done));
+                         },
+                         origin_, std::move(failure_processed_)));
+      return ERR_PAC_SCRIPT_FAILED;
+    }
+    auto resolver = std::make_unique<BlockableProxyResolver>();
+    if (create_count_ == 1) {
+      first_ = resolver.get();
+    }
+    *result = std::move(resolver);
+    return OK;
+  }
+
+  BlockableProxyResolver* first() {
+    base::AutoLock lock(lock_);
+    return first_;
+  }
+
+ private:
+  base::Lock lock_;
+  int create_count_ = 0;
+  raw_ptr<BlockableProxyResolver, DanglingUntriaged> first_ = nullptr;
+  scoped_refptr<base::SingleThreadTaskRunner> origin_;
+  base::OnceClosure failure_processed_;
+};
+
+TEST_F(MultiThreadedProxyResolverTest,
+       FailedAdditionalWorkerLeavesQueueUsable) {
+  base::RunLoop failed_worker_processed;
+  auto underlying = std::make_unique<FailSecondWorkerFactory>(
+      base::SingleThreadTaskRunner::GetCurrentDefault(),
+      failed_worker_processed.QuitClosure());
+  auto* underlying_ptr = underlying.get();
+  SingleShotMultiThreadedProxyResolverFactory factory(2, std::move(underlying));
+  TestCompletionCallback ready;
+  std::unique_ptr<ProxyResolverFactory::Request> create_request;
+  std::unique_ptr<ProxyResolver> resolver;
+  ASSERT_EQ(ERR_IO_PENDING, factory.CreateProxyResolver(
+                                PacFileData::FromUTF8("pac script"), &resolver,
+                                ready.callback(), &create_request));
+  ASSERT_THAT(ready.WaitForResult(), IsOk());
+  ASSERT_TRUE(resolver);
+  ASSERT_TRUE(underlying_ptr->first());
+  underlying_ptr->first()->Block();
+
+  std::array<TestCompletionCallback, 4> callbacks;
+  std::array<ProxyInfo, 4> results;
+  std::array<std::unique_ptr<ProxyResolver::Request>, 4> requests;
+  auto start = [&](size_t i) {
+    return resolver->GetProxyForURL(
+        GURL(base::StringPrintf("http://request%zu", i)),
+        NetworkAnonymizationKey(), &results[i], callbacks[i].callback(),
+        &requests[i], NetLogWithSource());
+  };
+  EXPECT_EQ(ERR_IO_PENDING, start(0));
+  underlying_ptr->first()->WaitUntilBlocked();
+  base::ScopedClosureRunner unblock(
+      base::BindOnce(&BlockableProxyResolver::Unblock,
+                     base::Unretained(underlying_ptr->first())));
+  EXPECT_EQ(ERR_IO_PENDING, start(1));
+  failed_worker_processed.Run();
+  EXPECT_FALSE(callbacks[1].have_result());
+
+  // Demand after a failed worker can provision a replacement; the older
+  // request must still be dispatched first, and a cancelled queued job skipped.
+  EXPECT_EQ(ERR_IO_PENDING, start(2));
+  EXPECT_EQ(ERR_IO_PENDING, start(3));
+  requests[3].reset();
+  EXPECT_EQ(0, callbacks[1].WaitForResult());
+  EXPECT_EQ(1, callbacks[2].WaitForResult());
+  EXPECT_FALSE(callbacks[3].have_result());
+  unblock.RunAndReset();
+  EXPECT_EQ(0, callbacks[0].WaitForResult());
+  EXPECT_EQ("PROXY request1:80", results[1].ToDebugString());
+  EXPECT_EQ("PROXY request2:80", results[2].ToDebugString());
+}
 
 // Test that an error when creating the synchronous resolver causes the
 // MultiThreadedProxyResolverFactory create request to fail with that error.

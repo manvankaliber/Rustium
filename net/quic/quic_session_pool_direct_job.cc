@@ -21,6 +21,7 @@
 #include "net/quic/address_utils.h"
 #include "net/quic/quic_crypto_client_config_handle.h"
 #include "net/quic/quic_http_stream.h"
+#include "net/quic/quic_pool_state.rs.h"
 #include "net/quic/quic_session_pool.h"
 #include "net/spdy/multiplexed_session_creation_initiator.h"
 #include "net/ssl/ssl_config_service.h"
@@ -53,6 +54,7 @@ QuicSessionPool::DirectJob::DirectJob(
           NetLogWithSource::Make(
               net_log.net_log(),
               NetLogSourceType::QUIC_SESSION_POOL_DIRECT_JOB)),
+      job_state_(quic_pool_state::new_job(STATE_RESOLVE_HOST)),
       quic_version_(std::move(quic_version)),
       host_resolver_(host_resolver),
       use_dns_aliases_(use_dns_aliases),
@@ -138,8 +140,7 @@ int QuicSessionPool::DirectJob::DoLoop(int rv) {
   TRACE_EVENT0(NetTracingCategory(), "QuicSessionPool::DirectJob::DoLoop");
 
   do {
-    IoState state = io_state_;
-    io_state_ = STATE_NONE;
+    const auto state = static_cast<IoState>(job_state_->take_job_phase());
     switch (state) {
       case STATE_RESOLVE_HOST:
         CHECK_EQ(OK, rv);
@@ -152,16 +153,17 @@ int QuicSessionPool::DirectJob::DoLoop(int rv) {
         rv = DoAttemptSession();
         break;
       default:
-        NOTREACHED() << "io_state_: " << io_state_;
+        NOTREACHED() << "io_state_: "
+                     << static_cast<int>(job_state_->job_phase());
     }
-  } while (io_state_ != STATE_NONE && rv != ERR_IO_PENDING);
+  } while (job_state_->continue_job(rv));
   return rv;
 }
 
 int QuicSessionPool::DirectJob::DoResolveHost() {
   dns_resolution_start_time_ = base::TimeTicks::Now();
 
-  io_state_ = STATE_RESOLVE_HOST_COMPLETE;
+  job_state_->set_job_phase(STATE_RESOLVE_HOST_COMPLETE);
 
   HostResolver::ResolveHostParameters parameters;
   parameters.initial_priority = priority_;
@@ -210,7 +212,7 @@ int QuicSessionPool::DirectJob::DoResolveHostComplete(int rv) {
       return OK;
     }
   }
-  io_state_ = STATE_ATTEMPT_SESSION;
+  job_state_->set_job_phase(STATE_ATTEMPT_SESSION);
   return OK;
 }
 
@@ -258,7 +260,7 @@ int QuicSessionPool::DirectJob::DoAttemptSession() {
 
 void QuicSessionPool::DirectJob::OnResolveHostComplete(int rv) {
   DCHECK(!host_resolution_finished_);
-  io_state_ = STATE_RESOLVE_HOST_COMPLETE;
+  job_state_->set_job_phase(STATE_RESOLVE_HOST_COMPLETE);
   rv = DoLoop(rv);
 
   for (QuicSessionRequest* request : requests()) {

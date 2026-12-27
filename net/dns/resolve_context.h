@@ -28,8 +28,13 @@
 #include "net/dns/dns_http_attempt.h"
 #include "net/dns/dns_transaction.h"
 #include "net/dns/public/secure_dns_mode.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace dns_server_state {
+struct Health;
+}
 
 class ClassicDnsServerIterator;
 class DnsSession;
@@ -241,13 +246,8 @@ class NET_EXPORT_PRIVATE ResolveContext : public base::CheckedObserver {
     return doh_autoupgrade_success_metric_timer_.IsRunning();
   }
 
-  int platform_last_failure_count_for_testing() const {
-    return platform_server_stats_.last_failure_count;
-  }
-
-  bool platform_current_connection_success_for_testing() const {
-    return platform_server_stats_.current_connection_success;
-  }
+  int platform_last_failure_count_for_testing() const;
+  bool platform_current_connection_success_for_testing() const;
 
   // Network to perform the DNS lookups for. When equal to
   // handles::kInvalidNetworkHandle the decision of which one to target is left
@@ -282,21 +282,7 @@ class NET_EXPORT_PRIVATE ResolveContext : public base::CheckedObserver {
 
     ~ServerStats();
 
-    // Count of consecutive failures after last success.
-    int last_failure_count = 0;
-
-    // True if any success has ever been recorded for this server for the
-    // current connection.
-    bool current_connection_success = false;
-
-    // Last time when server returned failure or exceeded fallback period. Reset
-    // each time that a server returned success.
-    base::TimeTicks last_failure;
-    // Last time when server returned success.
-    base::TimeTicks last_success;
-    // Whether the server has ever returned failure. Used for per-provider
-    // health metrics.
-    bool has_failed_previously = false;
+    rust::Box<dns_server_state::Health> health;
 
     // A histogram of observed RTT .
     std::unique_ptr<base::SampleVector> rtt_histogram;

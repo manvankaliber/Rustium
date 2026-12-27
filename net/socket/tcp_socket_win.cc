@@ -10,20 +10,18 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <utility>
 
 #include "base/check_op.h"
+#include "base/containers/span_rust.h"
 #include "base/feature_list.h"
 #include "base/files/file_util.h"
-#include "base/functional/bind.h"
-#include "base/functional/callback_helpers.h"
 #include "base/logging.h"
 #include "base/memory/raw_ptr.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/notimplemented.h"
-#include "base/strings/strcat.h"
 #include "base/strings/string_util.h"
+#include "base/time/time.h"
 #include "base/win/access_token.h"
 #include "base/win/windows_version.h"
 #include "net/base/address_list.h"
@@ -43,9 +41,11 @@
 #include "net/log/net_log_source_type.h"
 #include "net/log/net_log_values.h"
 #include "net/socket/socket_descriptor.h"
+#include "net/socket/socket_io.rs.h"
 #include "net/socket/socket_net_log_params.h"
 #include "net/socket/socket_options.h"
 #include "net/socket/socket_tag.h"
+#include "net/socket/socket_windows.rs.h"
 #include "net/socket/tcp_socket_io_completion_port_win.h"
 #include "net/socket/tcp_socket_win.h"
 
@@ -139,15 +139,7 @@ bool UseTcpPortRandomization() {
                  features::kTcpPortRandomizationWinVersionMinimum.Get());
 }
 
-// [crbug.com/40744069] This function and the two below are used to track
-// metrics on port reuse so that when SO_RANDOMIZE_PORT is enabled on windows
-// we will know if the distribution skews in a way likely to cause errors.
-std::map<std::string, base::Time>& GetLocalEndPointToLastSocketCloseTimeMap() {
-  static base::NoDestructor<std::map<std::string, base::Time>> map;
-  return *map;
-}
-
-// See comment on GetLocalEndPointToLastSocketCloseTimeMap.
+// Record successful and failed port reuse intervals for SO_RANDOMIZE_PORT.
 void RecordSocketConnectForReuseMetrics(TCPSocketWin* socket, bool success) {
   if (!base::FeatureList::IsEnabled(features::kTcpPortReuseMetricsWin)) {
     return;
@@ -158,26 +150,13 @@ void RecordSocketConnectForReuseMetrics(TCPSocketWin* socket, bool success) {
       local_address.port() == 0) {
     return;
   }
-  base::Time last_closed_after_successful_open;
-  if (success) {
-    // If the port was successfully opened, then we should clear the last closed
-    // time and wait for it to be closed again.
-    const auto node = GetLocalEndPointToLastSocketCloseTimeMap().extract(
-        local_address.ToString());
-    if (!node) {
-      return;
-    }
-    last_closed_after_successful_open = node.mapped();
-  } else {
-    // If the port was not successfully opened, then we should just read the
-    // last closed time without clearing it so we can measure from last success.
-    const auto it = GetLocalEndPointToLastSocketCloseTimeMap().find(
-        local_address.ToString());
-    if (it == GetLocalEndPointToLastSocketCloseTimeMap().end()) {
-      return;
-    }
-    last_closed_after_successful_open = it->second;
+  const auto closed =
+      socket_windows::take_close(local_address.ToString(), success);
+  if (!closed.present) {
+    return;
   }
+  const base::Time last_closed_after_successful_open =
+      base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(closed.micros));
   std::string ip_address_type = "Other";
   if (local_address.address().IsLoopback()) {
     ip_address_type = "Loopback";
@@ -191,7 +170,6 @@ void RecordSocketConnectForReuseMetrics(TCPSocketWin* socket, bool success) {
       base::Time::Now() - last_closed_after_successful_open);
 }
 
-// See comment on GetLocalEndPointToLastSocketCloseTimeMap.
 void RecordSocketCloseForReuseMetrics(TCPSocketWin* socket) {
   if (!base::FeatureList::IsEnabled(features::kTcpPortReuseMetricsWin)) {
     return;
@@ -202,10 +180,9 @@ void RecordSocketCloseForReuseMetrics(TCPSocketWin* socket) {
       local_address.port() == 0) {
     return;
   }
-  // If the map already contains an entry for `local_address` then the last open
-  // was unsuccessful and we should reuse the last close time instead.
-  GetLocalEndPointToLastSocketCloseTimeMap().try_emplace(
-      local_address.ToString(), base::Time::Now());
+  socket_windows::record_close(
+      local_address.ToString(),
+      base::Time::Now().ToDeltaSinceWindowsEpoch().InMicroseconds());
 }
 
 }  // namespace
@@ -213,31 +190,9 @@ void RecordSocketCloseForReuseMetrics(TCPSocketWin* socket) {
 std::string NonPubliclyRoutableConnectResultHistogramNameWin(
     const IPAddress& address,
     std::optional<bool> is_app_container) {
-  // The remaining classification methods do not unwrap IPv4-mapped IPv6
-  // addresses.
-  IPAddress ip = address.IsIPv4MappedIPv6()
-                     ? ConvertIPv4MappedIPv6ToIPv4(address)
-                     : address;
-
-  std::string_view address_class = "Other";
-  if (ip.IsLoopback()) {
-    address_class = "Loopback";
-  } else if (ip.IsLinkLocal()) {
-    address_class = "LinkLocal";
-  } else if (ip.IsUniqueLocalIPv6() ||
-             (ip.IsIPv4() &&
-              (IPAddressMatchesPrefix(ip, IPAddress(10, 0, 0, 0), 8) ||
-               IPAddressMatchesPrefix(ip, IPAddress(172, 16, 0, 0), 12) ||
-               IPAddressMatchesPrefix(ip, IPAddress(192, 168, 0, 0), 16)))) {
-    address_class = "Private";
-  }
-
-  std::string_view sandbox_state =
-      !is_app_container.has_value()
-          ? "Unknown"
-          : (*is_app_container ? "AppContainer" : "NotAppContainer");
-  return base::StrCat({"Net.TCPSocket.ConnectResult.NonPubliclyRoutable.",
-                       address_class, ".", sandbox_state, ".Win"});
+  return std::string(socket_windows::connect_histogram(
+      base::SpanToRustSlice(address.bytes().span()),
+      is_app_container.has_value(), is_app_container.value_or(false)));
 }
 
 //-----------------------------------------------------------------------------
@@ -277,7 +232,13 @@ class NET_EXPORT TCPSocketDefaultWin : public TCPSocketWin {
  private:
   class CoreImpl;
 
-  void RetryRead(int rv);
+  int StartRead(IOBuffer* buffer,
+                int length,
+                CompletionOnceCallback callback,
+                bool notify);
+  int TryReceive(IOBuffer* buffer, int length);
+  int LogWriteResult(IOBuffer* buffer, int length, DWORD transferred);
+  rust::Box<socket_io::Descriptor> descriptor_ = socket_io::new_descriptor();
   void DidCompleteWrite();
   void DidSignalRead();
 
@@ -285,11 +246,6 @@ class NET_EXPORT TCPSocketDefaultWin : public TCPSocketWin {
 
   // External callback; called when read is complete.
   CompletionOnceCallback read_callback_;
-
-  // Non-null if a ReadIfReady() is to be completed asynchronously. This is an
-  // external callback if user used ReadIfReady() instead of Read(), but a
-  // wrapped callback on top of RetryRead() if Read() is used.
-  CompletionOnceCallback read_if_ready_callback_;
 
   // External callback; called when write is complete.
   CompletionOnceCallback write_callback_;
@@ -326,8 +282,6 @@ class TCPSocketDefaultWin::CoreImpl : public TCPSocketWin::Core {
   // The buffers used in Read() and Write().
   scoped_refptr<IOBuffer> read_iobuffer_;
   scoped_refptr<IOBuffer> write_iobuffer_;
-  int read_buffer_length_ = 0;
-  int write_buffer_length_ = 0;
 
   bool non_blocking_reads_initialized_ = false;
 
@@ -677,121 +631,106 @@ int TCPSocketWin::Connect(const IPEndPoint& address,
 }
 
 bool TCPSocketWin::IsConnected() const {
-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-
-  if (socket_ == INVALID_SOCKET || connect_callback_) {
-    // Outstanding connect attempt pending.
-    return false;
-  }
-
-  if (HasPendingRead()) {
-    return true;
-  }
-
-  char c;
-  int rv = recv(socket_, &c, 1, MSG_PEEK);
-  if (rv == 0) {
-    // Connection gracefully closed.
-    return false;
-  }
-  int os_error = WSAGetLastError();
-  if (rv == SOCKET_ERROR && os_error != WSAEWOULDBLOCK) {
-    // Connection dropped/terminated due to error.
-    return false;
-  }
-
-  // One byte available or would block waiting for one byte.
-  return true;
+  return CheckConnected(false);
 }
 
 bool TCPSocketWin::IsConnectedAndIdle() const {
-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+  return CheckConnected(true);
+}
 
+bool TCPSocketWin::CheckConnected(bool idle) const {
+  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
   if (socket_ == INVALID_SOCKET || connect_callback_) {
-    // Outstanding connect attempt pending.
     return false;
   }
-
+  // An outstanding read already waits for data. Peeking can interfere with it.
   if (HasPendingRead()) {
     return true;
   }
-
   char c;
-  int rv = recv(socket_, &c, 1, MSG_PEEK);
-  if (rv >= 0) {
-    // Connection gracefully closed or one byte available to read without
-    // blocking.
-    return false;
-  }
-  int os_error = WSAGetLastError();
-  if (os_error != WSAEWOULDBLOCK) {
-    // Connection dropped/terminated due to error.
-    return false;
-  }
-
-  // No data available; blocking required.
-  return true;
+  const int result = recv(socket_, &c, 1, MSG_PEEK);
+  return socket_io::connected_after_peek(
+      idle, result,
+      result == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
 }
 
 int TCPSocketDefaultWin::Read(IOBuffer* buf,
                               int buf_len,
                               CompletionOnceCallback callback) {
-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-  CoreImpl& core = GetCoreImpl();
-  DCHECK(!core.read_iobuffer_.get());
-  // base::Unretained() is safe because RetryRead() won't be called when |this|
-  // is gone.
-  int rv = ReadIfReady(
-      buf, buf_len,
-      base::BindOnce(&TCPSocketDefaultWin::RetryRead, base::Unretained(this)));
-  if (rv != ERR_IO_PENDING)
-    return rv;
-  read_callback_ = std::move(callback);
-  core.read_iobuffer_ = buf;
-  core.read_buffer_length_ = buf_len;
-  return ERR_IO_PENDING;
+  return StartRead(buf, buf_len, std::move(callback), false);
 }
 
 int TCPSocketDefaultWin::ReadIfReady(IOBuffer* buf,
                                      int buf_len,
                                      CompletionOnceCallback callback) {
+  return StartRead(buf, buf_len, std::move(callback), true);
+}
+
+int TCPSocketDefaultWin::StartRead(IOBuffer* buffer,
+                                   int length,
+                                   CompletionOnceCallback callback,
+                                   bool notify) {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
   DCHECK_NE(socket_, INVALID_SOCKET);
-  DCHECK(read_if_ready_callback_.is_null());
-
+  DCHECK(read_callback_.is_null());
   CoreImpl& core = GetCoreImpl();
+  DCHECK(!core.read_iobuffer_);
   if (!core.non_blocking_reads_initialized_) {
     WSAEventSelect(socket_, core.read_event_, FD_READ | FD_CLOSE);
     core.non_blocking_reads_initialized_ = true;
   }
-  int rv = recv(socket_, buf->data(), buf_len, 0);
-  int os_error = WSAGetLastError();
-  if (rv == SOCKET_ERROR) {
-    if (os_error != WSAEWOULDBLOCK) {
-      int net_error = MapSystemError(os_error);
-      NetLogSocketError(net_log_, NetLogEventType::SOCKET_READ_ERROR, net_error,
-                        os_error);
-      return net_error;
+  const int rv = TryReceive(buffer, length);
+  if (rv == ERR_IO_PENDING) {
+    descriptor_->watch_read(length, notify);
+    if (!notify) {
+      core.read_iobuffer_ = buffer;
     }
-  } else {
-    net_log_.AddByteTransferEvent(NetLogEventType::SOCKET_BYTES_RECEIVED, rv,
-                                  buf->data());
-    activity_monitor::IncrementBytesReceived(rv);
-    return rv;
+    read_callback_ = std::move(callback);
+    core.WatchForRead();
   }
+  return rv;
+}
 
-  read_if_ready_callback_ = std::move(callback);
-  core.WatchForRead();
-  return ERR_IO_PENDING;
+int TCPSocketDefaultWin::TryReceive(IOBuffer* buffer, int length) {
+  const int rv = recv(socket_, buffer->data(), length, 0);
+  if (rv == SOCKET_ERROR) {
+    const int os_error = WSAGetLastError();
+    if (os_error == WSAEWOULDBLOCK) {
+      return ERR_IO_PENDING;
+    }
+    const int net_error = MapSystemError(os_error);
+    NetLogSocketError(net_log_, NetLogEventType::SOCKET_READ_ERROR, net_error,
+                      os_error);
+    return net_error;
+  }
+  net_log_.AddByteTransferEvent(NetLogEventType::SOCKET_BYTES_RECEIVED, rv,
+                                buffer->data());
+  activity_monitor::IncrementBytesReceived(rv);
+  return rv;
 }
 
 int TCPSocketDefaultWin::CancelReadIfReady() {
-  DCHECK(read_callback_.is_null());
-  DCHECK(!read_if_ready_callback_.is_null());
-
+  DCHECK(descriptor_->readable().work == socket_io::Work::Notify);
+  DCHECK(read_callback_);
   GetCoreImpl().StopWatchingForRead();
-  read_if_ready_callback_.Reset();
+  descriptor_->finish(socket_io::Work::Notify, OK);
+  read_callback_.Reset();
   return net::OK;
+}
+
+int TCPSocketDefaultWin::LogWriteResult(IOBuffer* buffer,
+                                        int length,
+                                        DWORD transferred) {
+  const int result =
+      socket_windows::write_result(length, static_cast<int>(transferred));
+  if (result < 0) {
+    LOG(ERROR) << "Detected broken LSP: Asked to write " << length
+               << " bytes, but " << transferred << " bytes reported.";
+  } else {
+    net_log_.AddByteTransferEvent(NetLogEventType::SOCKET_BYTES_SENT, result,
+                                  buffer->data());
+  }
+  return result;
 }
 
 int TCPSocketDefaultWin::Write(
@@ -816,17 +755,7 @@ int TCPSocketDefaultWin::Write(
   int os_error = WSAGetLastError();
   if (rv == 0) {
     if (ResetEventIfSignaled(core.write_overlapped_.hEvent)) {
-      rv = static_cast<int>(num);
-      if (rv > buf_len || rv < 0) {
-        // It seems that some winsock interceptors report that more was written
-        // than was available. Treat this as an error.  http://crbug.com/27870
-        LOG(ERROR) << "Detected broken LSP: Asked to write " << buf_len
-                   << " bytes, but " << rv << " bytes reported.";
-        return ERR_WINSOCK_UNEXPECTED_WRITTEN_BYTES;
-      }
-      net_log_.AddByteTransferEvent(NetLogEventType::SOCKET_BYTES_SENT, rv,
-                                    buf->data());
-      return rv;
+      return LogWriteResult(buf, buf_len, num);
     }
   } else {
     if (os_error != WSA_IO_PENDING) {
@@ -838,7 +767,7 @@ int TCPSocketDefaultWin::Write(
   }
   write_callback_ = std::move(callback);
   core.write_iobuffer_ = buf;
-  core.write_buffer_length_ = buf_len;
+  descriptor_->watch_write(buf_len);
   core.WatchForWrite();
   return ERR_IO_PENDING;
 }
@@ -1201,24 +1130,6 @@ void TCPSocketWin::LogConnectEnd(int net_error) {
   });
 }
 
-void TCPSocketDefaultWin::RetryRead(int rv) {
-  CoreImpl& core = GetCoreImpl();
-  DCHECK(core.read_iobuffer_);
-
-  if (rv == OK) {
-    // base::Unretained() is safe because RetryRead() won't be called when
-    // |this| is gone.
-    rv = ReadIfReady(core.read_iobuffer_.get(), core.read_buffer_length_,
-                     base::BindOnce(&TCPSocketDefaultWin::RetryRead,
-                                    base::Unretained(this)));
-    if (rv == ERR_IO_PENDING)
-      return;
-  }
-  core.read_iobuffer_ = nullptr;
-  core.read_buffer_length_ = 0;
-  std::move(read_callback_).Run(rv);
-}
-
 void TCPSocketWin::DidCompleteConnect() {
   DCHECK(connect_callback_);
   int result;
@@ -1261,20 +1172,10 @@ void TCPSocketDefaultWin::DidCompleteWrite() {
     NetLogSocketError(net_log_, NetLogEventType::SOCKET_WRITE_ERROR, rv,
                       os_error);
   } else {
-    rv = static_cast<int>(num_bytes);
-    if (rv > core.write_buffer_length_ || rv < 0) {
-      // It seems that some winsock interceptors report that more was written
-      // than was available. Treat this as an error.  http://crbug.com/27870
-      LOG(ERROR) << "Detected broken LSP: Asked to write "
-                 << core.write_buffer_length_ << " bytes, but " << rv
-                 << " bytes reported.";
-      rv = ERR_WINSOCK_UNEXPECTED_WRITTEN_BYTES;
-    } else {
-      net_log_.AddByteTransferEvent(NetLogEventType::SOCKET_BYTES_SENT,
-                                    num_bytes, core.write_iobuffer_->data());
-    }
+    rv = LogWriteResult(core.write_iobuffer_.get(),
+                        descriptor_->writable().length, num_bytes);
   }
-
+  descriptor_->finish(socket_io::Work::Write, rv);
   core.write_iobuffer_ = nullptr;
 
   DCHECK_NE(rv, ERR_IO_PENDING);
@@ -1282,42 +1183,31 @@ void TCPSocketDefaultWin::DidCompleteWrite() {
 }
 
 void TCPSocketDefaultWin::DidSignalRead() {
-  DCHECK(!read_if_ready_callback_.is_null());
-
+  DCHECK(read_callback_);
   CoreImpl& core = GetCoreImpl();
-  int os_error = 0;
-  WSANETWORKEVENTS network_events;
-  int rv = WSAEnumNetworkEvents(socket_, core.read_event_, &network_events);
-  os_error = WSAGetLastError();
-
+  WSANETWORKEVENTS events;
+  const auto op = descriptor_->readable();
+  int rv = WSAEnumNetworkEvents(socket_, core.read_event_, &events);
   if (rv == SOCKET_ERROR) {
-    rv = MapSystemError(os_error);
-  } else if (network_events.lNetworkEvents) {
-    DCHECK_EQ(network_events.lNetworkEvents & ~(FD_READ | FD_CLOSE), 0);
-    // If network_events.lNetworkEvents is FD_CLOSE and
-    // network_events.iErrorCode[FD_CLOSE_BIT] is 0, it is a graceful
-    // connection closure. It is tempting to directly set rv to 0 in
-    // this case, but the MSDN pages for WSAEventSelect and
-    // WSAAsyncSelect recommend we still call RetryRead():
-    //   FD_CLOSE should only be posted after all data is read from a
-    //   socket, but an application should check for remaining data upon
-    //   receipt of FD_CLOSE to avoid any possibility of losing data.
-    //
-    // If network_events.iErrorCode[FD_READ_BIT] or
-    // network_events.iErrorCode[FD_CLOSE_BIT] is nonzero, still call
-    // RetryRead() because recv() reports a more accurate error code
-    // (WSAECONNRESET vs. WSAECONNABORTED) when the connection was
-    // reset.
-    rv = OK;
+    rv = MapSystemError(WSAGetLastError());
+  } else if (!events.lNetworkEvents) {
+    // A preceding synchronous recv can drain the socket without clearing
+    // the event. Keep the pending read alive until a real notification.
+    rv = ERR_IO_PENDING;
   } else {
-    // This may happen because Read() may succeed synchronously and
-    // consume all the received data without resetting the event object.
+    DCHECK_EQ(events.lNetworkEvents & ~(FD_READ | FD_CLOSE), 0);
+    // Always drain buffered data on FD_CLOSE. recv() also has the accurate
+    // connection reset error when the event itself reports an abort.
+    rv = op.work == socket_io::Work::Read
+             ? TryReceive(core.read_iobuffer_.get(), op.length)
+             : OK;
+  }
+  if (!descriptor_->finish(op.work, rv)) {
     core.WatchForRead();
     return;
   }
-
-  DCHECK_NE(rv, ERR_IO_PENDING);
-  std::move(read_if_ready_callback_).Run(rv);
+  core.read_iobuffer_ = nullptr;
+  std::move(read_callback_).Run(rv);
 }
 
 bool TCPSocketWin::GetEstimatedRoundTripTime(base::TimeDelta* out_rtt) const {
@@ -1364,13 +1254,12 @@ scoped_refptr<TCPSocketWin::Core> TCPSocketDefaultWin::CreateCore() {
 }
 
 bool TCPSocketDefaultWin::HasPendingRead() const {
-  CHECK(!read_callback_ || read_if_ready_callback_);
-  return !read_if_ready_callback_.is_null();
+  return descriptor_->readable().work != socket_io::Work::Ignore;
 }
 
 void TCPSocketDefaultWin::OnClosed() {
+  descriptor_->reset();
   read_callback_.Reset();
-  read_if_ready_callback_.Reset();
   write_callback_.Reset();
 }
 

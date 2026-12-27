@@ -25,6 +25,7 @@
 #include "net/dns/address_sorter.h"
 #include "net/dns/dns_client.h"
 #include "net/dns/dns_names_util.h"
+#include "net/dns/dns_network_task.rs.h"
 #include "net/dns/dns_response.h"
 #include "net/dns/dns_transaction.h"
 #include "net/dns/dns_util.h"
@@ -295,6 +296,7 @@ HostResolverDnsTask::HostResolverDnsTask(
       target_network_(target_network),
       delegate_(delegate),
       net_log_(job_net_log),
+      schedule_(dns_task_schedule::new_schedule()),
       tick_clock_(tick_clock),
       task_start_time_(tick_clock_->NowTicks()),
       fallback_available_(fallback_available),
@@ -317,15 +319,15 @@ HostResolverDnsTask::~HostResolverDnsTask() = default;
 void HostResolverDnsTask::StartNextTransaction() {
   DCHECK_GE(num_additional_transactions_needed(), 1);
 
-  if (!any_transaction_started_) {
+  if (!schedule_->started()) {
     net_log_.BeginEvent(NetLogEventType::HOST_RESOLVER_DNS_TASK,
                         [&] { return NetLogDnsTaskCreationParams(); });
   }
-  any_transaction_started_ = true;
 
-  std::unique_ptr<TransactionInfo> transaction_info =
-      std::move(transactions_needed_.front());
-  transactions_needed_.pop_front();
+  const auto next = schedule_->take_next();
+  auto transaction_info = std::make_unique<TransactionInfo>(
+      static_cast<DnsQueryType>(next.query),
+      static_cast<TransactionErrorBehavior>(next.behavior));
 
   DCHECK(IsAddressType(transaction_info->type) || secure() ||
          client_->CanQueryAdditionalTypesViaInsecureDns(ech_mode_));
@@ -339,7 +341,16 @@ void HostResolverDnsTask::StartNextTransaction() {
   CreateAndStartTransaction(std::move(transaction_info));
 }
 
+int HostResolverDnsTask::num_additional_transactions_needed() const {
+  return base::checked_cast<int>(schedule_->queued_count());
+}
+
+int HostResolverDnsTask::num_transactions_in_progress() const {
+  return base::checked_cast<int>(schedule_->active_count());
+}
+
 void HostResolverDnsTask::CancelInProgressTransactionsForTest() {
+  schedule_->clear(/*preserve_queue=*/true);
   transactions_in_progress_.clear();
 }
 
@@ -348,9 +359,10 @@ base::DictValue HostResolverDnsTask::NetLogDnsTaskCreationParams() {
   dict.Set("secure", secure());
 
   base::ListValue transactions_needed_value;
-  for (const std::unique_ptr<TransactionInfo>& info : transactions_needed_) {
+  for (uint8_t query : schedule_->queued()) {
     base::DictValue transaction_dict;
-    transaction_dict.Set("dns_query_type", kDnsQueryTypes.at(info->type));
+    transaction_dict.Set("dns_query_type",
+                         kDnsQueryTypes.at(static_cast<DnsQueryType>(query)));
     transactions_needed_value.Append(std::move(transaction_dict));
   }
   dict.Set("transactions_needed", std::move(transactions_needed_value));
@@ -372,11 +384,12 @@ base::DictValue HostResolverDnsTask::NetLogDnsTaskTimeoutParams() {
     dict.Set("started_transactions", std::move(list));
   }
 
-  if (!transactions_needed_.empty()) {
+  if (schedule_->queued_count() != 0) {
     base::ListValue list;
-    for (const std::unique_ptr<TransactionInfo>& info : transactions_needed_) {
+    for (uint8_t query : schedule_->queued()) {
       base::DictValue transaction_dict;
-      transaction_dict.Set("dns_query_type", kDnsQueryTypes.at(info->type));
+      transaction_dict.Set("dns_query_type",
+                           kDnsQueryTypes.at(static_cast<DnsQueryType>(query)));
       list.Append(std::move(transaction_dict));
     }
     dict.Set("queued_transactions", std::move(list));
@@ -410,52 +423,29 @@ DnsQueryTypeSet HostResolverDnsTask::MaybeDisableAdditionalQueries(
 }
 
 void HostResolverDnsTask::PushTransactionsNeeded(DnsQueryTypeSet query_types) {
-  DCHECK(transactions_needed_.empty());
-
-  if (query_types.Has(DnsQueryType::HTTPS) && https_svcb_required_) {
-    query_types.Remove(DnsQueryType::HTTPS);
-    transactions_needed_.push_back(std::make_unique<TransactionInfo>(
-        DnsQueryType::HTTPS, TransactionErrorBehavior::kFatalOrEmpty));
-  }
-
-  auto add_transaction = [&](DnsQueryType query) {
-    if (query == DnsQueryType::HTTPS) {
-      // Ignore errors for these types. In most cases treating them normally
-      // would only result in fallback to resolution without querying the
-      // type. Instead, synthesize empty results.
-      transactions_needed_.push_back(std::make_unique<TransactionInfo>(
-          query, TransactionErrorBehavior::kSynthesizeEmpty));
-    } else if (IsAddressType(query) &&
-               base::FeatureList::IsEnabled(
-                   features::kDnsTaskAllowPartialAddressResults)) {
-      transactions_needed_.push_back(std::make_unique<TransactionInfo>(
-          query, TransactionErrorBehavior::kIgnoreIfOtherTransactionResolves));
-    } else {
-      transactions_needed_.push_back(std::make_unique<TransactionInfo>(query));
-    }
-  };
-
-  if (query_types.Has(DnsQueryType::HTTPS) &&
-      (base::FeatureList::IsEnabled(kPrioritizeHttpsResourceRecord) ||
-       base::FeatureList::IsEnabled(features::kHappyEyeballsV3))) {
-    query_types.Remove(DnsQueryType::HTTPS);
-    add_transaction(DnsQueryType::HTTPS);
-  }
-
-  // Give AAAA/A queries a head start by pushing them to the queue first.
-  constexpr DnsQueryType kHighPriorityQueries[] = {DnsQueryType::AAAA,
-                                                   DnsQueryType::A};
-  for (DnsQueryType high_priority_query : kHighPriorityQueries) {
-    if (!query_types.Has(high_priority_query)) {
-      continue;
-    }
-    query_types.Remove(high_priority_query);
-    add_transaction(high_priority_query);
-  }
-
-  for (DnsQueryType remaining_query : query_types) {
-    add_transaction(remaining_query);
-  }
+  using dns_task_schedule::ErrorBehavior;
+  static_assert(
+      static_cast<ErrorBehavior>(TransactionErrorBehavior::kFailTask) ==
+      ErrorBehavior::Fail);
+  static_assert(
+      static_cast<ErrorBehavior>(
+          TransactionErrorBehavior::kIgnoreIfOtherTransactionResolves) ==
+      ErrorBehavior::AllowPartial);
+  static_assert(
+      static_cast<ErrorBehavior>(TransactionErrorBehavior::kSynthesizeEmpty) ==
+      ErrorBehavior::SynthesizeEmpty);
+  static_assert(
+      static_cast<ErrorBehavior>(TransactionErrorBehavior::kFatalOrEmpty) ==
+      ErrorBehavior::FatalOrEmpty);
+  static_assert(static_cast<uint8_t>(DnsQueryType::A) == 1);
+  static_assert(static_cast<uint8_t>(DnsQueryType::AAAA) == 2);
+  static_assert(static_cast<uint8_t>(DnsQueryType::HTTPS) == 7);
+  schedule_->populate(
+      query_types.ToEnumBitmask(), https_svcb_required_,
+      base::FeatureList::IsEnabled(kPrioritizeHttpsResourceRecord) ||
+          base::FeatureList::IsEnabled(features::kHappyEyeballsV3),
+      base::FeatureList::IsEnabled(
+          features::kDnsTaskAllowPartialAddressResults));
 }
 
 void HostResolverDnsTask::CreateAndStartTransaction(
@@ -483,6 +473,9 @@ void HostResolverDnsTask::CreateAndStartTransaction(
 
   base::WeakPtr<TransactionInfo> transaction_info_ptr =
       transaction_info->weak_ptr_factory.GetWeakPtr();
+  schedule_->activate(static_cast<uint8_t>(transaction_info->type),
+                      static_cast<dns_task_schedule::ErrorBehavior>(
+                          transaction_info->error_behavior));
   auto transaction_info_it =
       transactions_in_progress_.insert(std::move(transaction_info)).first;
 
@@ -524,7 +517,7 @@ void HostResolverDnsTask::OnTimeout() {
   // Clear in-progress and scheduled transactions so that
   // OnTransactionsFinished() doesn't call delegate's
   // OnIntermediateTransactionComplete().
-  transactions_needed_.clear();
+  schedule_->clear(/*preserve_queue=*/false);
   transactions_in_progress_.clear();
 
   OnTransactionsFinished(/*single_transaction_results=*/std::nullopt);
@@ -551,6 +544,7 @@ void HostResolverDnsTask::OnDnsTransactionComplete(
   CHECK(transaction_info_it != transactions_in_progress_.end());
   std::unique_ptr<TransactionInfo> transaction_info =
       std::move(transactions_in_progress_.extract(transaction_info_it).value());
+  schedule_->deactivate(static_cast<uint8_t>(transaction_info->type));
 
   if (transaction_info->transaction) {
     std::optional<DohResolutionDetails> details =
@@ -833,6 +827,9 @@ void HostResolverDnsTask::SortTransactionAndHandleResults(
     // `transactions_in_progress_`.
     base::WeakPtr<TransactionInfo> transaction_info_ptr =
         transaction_info->weak_ptr_factory.GetWeakPtr();
+    schedule_->activate(static_cast<uint8_t>(transaction_info->type),
+                        static_cast<dns_task_schedule::ErrorBehavior>(
+                            transaction_info->error_behavior));
     auto insertion_result =
         transactions_in_progress_.insert(std::move(transaction_info));
     CHECK(insertion_result.second);
@@ -865,6 +862,7 @@ void HostResolverDnsTask::OnTransactionSorted(
   CHECK(transaction_info_it != transactions_in_progress_.end());
   std::unique_ptr<TransactionInfo> transaction_info =
       std::move(transactions_in_progress_.extract(transaction_info_it).value());
+  schedule_->deactivate(static_cast<uint8_t>(transaction_info->type));
 
   // Expect exactly one data result.
   auto data_result_it = std::ranges::find_if(
@@ -1002,7 +1000,7 @@ void HostResolverDnsTask::OnTransactionsFinished(
     return;
   }
 
-  if (!transactions_in_progress_.empty() || !transactions_needed_.empty()) {
+  if (schedule_->active_count() != 0 || schedule_->queued_count() != 0) {
     MaybeStartTimeoutTimer();
     delegate_->OnIntermediateTransactionsComplete(
         std::move(single_transaction_results));
@@ -1102,24 +1100,15 @@ void HostResolverDnsTask::OnSortComplete(base::TimeTicks sort_start_time,
 }
 
 bool HostResolverDnsTask::AnyPotentiallyFatalTransactionsRemain() {
-  auto is_fatal_or_empty_error =
-      [](const std::unique_ptr<TransactionInfo>& info) {
-        return info->error_behavior == TransactionErrorBehavior::kFatalOrEmpty;
-      };
-
-  return std::ranges::any_of(transactions_needed_, is_fatal_or_empty_error) ||
-         std::ranges::any_of(transactions_in_progress_,
-                             is_fatal_or_empty_error);
+  return schedule_->has_fatal();
 }
 
 void HostResolverDnsTask::CancelNonFatalTransactions() {
-  auto has_non_fatal_or_empty_error =
-      [](const std::unique_ptr<TransactionInfo>& info) {
-        return info->error_behavior != TransactionErrorBehavior::kFatalOrEmpty;
-      };
-
-  base::EraseIf(transactions_needed_, has_non_fatal_or_empty_error);
-  std::erase_if(transactions_in_progress_, has_non_fatal_or_empty_error);
+  const auto cancelled = schedule_->discard_nonfatal();
+  std::erase_if(transactions_in_progress_, [&](const auto& info) {
+    return std::find(cancelled.begin(), cancelled.end(),
+                     static_cast<uint8_t>(info->type)) != cancelled.end();
+  });
 }
 
 bool HostResolverDnsTask::HasSavedAddressResults() const {
@@ -1236,29 +1225,17 @@ void HostResolverDnsTask::OnSuccess(Results results) {
 
 bool HostResolverDnsTask::AnyOfTypeTransactionsRemain(
     std::initializer_list<DnsQueryType> types) const {
-  // Check running transactions.
-  if (std::ranges::find_first_of(
-          transactions_in_progress_, types,
-          /*pred=*/{},
-          /*proj1=*/[](const std::unique_ptr<TransactionInfo>& info) {
-            return info->type;
-          }) != transactions_in_progress_.end()) {
-    return true;
+  DnsQueryTypeSet queries;
+  for (DnsQueryType type : types) {
+    queries.Put(type);
   }
-
-  // Check queued transactions, in case it ever becomes possible to get here
-  // without the transactions being started first.
-  return std::ranges::find_first_of(
-             transactions_needed_, types, /*pred=*/{},
-             /*proj1=*/[](const std::unique_ptr<TransactionInfo>& info) {
-               return info->type;
-             }) != transactions_needed_.end();
+  return schedule_->has_types(queries.ToEnumBitmask());
 }
 
 void HostResolverDnsTask::MaybeStartTimeoutTimer() {
   // Should only be called if some transactions are still running or waiting
   // to run.
-  DCHECK(!transactions_in_progress_.empty() || !transactions_needed_.empty());
+  DCHECK(schedule_->active_count() != 0 || schedule_->queued_count() != 0);
 
   // Timer already running.
   if (timeout_timer_.IsRunning()) {
@@ -1287,37 +1264,15 @@ void HostResolverDnsTask::MaybeStartTimeoutTimer() {
       timeout_min = https_svcb_options_.insecure_extra_time_min;
     }
 
-    // Skip timeout if an HTTPS/SVCB response is required.
-    if (https_svcb_required_) {
-      timeout_max = base::TimeDelta();
-      extra_time_percent = 0;
-      timeout_min = base::TimeDelta();
-    }
   } else {
-    // Unhandled supplemental type.
     NOTREACHED();
   }
 
-  base::TimeDelta timeout;
-  if (extra_time_percent > 0) {
-    base::TimeDelta total_time_for_other_transactions =
-        tick_clock_->NowTicks() - task_start_time_;
-    timeout = total_time_for_other_transactions * extra_time_percent / 100;
-    // Use at least 1ms to ensure timeout doesn't occur immediately in tests.
-    timeout = std::max(timeout, base::Milliseconds(1));
-
-    if (!timeout_max.is_zero()) {
-      timeout = std::min(timeout, timeout_max);
-    }
-    if (!timeout_min.is_zero()) {
-      timeout = std::max(timeout, timeout_min);
-    }
-  } else {
-    // If no relative timeout, use a non-zero min/max as timeout. If both are
-    // non-zero, that's not very sensible, but arbitrarily take the higher
-    // timeout.
-    timeout = std::max(timeout_min, timeout_max);
-  }
+  const base::TimeDelta timeout =
+      base::Microseconds(dns_task_schedule::supplemental_timeout(
+          (tick_clock_->NowTicks() - task_start_time_).InMicroseconds(),
+          extra_time_percent, timeout_min.InMicroseconds(),
+          timeout_max.InMicroseconds(), https_svcb_required_));
 
   if (!timeout.is_zero()) {
     // Configure the timeout timer to run on the prioritized task runner

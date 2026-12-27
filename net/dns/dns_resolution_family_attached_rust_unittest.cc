@@ -60,8 +60,14 @@ class DnsResolutionFamilyRustPeer {
     request->job_key_=job.key();request->next_state_=Endpoint<Api>::State::kNone;
     request->delegate_=delegate;job.AddServiceEndpointRequest(request.get());return request;
   }
-  template<class Api>static int Priority(const Job<Api>& job){return job.priority_tracker_.highest_priority();}
-  template<class Api>static size_t Count(const Job<Api>& job){return job.priority_tracker_.total_count();}
+  template <class Api>
+  static int Priority(const Job<Api>& job) {
+    return job.priority();
+  }
+  template <class Api>
+  static size_t Count(const Job<Api>& job) {
+    return job.num_active_requests();
+  }
 };
 }
 

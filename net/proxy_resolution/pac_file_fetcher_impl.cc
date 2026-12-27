@@ -8,11 +8,13 @@
 #include <string_view>
 
 #include "base/compiler_specific.h"
+#include "base/containers/span_rust.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/logging.h"
 #include "base/memory/ptr_util.h"
 #include "base/metrics/histogram_macros.h"
+#include "base/notreached.h"
 #include "base/strings/string_util.h"
 #include "base/task/single_thread_task_runner.h"
 #include "net/base/data_url.h"
@@ -23,6 +25,7 @@
 #include "net/base/request_priority.h"
 #include "net/cert/cert_status_flags.h"
 #include "net/http/http_response_headers.h"
+#include "net/proxy_resolution/configured_proxy_rust.rs.h"
 #include "net/url_request/redirect_info.h"
 #include "net/url_request/url_request_context.h"
 
@@ -50,28 +53,6 @@ const int kDefaultMaxResponseBytes = 1048576;  // 1 megabyte
 // appears to match Microsoft Edge (based on testing).
 constexpr base::TimeDelta kDefaultMaxDuration = base::Seconds(30);
 
-// Returns true if |mime_type| is one of the known PAC mime type.
-constexpr bool IsPacMimeType(std::string_view mime_type) {
-  constexpr std::string_view kSupportedPacMimeTypes[] = {
-      "application/x-ns-proxy-autoconfig",
-      "application/x-javascript-config",
-  };
-  return std::ranges::any_of(kSupportedPacMimeTypes, [&](auto pac_mime_type) {
-    return base::EqualsCaseInsensitiveASCII(pac_mime_type, mime_type);
-  });
-}
-
-struct BomMapping {
-  std::string_view prefix;
-  const char* charset;
-};
-
-constexpr BomMapping kBomMappings[] = {
-    {"\xFE\xFF", "utf-16be"},
-    {"\xFF\xFE", "utf-16le"},
-    {"\xEF\xBB\xBF", "utf-8"},
-};
-
 // Converts |bytes| (which is encoded by |charset|) to UTF16, saving the resul
 // to |*utf16|.
 // If |charset| is empty, then we don't know what it was and guess.
@@ -79,14 +60,16 @@ void ConvertResponseToUTF16(const std::string& charset,
                             std::string_view bytes,
                             std::u16string* utf16) {
   if (charset.empty()) {
-    // Guess the charset by looking at the BOM.
-    for (const auto& bom : kBomMappings) {
-      if (bytes.starts_with(bom.prefix)) {
-        return ConvertResponseToUTF16(
-            bom.charset,
-            // Strip the BOM in the converted response.
-            bytes.substr(bom.prefix.size()), utf16);
-      }
+    switch (configured_proxy_rust::fetch_bom(
+        base::SpanToRustSlice(base::as_byte_span(bytes)))) {
+      case configured_proxy_rust::Bom::Utf16Be:
+        return ConvertResponseToUTF16("utf-16be", bytes.substr(2), utf16);
+      case configured_proxy_rust::Bom::Utf16Le:
+        return ConvertResponseToUTF16("utf-16le", bytes.substr(2), utf16);
+      case configured_proxy_rust::Bom::Utf8:
+        return ConvertResponseToUTF16("utf-8", bytes.substr(3), utf16);
+      case configured_proxy_rust::Bom::None:
+        break;
     }
 
     // Otherwise assume ISO-8859-1 if no charset was specified.
@@ -101,6 +84,11 @@ void ConvertResponseToUTF16(const std::string& charset,
 }
 
 }  // namespace
+
+struct PacFileFetcherImpl::FetchStateImpl {
+  rust::Box<configured_proxy_rust::FetchState> state =
+      configured_proxy_rust::new_fetch_state();
+};
 
 std::unique_ptr<PacFileFetcherImpl> PacFileFetcherImpl::Create(
     URLRequestContext* url_request_context) {
@@ -129,10 +117,9 @@ void PacFileFetcherImpl::OnResponseCompleted(URLRequest* request,
                                              int net_error) {
   DCHECK_EQ(request, cur_request_.get());
 
-  // Use |result_code_| as the request's error if we have already set it to
+  // Use the stored error as the request's error if we have already set it to
   // something specific.
-  if (result_code_ == OK && net_error != OK)
-    result_code_ = net_error;
+  fetch_state_->state->fetch_complete_network(net_error);
 
   FetchCompleted();
 }
@@ -205,12 +192,12 @@ int PacFileFetcherImpl::Fetch(
   bytes_read_so_far_.clear();
 
   // Post a task to timeout this request if it takes too long.
-  cur_request_id_ = ++next_id_;
+  const uint64_t request_id = fetch_state_->state->fetch_begin();
 
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
       FROM_HERE,
       base::BindOnce(&PacFileFetcherImpl::OnTimeout, weak_factory_.GetWeakPtr(),
-                     cur_request_id_),
+                     request_id),
       max_duration_);
 
   // Start the request.
@@ -232,7 +219,7 @@ void PacFileFetcherImpl::OnShutdown() {
   url_request_context_ = nullptr;
 
   if (cur_request_) {
-    result_code_ = ERR_CONTEXT_SHUT_DOWN;
+    fetch_state_->state->fetch_set_error(ERR_CONTEXT_SHUT_DOWN);
     FetchCompleted();
   }
 }
@@ -241,14 +228,17 @@ void PacFileFetcherImpl::OnReceivedRedirect(URLRequest* request,
                                             const RedirectInfo& redirect_info,
                                             bool* defer_redirect) {
   int error = OK;
-
-  // Redirection to file:// is never OK. Ordinarily this is handled lower in the
-  // stack (|FileProtocolHandler::IsSafeRedirectTarget|), but this is reachable
-  // when built without file:// suppport. Return the same error for consistency.
-  if (redirect_info.new_url.SchemeIsFile()) {
-    error = ERR_UNSAFE_REDIRECT;
-  } else if (!IsUrlSchemeAllowed(redirect_info.new_url)) {
-    error = ERR_DISALLOWED_URL_SCHEME;
+  switch (configured_proxy_rust::fetch_redirect(
+      redirect_info.new_url.SchemeIsFile(),
+      IsUrlSchemeAllowed(redirect_info.new_url))) {
+    case configured_proxy_rust::RedirectDecision::UnsafeFile:
+      error = ERR_UNSAFE_REDIRECT;
+      break;
+    case configured_proxy_rust::RedirectDecision::Disallowed:
+      error = ERR_DISALLOWED_URL_SCHEME;
+      break;
+    case configured_proxy_rust::RedirectDecision::Allow:
+      break;
   }
 
   if (error != OK) {
@@ -263,7 +253,7 @@ void PacFileFetcherImpl::OnAuthRequired(URLRequest* request,
   DCHECK_EQ(request, cur_request_.get());
   // TODO(eroman): http://crbug.com/77366
   LOG(WARNING) << "Auth required to fetch PAC script, aborting.";
-  result_code_ = ERR_NOT_IMPLEMENTED;
+  fetch_state_->state->fetch_set_error(ERR_NOT_IMPLEMENTED);
   request->CancelAuth();
 }
 
@@ -274,7 +264,7 @@ void PacFileFetcherImpl::OnSSLCertificateError(URLRequest* request,
   DCHECK_EQ(request, cur_request_.get());
   LOG(WARNING) << "SSL certificate error when fetching PAC script, aborting.";
   // Certificate errors are in same space as net errors.
-  result_code_ = net_error;
+  fetch_state_->state->fetch_set_error(net_error);
   request->Cancel();
 }
 
@@ -282,29 +272,28 @@ void PacFileFetcherImpl::OnResponseStarted(URLRequest* request, int net_error) {
   DCHECK_EQ(request, cur_request_.get());
   DCHECK_NE(ERR_IO_PENDING, net_error);
 
-  if (net_error != OK) {
-    OnResponseCompleted(request, net_error);
-    return;
-  }
-
-  // Require HTTP responses to have a success status code.
-  if (request->url().SchemeIsHTTPOrHTTPS()) {
-    // NOTE about status codes: We are like Firefox 3 in this respect.
-    // {IE 7, Safari 3, Opera 9.5} do not care about the status code.
-    if (request->GetResponseCode() != 200) {
+  // Do not inspect URL or response headers after a network error.
+  const bool is_http = net_error == OK && request->url().SchemeIsHTTPOrHTTPS();
+  const int status = is_http ? request->GetResponseCode() : 0;
+  switch (configured_proxy_rust::fetch_response(net_error, is_http, status)) {
+    case configured_proxy_rust::FetchResponse::CompleteError:
+      OnResponseCompleted(request, net_error);
+      return;
+    case configured_proxy_rust::FetchResponse::RejectStatus:
       VLOG(1) << "Fetched PAC script had (bad) status line: "
               << request->response_headers()->GetStatusLine();
-      result_code_ = ERR_HTTP_RESPONSE_CODE_FAILURE;
+      fetch_state_->state->fetch_set_error(ERR_HTTP_RESPONSE_CODE_FAILURE);
       request->Cancel();
       return;
-    }
-
-    // NOTE about mime types: We do not enforce mime types on PAC files.
-    // This is for compatibility with {IE 7, Firefox 3, Opera 9.5}. We will
-    // however log mismatches to help with debugging.
+    case configured_proxy_rust::FetchResponse::Read:
+      break;
+  }
+  if (is_http) {
+    // Mime types are diagnostic only and never reject a response.
     std::string mime_type;
     cur_request_->GetMimeType(&mime_type);
-    if (!IsPacMimeType(mime_type)) {
+    if (!configured_proxy_rust::fetch_pac_mime(
+            base::SpanToRustSlice(base::as_byte_span(mime_type)))) {
       VLOG(1) << "Fetched PAC script does not have a proper mime type: "
               << mime_type;
     }
@@ -326,6 +315,7 @@ void PacFileFetcherImpl::OnReadCompleted(URLRequest* request, int num_bytes) {
 PacFileFetcherImpl::PacFileFetcherImpl(URLRequestContext* url_request_context)
     : url_request_context_(url_request_context),
       buf_(base::MakeRefCounted<IOBufferWithSize>(kBufSize)),
+      fetch_state_(std::make_unique<FetchStateImpl>()),
       max_response_bytes_(kDefaultMaxResponseBytes),
       max_duration_(kDefaultMaxDuration) {
   DCHECK(url_request_context);
@@ -361,26 +351,23 @@ bool PacFileFetcherImpl::ConsumeBytesRead(URLRequest* request, int num_bytes) {
   if (fetch_time_to_first_byte_.is_null())
     fetch_time_to_first_byte_ = base::TimeTicks::Now();
 
-  if (num_bytes <= 0) {
-    // Error while reading, or EOF.
-    OnResponseCompleted(request, num_bytes);
-    return false;
+  switch (fetch_state_->state->fetch_read(num_bytes, max_response_bytes_)) {
+    case configured_proxy_rust::FetchRead::Complete:
+      OnResponseCompleted(request, num_bytes);
+      return false;
+    case configured_proxy_rust::FetchRead::TooLarge:
+      fetch_state_->state->fetch_set_error(ERR_FILE_TOO_BIG);
+      request->Cancel();
+      return false;
+    case configured_proxy_rust::FetchRead::Append:
+      bytes_read_so_far_.append(buf_->data(), num_bytes);
+      return true;
   }
-
-  // Enforce maximum size bound.
-  if (num_bytes + bytes_read_so_far_.size() >
-      static_cast<size_t>(max_response_bytes_)) {
-    result_code_ = ERR_FILE_TOO_BIG;
-    request->Cancel();
-    return false;
-  }
-
-  bytes_read_so_far_.append(buf_->data(), num_bytes);
-  return true;
+  NOTREACHED();
 }
 
 void PacFileFetcherImpl::FetchCompleted() {
-  if (result_code_ == OK) {
+  if (fetch_state_->state->fetch_error() == OK) {
     // Calculate duration of time for PAC file fetch to complete.
     DCHECK(!fetch_start_time_.is_null());
     DCHECK(!fetch_time_to_first_byte_.is_null());
@@ -397,7 +384,7 @@ void PacFileFetcherImpl::FetchCompleted() {
     result_text_->clear();
   }
 
-  int result_code = result_code_;
+  int result_code = fetch_state_->state->fetch_error();
   CompletionOnceCallback callback = std::move(callback_);
 
   ResetCurRequestState();
@@ -407,22 +394,23 @@ void PacFileFetcherImpl::FetchCompleted() {
 
 void PacFileFetcherImpl::ResetCurRequestState() {
   cur_request_.reset();
-  cur_request_id_ = 0;
+  fetch_state_->state->fetch_invalidate_timeout();
   callback_.Reset();
-  result_code_ = OK;
+  fetch_state_->state->fetch_reset();
   result_text_ = nullptr;
   fetch_start_time_ = base::TimeTicks();
   fetch_time_to_first_byte_ = base::TimeTicks();
 }
 
-void PacFileFetcherImpl::OnTimeout(int id) {
+void PacFileFetcherImpl::OnTimeout(uint64_t id) {
   // Timeout tasks may outlive the URLRequest they reference. Make sure it
   // is still applicable.
-  if (cur_request_id_ != id)
+  if (!fetch_state_->state->fetch_matches_timeout(id)) {
     return;
+  }
 
   DCHECK(cur_request_.get());
-  result_code_ = ERR_TIMED_OUT;
+  fetch_state_->state->fetch_set_error(ERR_TIMED_OUT);
   FetchCompleted();
 }
 

@@ -91,9 +91,6 @@ class NET_EXPORT_PRIVATE QuicServerInfo {
   const quic::QuicServerId server_id_;
 
  private:
-  // ParseInner is a helper function for Parse.
-  bool ParseInner(const std::string& data);
-
   // SerializeInner is a helper function for Serialize.
   std::string SerializeInner() const;
 };

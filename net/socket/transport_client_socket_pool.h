@@ -44,6 +44,10 @@
 
 namespace net {
 
+namespace transport_pool {
+struct GroupStatus;
+}  // namespace transport_pool
+
 struct CommonConnectJobParams;
 class ConnectJobFactory;
 struct NetLogSource;
@@ -364,27 +368,10 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
                           base::OnceClosure restart_with_auth_callback,
                           ConnectJob* job) override;
 
-    bool IsEmpty() const {
-      return active_socket_count_ == 0 && idle_sockets_.empty() &&
-             jobs_.empty() && unbound_requests_.empty() &&
-             bound_requests_.empty();
-    }
-
-    bool HasAvailableSocketSlot(size_t max_sockets_per_group) const {
-      return NumActiveSocketSlots() < max_sockets_per_group;
-    }
-
-    size_t NumActiveSocketSlots() const {
-      return active_socket_count_ + jobs_.size() + idle_sockets_.size() +
-             bound_requests_.size();
-    }
-
-    // Returns true if the group could make use of an additional socket slot, if
-    // it were given one.
-    bool CanUseAdditionalSocketSlot(size_t max_sockets_per_group) const {
-      return HasAvailableSocketSlot(max_sockets_per_group) &&
-             unbound_requests_.size() > jobs_.size();
-    }
+    // Counts reflect the current native owners. Rust decides whether the
+    // group can serve a waiter, needs capacity, or can be removed.
+    transport_pool::GroupStatus Status() const;
+    bool IsEmpty() const;
 
     // Returns the priority of the top of the unbound request queue
     // (which may be less than the maximum priority over the entire
@@ -644,8 +631,12 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
   // Tries to see if we can handle any more requests for |group|.
   void OnAvailableSocketSlot(const GroupId& group_id, Group* group);
 
-  // Process a pending socket request for a group.
-  void ProcessPendingRequest(const GroupId& group_id, Group* group);
+  // Publish a completed job to a handle even if an error also returned
+  // a socket. The job and the request stay alive until this call returns.
+  void AssignJobResult(const Request& request,
+                       ConnectJob* job,
+                       Group* group,
+                       bool save_error);
 
   // Assigns |socket| to |handle| and updates |group|'s counters appropriately.
   void HandOutSocket(std::unique_ptr<StreamSocket> socket,

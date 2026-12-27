@@ -50,7 +50,6 @@ DelayedStreamSocket::DelayedStreamSocket(
     scoped_refptr<BandwidthThrottle> download_throttle,
     scoped_refptr<BandwidthThrottle> upload_throttle)
     : wrapped_socket_(std::move(stream_socket)),
-      config_(config),
       download_throttle_(std::move(download_throttle)),
       upload_throttle_(std::move(upload_throttle)),
       pipeline_(delayed_stream_socket::new_pipeline(
@@ -66,9 +65,9 @@ DelayedStreamSocket::DelayedStreamSocket(
   // Finite throughput requires a shared throttle; a null throttle implies
   // unconstrained throughput (std::nullopt).
   CHECK(download_throttle_ ||
-        !config_.download_throughput_bytes_per_sec.has_value());
+        !config.download_throughput_bytes_per_sec.has_value());
   CHECK(upload_throttle_ ||
-        !config_.upload_throughput_bytes_per_sec.has_value());
+        !config.upload_throughput_bytes_per_sec.has_value());
 }
 
 void DelayedStreamSocket::ScheduleBufferTimer(bool upload, bool fired) {
@@ -117,33 +116,11 @@ DelayedStreamSocket::~DelayedStreamSocket() = default;
 // --- Connect ---
 
 int DelayedStreamSocket::Connect(CompletionOnceCallback callback) {
-  // No re-entrant Connect while a prior Connect is still in flight: the
-  // previous attempt's callback is on the way to the consumer and would
-  // be lost. In the passthrough branch below (no configured latency)
-  // the wrapped socket diagnoses its own re-entry.
-  CHECK(!connect_pending_);
-
-  // Reset the per-session usage bit on reconnect so `WasEverUsed()`
-  // reflects activity on the current session, matching TCPClientSocket.
-  if (previously_disconnected_) {
-    was_ever_used_ = false;
-    previously_disconnected_ = false;
-  }
-
-  // Sync passthrough when no latency is configured. Skip
-  // `connect_pending_` here: the wrapped socket owns the pending state
-  // and IsConnected() delegates to it, so a shape-free wrapper matches
-  // the wrapped socket's own semantics exactly.
-  if (!config_.rtt.is_positive()) {
+  CHECK(!pipeline_->connect_pending());
+  if (!pipeline_->begin_connect()) {
     return wrapped_socket_->Connect(std::move(callback));
   }
 
-  // Shaping path: from here until the consumer's callback fires we are
-  // pending, so IsConnected()/IsConnectedAndIdle() must report false
-  // even between wrapped-Connect completion and our latency timer
-  // firing (during that window wrapped_socket_->IsConnected() may
-  // already be true but the consumer has not been signalled).
-  connect_pending_ = true;
   // Timestamp Connect() entry so ScheduleConnectCompletion can model a full
   // RTT measured from here rather than adding a full RTT on top of however
   // long the inner connect took.
@@ -163,7 +140,7 @@ void DelayedStreamSocket::ScheduleConnectCompletion(
     CompletionOnceCallback callback,
     base::TimeTicks connect_started,
     int result) {
-  CHECK(config_.rtt.is_positive());
+  CHECK(pipeline_->connect_pending());
   const base::TimeDelta delay = base::Microseconds(pipeline_->connect_delay(
       (base::TimeTicks::Now() - connect_started).InMicroseconds()));
   connect_timer_.Start(
@@ -174,7 +151,7 @@ void DelayedStreamSocket::ScheduleConnectCompletion(
 
 void DelayedStreamSocket::OnConnectTimerFired(CompletionOnceCallback callback,
                                               int result) {
-  connect_pending_ = false;
+  pipeline_->finish_connect();
   std::move(callback).Run(result);
 }
 
@@ -193,9 +170,7 @@ int DelayedStreamSocket::Read(IOBuffer* buffer,
         buffer, buffer_len,
         base::BindOnce(&DelayedStreamSocket::DidCompletePassthroughIO,
                        weak_factory_.GetWeakPtr(), std::move(callback)));
-    if (rv > 0) {
-      was_ever_used_ = true;
-    }
+    pipeline_->note_result(rv);
     return rv;
   }
 
@@ -216,9 +191,7 @@ int DelayedStreamSocket::ReadIfReady(IOBuffer* buffer,
         buffer, buffer_len,
         base::BindOnce(&DelayedStreamSocket::DidCompletePassthroughIO,
                        weak_factory_.GetWeakPtr(), std::move(callback)));
-    if (rv > 0) {
-      was_ever_used_ = true;
-    }
+    pipeline_->note_result(rv);
     return rv;
   }
 
@@ -236,7 +209,7 @@ int DelayedStreamSocket::ReadShaped(IOBuffer* buffer,
     const int bytes = ReadIntoCaller(buffer, buffer_len);
     if (bytes > 0) {
       MaybeStartInnerRead();
-      was_ever_used_ = true;
+      pipeline_->note_result(bytes);
       return bytes;
     }
   }
@@ -277,8 +250,7 @@ int DelayedStreamSocket::CancelReadIfReady() {
 }
 
 bool DelayedStreamSocket::IsReadPassthrough() const {
-  // `download_throttle_` is null when download bandwidth is unlimited.
-  return !config_.rtt.is_positive() && !download_throttle_;
+  return pipeline_->read_passthrough();
 }
 
 void DelayedStreamSocket::MaybeStartInnerRead() {
@@ -345,18 +317,14 @@ void DelayedStreamSocket::DispatchPendingCompletion(
   // WasEverUsed() bit only on a positive byte count, matching
   // TCPClientSocket. Read errors, EOF (0), and ReadIfReady's readiness
   // signal (OK == 0) do NOT flip the bit.
-  if (result > 0) {
-    was_ever_used_ = true;
-  }
+  pipeline_->note_result(result);
   std::move(callback).Run(result);
 }
 
 void DelayedStreamSocket::DidCompletePassthroughIO(
     CompletionOnceCallback callback,
     int result) {
-  if (result > 0) {
-    was_ever_used_ = true;
-  }
+  pipeline_->note_result(result);
   std::move(callback).Run(result);
 }
 
@@ -456,15 +424,13 @@ int DelayedStreamSocket::Write(
   CHECK_GT(buffer_len, 0);
   CHECK(!pending_write_callback_);
 
-  if (!config_.rtt.is_positive() && !upload_throttle_) {
+  if (pipeline_->write_passthrough()) {
     int rv = wrapped_socket_->Write(
         buffer, buffer_len,
         base::BindOnce(&DelayedStreamSocket::DidCompletePassthroughIO,
                        weak_factory_.GetWeakPtr(), std::move(callback)),
         traffic_annotation);
-    if (rv > 0) {
-      was_ever_used_ = true;
-    }
+    pipeline_->note_result(rv);
     return rv;
   }
 
@@ -488,7 +454,7 @@ int DelayedStreamSocket::Write(
   }
   if (accepted < buffer_len) {
     MaybeDrainUploadBuffer();
-    was_ever_used_ = true;
+    pipeline_->note_result(accepted);
     return accepted;
   }
 
@@ -644,11 +610,9 @@ const base::flat_set<std::string>& DelayedStreamSocket::GetDnsAliases() const {
 
 void DelayedStreamSocket::Disconnect() {
   connect_timer_.Stop();
-  connect_pending_ = false;
-
   download_timer_.Stop();
   upload_timer_.Stop();
-  pipeline_->reset();
+  pipeline_->disconnect();
   processing_inner_read_ = false;
   pending_read_callback_.Reset();
   pending_read_buffer_ = nullptr;
@@ -663,10 +627,6 @@ void DelayedStreamSocket::Disconnect() {
   upload_throttle_cancellation_ = BandwidthThrottle::CancellationHandle();
   upload_buffer_weak_factory_.InvalidateWeakPtrs();
 
-  // Consumed by the next `Connect()` to reset `was_ever_used_`, matching
-  // TCPClientSocket's `previously_disconnected_` pattern.
-  previously_disconnected_ = true;
-
   weak_factory_.InvalidateWeakPtrs();
   wrapped_socket_->Disconnect();
 }
@@ -675,11 +635,11 @@ bool DelayedStreamSocket::IsConnected() const {
   // While our own Connect is in flight, the wrapped socket may already
   // have completed its Connect but our caller hasn't been signalled OK
   // yet. Report not-yet-connected so callers respect the wrapper's
-  // state machine. `connect_pending_` covers the window from Connect()
+  // state machine. The pending state covers the window from Connect()
   // entry until our latency callback fires, which is strictly wider
   // than `connect_timer_.IsRunning()` (the timer is not yet armed
   // between Connect() and the wrapped socket's async completion).
-  if (connect_pending_) {
+  if (pipeline_->connect_pending()) {
     return false;
   }
   // Per StreamSocket::IsConnected: "True is returned if the connection
@@ -693,7 +653,7 @@ bool DelayedStreamSocket::IsConnected() const {
 bool DelayedStreamSocket::IsConnectedAndIdle() const {
   // See IsConnected(): don't lie about idle-ness while our own Connect
   // delay hasn't fired the consumer's callback yet.
-  if (connect_pending_) {
+  if (pipeline_->connect_pending()) {
     return false;
   }
   // Buffered read-ahead bytes that the consumer hasn't pulled yet count as
@@ -721,7 +681,7 @@ bool DelayedStreamSocket::WasEverUsed() const {
   // transport's. The wrapper's Connect already exchanges latency-modelled
   // bytes with the inner socket (e.g. read-ahead), so delegating would
   // report "used" before the consumer had a chance to call us.
-  return was_ever_used_;
+  return pipeline_->was_used();
 }
 
 NextProto DelayedStreamSocket::GetNegotiatedProtocol() const {

@@ -5,7 +5,6 @@
 #include "net/http/http_stream_pool_attempt_manager.h"
 
 #include <algorithm>
-#include <iterator>
 #include <map>
 #include <memory>
 #include <string_view>
@@ -36,6 +35,9 @@
 #include "net/base/request_priority.h"
 #include "net/dns/host_resolver.h"
 #include "net/http/http_network_session.h"
+#include "net/http/http_pool_attempts.rs.h"
+#include "net/http/http_pool_jobs.rs.h"
+#include "net/http/http_pool_queue.rs.h"
 #include "net/http/http_server_properties.h"
 #include "net/http/http_stream_key.h"
 #include "net/http/http_stream_pool_group.h"
@@ -67,6 +69,12 @@
 namespace net {
 
 namespace {
+
+using stream_pool::Availability;
+using stream_pool::QuicAction;
+using stream_pool::Ready;
+using stream_pool::TcpFailure;
+using stream_pool::TcpState;
 
 StreamSocketHandle::SocketReuseType GetReuseTypeFromIdleStreamSocket(
     const StreamSocket& stream_socket) {
@@ -103,69 +111,29 @@ std::string AllowedAlpnsToValue(const NextProtoSet& allowed_alpns) {
 
 }  // namespace
 
-// static
-std::string_view HttpStreamPool::AttemptManager::CanAttemptResultToString(
-    CanAttemptResult result) {
-  switch (result) {
-    case CanAttemptResult::kAttempt:
-      return "Attempt";
-    case CanAttemptResult::kReachedPoolLimit:
-      return "ReachedPoolLimit";
-    case CanAttemptResult::kNoPendingJob:
-      return "NoPendingJob";
-    case CanAttemptResult::kTcpWaitingOnUdp:
-      return "TcpWaitingOnUdp";
-    case CanAttemptResult::kThrottledForSpdy:
-      return "ThrottledForSpdy";
-    case CanAttemptResult::kReachedGroupLimit:
-      return "ReachedGroupLimit";
-    case CanAttemptResult::kTcpNotAllowed:
-      return "TcpNotAllowed";
-    case CanAttemptResult::kUdpSucceeded:
-      return "UdpSucceeded";
-    case CanAttemptResult::kShuttingDown:
-      return "ShuttingDown";
+std::optional<HttpStreamPool::AttemptManager::InitialAttemptState>
+HttpStreamPool::AttemptManager::initial_attempt_state() const {
+  if (attempts_->initial == 0) {
+    return std::nullopt;
   }
+  return static_cast<InitialAttemptState>(attempts_->initial);
 }
 
-// static
-std::string_view HttpStreamPool::AttemptManager::TcpBasedAttemptStateToString(
-    TcpBasedAttemptState state) {
-  switch (state) {
-    case TcpBasedAttemptState::kNotStarted:
-      return "NotStarted";
-    case TcpBasedAttemptState::kAttempting:
-      return "Attempting";
-    case TcpBasedAttemptState::kSucceededAtLeastOnce:
-      return "SucceededAtLeastOnce";
-    case TcpBasedAttemptState::kAllEndpointsFailed:
-      return "AllEndpointsFailed";
-  }
+bool HttpStreamPool::AttemptManager::is_shutting_down() const {
+  return attempts_->availability != Availability::Available;
 }
 
-// static
-std::string_view HttpStreamPool::AttemptManager::InitialAttemptStateToString(
-    InitialAttemptState state) {
-  switch (state) {
-    case InitialAttemptState::kOther:
-      return "Other";
-    case InitialAttemptState::kCanUseQuicWithKnownVersion:
-      return "CanUseQuicWithKnownVersion";
-    case InitialAttemptState::kCanUseQuicWithKnownVersionAndSupportsSpdy:
-      return "CanUseQuicWithKnownVersionAndSupportsSpdy";
-    case InitialAttemptState::kCanUseQuicWithUnknownVersion:
-      return "CanUseQuicWithUnknownVersion";
-    case InitialAttemptState::kCanUseQuicWithUnknownVersionAndSupportsSpdy:
-      return "CanUseQuicWithUnknownVersionAndSupportsSpdy";
-    case InitialAttemptState::kCannotUseQuicWithKnownVersion:
-      return "CannotUseQuicWithKnownVersion";
-    case InitialAttemptState::kCannotUseQuicWithKnownVersionAndSupportsSpdy:
-      return "CannotUseQuicWithKnownVersionAndSupportsSpdy";
-    case InitialAttemptState::kCannotUseQuicWithUnknownVersion:
-      return "CannotUseQuicWithUnknownVersion";
-    case InitialAttemptState::kCannotUseQuicWithUnknownVersionAndSupportsSpdy:
-      return "CannotUseQuicWithUnknownVersionAndSupportsSpdy";
+bool HttpStreamPool::AttemptManager::is_service_endpoint_request_finished()
+    const {
+  return attempts_->dns_finished;
+}
+
+std::optional<int>
+HttpStreamPool::AttemptManager::GetQuicAttemptResultForTesting() {
+  if (!attempts_->has_quic_result) {
+    return std::nullopt;
   }
+  return attempts_->quic_result;
 }
 
 HttpStreamPool::AttemptManager::AttemptManager(Group* group, NetLog* net_log)
@@ -183,10 +151,9 @@ HttpStreamPool::AttemptManager::AttemptManager(Group* group, NetLog* net_log)
       // to know that QUIC is not allowed, or it will try to create an invalid
       // QUIC destination and trigger a CHECK.
       allowed_alpns_(is_using_tls_ ? kAllProtocols : kTcpBasedProtocols),
-      request_jobs_(NUM_PRIORITIES),
       tcp_based_attempt_delay_(GetTcpBasedAttemptDelay()),
-      scheduler_(stream_pool_attempts::new_scheduler(
-          !tcp_based_attempt_delay_.is_zero())) {
+      attempts_(stream_pool::new_attempts(!tcp_based_attempt_delay_.is_zero())),
+      jobs_(stream_pool::new_job_queue(NUM_PRIORITIES)) {
   CHECK(group_);
   // Since this is only one of two fixed values, seems not worth CHECKing.
   DCHECK(!allowed_alpns_.Has(NextProto::kProtoUnknown));
@@ -203,7 +170,7 @@ HttpStreamPool::AttemptManager::AttemptManager(Group* group, NetLog* net_log)
         dict.Set("stream_key", stream_key().ToValue());
         dict.Set("tcp_based_attempt_delay",
                  static_cast<int>(tcp_based_attempt_delay_.InMilliseconds()));
-        dict.Set("should_block_tcp_based_attempt", scheduler_->tcp_blocked());
+        dict.Set("should_block_tcp_based_attempt", attempts_->blocked);
         dict.Set("supports_spdy", SupportsSpdy());
         group_->net_log().source().AddToEventParameters(dict);
         return dict;
@@ -350,14 +317,14 @@ void HttpStreamPool::AttemptManager::OnServiceEndpointRequestFinished(int rv) {
     return;
   }
 
-  CHECK(!service_endpoint_request_finished_);
+  CHECK(!attempts_->dns_finished);
   CHECK(service_endpoint_request_);
   TRACE_EVENT_INSTANT(
       "net.stream", "AttemptManager::OnServiceEndpointRequestFinished", track_,
       "result", rv, "endpoints",
       GetServiceEndpointRequestAsValue(service_endpoint_request_.get()));
 
-  service_endpoint_request_finished_ = true;
+  attempts_->mark_dns_finished();
   dns_resolution_end_time_ = base::TimeTicks::Now();
   resolve_error_info_ = service_endpoint_request_->GetResolveErrorInfo();
 
@@ -413,9 +380,8 @@ bool HttpStreamPool::AttemptManager::HasEnoughTcpBasedAttemptsForSlowIPEndPoint(
         return slot->HasIPEndPoint(ip_endpoint);
       });
 
-  return num_attempts >=
-         stream_pool_attempts::required_tcp_attempts(
-             request_jobs_.size(), CalculateMaxPreconnectCount());
+  return stream_pool::enough_attempts(
+      jobs_->request_count(), CalculateMaxPreconnectCount(), num_attempts);
 }
 
 bool HttpStreamPool::AttemptManager::IsEndpointUsableForTcpBasedAttempt(
@@ -437,25 +403,21 @@ bool HttpStreamPool::AttemptManager::IsEndpointUsableForTcpBasedAttempt(
       });
 }
 
-HttpStreamPool::AttemptManager::InitialAttemptState
-HttpStreamPool::AttemptManager::CalculateInitialAttemptState() {
-  const bool supports_spdy = SupportsSpdy();
-  return static_cast<InitialAttemptState>(
-      stream_pool_attempts::initial_attempt_state(
-          CanUseQuic(), quic_version_.IsKnown(), supports_spdy));
-}
-
 void HttpStreamPool::AttemptManager::SetInitialAttemptState() {
-  CHECK(!initial_attempt_state_.has_value());
-  initial_attempt_state_ = CalculateInitialAttemptState();
+  CHECK_EQ(attempts_->initial, 0u);
+  static_assert(static_cast<int>(InitialAttemptState::kMaxValue) == 8);
+  const bool supports_spdy = SupportsSpdy();
+  const auto initial = attempts_->first_attempt(
+      CanUseQuic(), quic_version_.IsKnown(), supports_spdy);
   net_log_.AddEvent(
       NetLogEventType::HTTP_STREAM_POOL_ATTEMPT_MANAGER_INITIAL_ATTEMPT_STATE,
       [&] {
         return base::DictValue().Set(
-            "state", InitialAttemptStateToString(*initial_attempt_state_));
+            "state",
+            static_cast<std::string_view>(stream_pool::initial_name(initial)));
       });
   base::UmaHistogramEnumeration("Net.HttpStreamPool.InitialAttemptState2",
-                                *initial_attempt_state_);
+                                static_cast<InitialAttemptState>(initial));
   base::UmaHistogramTimes("Net.HttpStreamPool.InitialAttemptStartTime",
                           base::TimeTicks::Now() - created_time_);
 }
@@ -499,7 +461,7 @@ void HttpStreamPool::AttemptManager::ProcessPendingJob() {
   }
 
   // Try to assign an idle stream to a job.
-  if (request_jobs_.size() > 0) {
+  if (jobs_->request_count() > 0) {
     std::unique_ptr<StreamSocket> stream_socket = group_->GetIdleStreamSocket();
     if (stream_socket) {
       const StreamSocketHandle::SocketReuseType reuse_type =
@@ -550,17 +512,15 @@ void HttpStreamPool::AttemptManager::CancelTcpBasedAttempts(
   MaybeCompleteLater();
 }
 
-void HttpStreamPool::AttemptManager::OnJobCancelled(Job* job) {
-  if (job->is_preconnect()) {
-    preconnect_jobs_.erase(job);
-  } else {
-    auto job_ptr = request_jobs_.FindIf(base::BindRepeating(
-        [](Job* job, raw_ptr<Job> other_job) { return other_job == job; },
-        job));
-    CHECK(!job_ptr.is_null());
-    request_jobs_.Erase(job_ptr);
-  }
+size_t HttpStreamPool::AttemptManager::RequestJobCount() const {
+  return jobs_->request_count();
+}
 
+void HttpStreamPool::AttemptManager::OnJobCancelled(Job* job) {
+  const bool removed =
+      jobs_->cancel(reinterpret_cast<uintptr_t>(job), job->is_preconnect());
+  // A preconnect can be destroyed before it starts.
+  CHECK(removed || job->is_preconnect());
   OnJobDone(job);
 }
 
@@ -572,11 +532,11 @@ void HttpStreamPool::AttemptManager::CancelJobs(
   base::UmaHistogramCounts100(
       base::StrCat(
           {"Net.HttpStreamPool.RequestJobCancelCount.", reason_suffix}),
-      request_jobs_.size());
+      jobs_->request_count());
   base::UmaHistogramCounts100(
       base::StrCat(
           {"Net.HttpStreamPool.PreconnectJobCancelCount.", reason_suffix}),
-      preconnect_jobs_.size());
+      jobs_->preconnect_count());
 
   HandleFinalError(error);
 }
@@ -585,10 +545,16 @@ void HttpStreamPool::AttemptManager::CompleteQuicAttempt(
     int result,
     base::optional_ref<NetErrorDetails> net_error_details,
     bool overwrite_old_result) {
-  if (!scheduler_->complete_quic(result, overwrite_old_result,
-                                 !!quic_attempt_)) {
+  if (!attempts_->finish_quic(result, overwrite_old_result)) {
+    CHECK(!quic_attempt_);
+    CHECK_NE(result, OK)
+        << "QUIC attempt should not be completed with OK more than once";
+    CHECK_NE(attempts_->quic_result, OK)
+        << "QUIC attempt should not be completed more than once if initially "
+           "succeeded";
     return;
   }
+
   if (net_error_details.has_value()) {
     net_error_details_ = *net_error_details;
   }
@@ -630,18 +596,8 @@ const HttpStreamPool* HttpStreamPool::AttemptManager::pool() const {
 }
 
 int HttpStreamPool::AttemptManager::final_error_to_notify_jobs() const {
-  return scheduler_->final_error();
-}
-
-bool HttpStreamPool::AttemptManager::is_shutting_down() const {
-  return scheduler_->availability() !=
-         stream_pool_attempts::Availability::Available;
-}
-
-std::optional<int>
-HttpStreamPool::AttemptManager::GetQuicAttemptResultForTesting() {
-  const auto result = scheduler_->quic_result();
-  return result.present ? std::optional<int>(result.value) : std::nullopt;
+  CHECK_EQ(attempts_->availability, Availability::Failing);
+  return attempts_->final_error;
 }
 
 const NetLogWithSource& HttpStreamPool::AttemptManager::net_log() {
@@ -672,7 +628,7 @@ LoadState HttpStreamPool::AttemptManager::GetLoadState() const {
     return load_state;
   }
 
-  if (service_endpoint_request_ && !service_endpoint_request_finished_) {
+  if (service_endpoint_request_ && !attempts_->dns_finished) {
     return LOAD_STATE_RESOLVING_HOST;
   }
 
@@ -680,12 +636,7 @@ LoadState HttpStreamPool::AttemptManager::GetLoadState() const {
 }
 
 RequestPriority HttpStreamPool::AttemptManager::GetPriority() const {
-  // There are several cases where `jobs_` is empty (e.g. `this` only has
-  // preconnects, all jobs are already notified etc). Use IDLE for these cases.
-  if (request_jobs_.empty()) {
-    return RequestPriority::IDLE;
-  }
-  return static_cast<RequestPriority>(request_jobs_.FirstMax().priority());
+  return static_cast<RequestPriority>(jobs_->priority(RequestPriority::IDLE));
 }
 
 bool HttpStreamPool::AttemptManager::IsStalledByPoolLimit() {
@@ -707,11 +658,11 @@ bool HttpStreamPool::AttemptManager::IsStalledByPoolLimit() {
   }
 
   if (HasAvailableSpdySession()) {
-    CHECK(preconnect_jobs_.empty());
+    CHECK(jobs_->preconnect_count() == 0);
     return false;
   }
 
-  return stream_pool_attempts::can_stall_for_pool(CanAttemptConnection());
+  return stream_pool::can_stall(CanAttemptConnection());
 }
 
 size_t HttpStreamPool::AttemptManager::TotalTcpBasedAttemptCount() const {
@@ -751,7 +702,8 @@ void HttpStreamPool::AttemptManager::OnTcpBasedAttemptComplete(
     return;
   }
 
-  scheduler_->tcp_succeeded();
+  CHECK_NE(attempts_->tcp, TcpState::AllEndpointsFailed);
+  attempts_->mark_tcp_success();
 
   LoadTimingInfo::ConnectTiming connect_timing =
       tcp_based_attempt->attempt()->connect_timing();
@@ -810,7 +762,7 @@ void HttpStreamPool::AttemptManager::OnTcpBasedAttemptComplete(
 
   // If there is no request job, put the stream as an idle stream and try to
   // process pending requests in the group/pool.
-  if (request_jobs_.empty()) {
+  if (jobs_->request_count() == 0) {
     group_->AddIdleStreamSocket(std::move(stream_socket));
     pool()->ProcessPendingRequestsInGroups();
   } else {
@@ -841,7 +793,7 @@ void HttpStreamPool::AttemptManager::OnTcpBasedAttemptSlow(
 
 void HttpStreamPool::AttemptManager::OnQuicAttemptComplete(
     QuicAttemptOutcome outcome) {
-  CHECK(!scheduler_->quic_result().present);
+  CHECK(!attempts_->has_quic_result);
   int rv = outcome.result;
   QuicChromiumClientSession* quic_session = outcome.session;
 
@@ -872,21 +824,19 @@ void HttpStreamPool::AttemptManager::OnQuicAttemptComplete(
         return dict;
       });
 
-  using Action = stream_pool_attempts::QuicCompletionAction;
-  switch (scheduler_->quic_completion_action(CanUseTcpBasedProtocols())) {
-    case Action::CompleteLater:
-      MaybeCompleteLater();
-      return;
-    case Action::UseSession:
+  switch (attempts_->quic_action(CanUseTcpBasedProtocols())) {
+    case QuicAction::NotifySession:
       HandleQuicSessionReady(quic_session,
                              StreamSocketCloseReason::kQuicSessionCreated);
+      [[fallthrough]];
+    case QuicAction::CompleteLater:
       MaybeCompleteLater();
       return;
-    case Action::Fail:
+    case QuicAction::Fail:
       CancelTcpBasedAttemptDelayTimer();
       HandleFinalError(rv);
       return;
-    case Action::ResumeTcp:
+    case QuicAction::ResumeTcp:
       CancelTcpBasedAttemptDelayTimer();
       MaybeAttemptTcpBased();
       return;
@@ -915,24 +865,23 @@ void HttpStreamPool::AttemptManager::OnQuicAttemptSlow() {
 
 base::DictValue HttpStreamPool::AttemptManager::GetInfoAsValue() const {
   base::DictValue dict;
-  dict.Set("request_job_count", static_cast<int>(request_jobs_.size()));
+  dict.Set("request_job_count", static_cast<int>(jobs_->request_count()));
   dict.Set("job_count_limit_ignoring",
-           static_cast<int>(limit_ignoring_jobs_.size()));
-  dict.Set("preconnect_count", static_cast<int>(preconnect_jobs_.size()));
+           static_cast<int>(jobs_->ignoring_limits()));
+  dict.Set("preconnect_count", static_cast<int>(jobs_->preconnect_count()));
   dict.Set("tcp_based_attempt_slot_count",
            static_cast<int>(TcpBasedAttemptSlotCount()));
-  const auto state = scheduler_->snapshot();
-  dict.Set("availability_state", static_cast<int>(state.availability));
-  if (state.final_error.present) {
-    dict.Set("final_error_to_notify_job", state.final_error.value);
+  dict.Set("availability_state", static_cast<int>(attempts_->availability));
+  if (attempts_->availability == Availability::Failing) {
+    dict.Set("final_error_to_notify_job", attempts_->final_error);
   }
-  if (state.last_tcp_error.present) {
-    dict.Set("most_recent_tcp_error", state.last_tcp_error.value);
+  if (attempts_->has_tcp_error) {
+    dict.Set("most_recent_tcp_error", attempts_->tcp_error);
   }
   dict.Set("can_attempt_connection",
-           CanAttemptResultToString(CanAttemptConnection()));
-  dict.Set("service_endpoint_request_finished",
-           service_endpoint_request_finished_);
+           static_cast<std::string_view>(
+               stream_pool::gate_name(CanAttemptConnection())));
+  dict.Set("service_endpoint_request_finished", attempts_->dns_finished);
   if (service_endpoint_request_ &&
       !service_endpoint_request_->GetEndpointResults().empty()) {
     base::ListValue service_endpoints;
@@ -942,11 +891,12 @@ base::DictValue HttpStreamPool::AttemptManager::GetInfoAsValue() const {
     }
     dict.Set("service_endpoints", std::move(service_endpoints));
   }
-  dict.Set("tcp_based_attempt_state",
-           TcpBasedAttemptStateToString(state.tcp_state));
+  dict.Set(
+      "tcp_based_attempt_state",
+      static_cast<std::string_view>(stream_pool::tcp_name(attempts_->tcp)));
   dict.Set("tcp_based_attempt_delay_ms",
            static_cast<int>(tcp_based_attempt_delay_.InMilliseconds()));
-  dict.Set("should_block_tcp_based_attempt", state.tcp_blocked);
+  dict.Set("should_block_tcp_based_attempt", attempts_->blocked);
 
   dict.Set("tcp_based_attempt_slots", GetTcpBasedAttemptSlotsAsValue());
 
@@ -959,8 +909,8 @@ base::DictValue HttpStreamPool::AttemptManager::GetInfoAsValue() const {
   if (quic_attempt_) {
     dict.Set("quic_attempt", quic_attempt_->GetInfoAsValue());
   }
-  if (state.quic_result.present) {
-    dict.Set("quic_attempt_result", ErrorToString(state.quic_result.value));
+  if (attempts_->has_quic_result) {
+    dict.Set("quic_attempt_result", ErrorToString(attempts_->quic_result));
   }
 
   return dict;
@@ -981,16 +931,15 @@ base::DictValue HttpStreamPool::AttemptManager::GetStatesAsNetLogParams()
            static_cast<int>(group_->HandedOutStreamSocketCount()));
   dict.Set("num_total_sockets",
            static_cast<int>(group_->ActiveStreamSocketCount()));
-  dict.Set("num_jobs", static_cast<int>(request_jobs_.size()));
-  dict.Set("num_preconnects", static_cast<int>(preconnect_jobs_.size()));
+  dict.Set("num_jobs", static_cast<int>(jobs_->request_count()));
+  dict.Set("num_preconnects", static_cast<int>(jobs_->preconnect_count()));
   dict.Set("num_tcp_based_attempt_slots",
            static_cast<int>(tcp_based_attempt_slots_.size()));
   dict.Set("enable_ip_based_pooling_for_h2", IsIpBasedPoolingEnabledForH2());
   dict.Set("allowed_alpns", AllowedAlpnsToValue(allowed_alpns_));
   dict.Set("quic_attempt_alive", !!quic_attempt_);
-  const auto result = scheduler_->quic_result();
-  if (result.present) {
-    dict.Set("quic_attempt_result", result.value);
+  if (attempts_->has_quic_result) {
+    dict.Set("quic_attempt_result", attempts_->quic_result);
   }
 
   dict.Set("tcp_based_attempt_slots", GetTcpBasedAttemptSlotsAsValue());
@@ -1001,7 +950,7 @@ base::DictValue HttpStreamPool::AttemptManager::GetStatesAsNetLogParams()
 MultiplexedSessionCreationInitiator
 HttpStreamPool::AttemptManager::CalculateMultiplexedSessionCreationInitiator() {
   // Iff we only have preconnect jobs, return `kPreconnect`.
-  if (!preconnect_jobs_.empty() && request_jobs_.empty()) {
+  if (jobs_->preconnect_count() != 0 && jobs_->request_count() == 0) {
     return MultiplexedSessionCreationInitiator::kPreconnect;
   }
   return MultiplexedSessionCreationInitiator::kUnknown;
@@ -1014,37 +963,28 @@ void HttpStreamPool::AttemptManager::SetOnCompleteCallbackForTesting(
 }
 
 void HttpStreamPool::AttemptManager::StartInternal(Job* job) {
-  CHECK(!is_shutting_down());
+  CHECK(attempts_->availability == Availability::Available);
 
-  switch (job->type()) {
-    case JobType::kRequest:
-      request_jobs_.Insert(job, job->priority());
-      if (base_ssl_config_.has_value()) {
-        base_ssl_config_->allowed_bad_certs = job->allowed_bad_certs();
-      }
-      break;
-    case JobType::kPreconnect:
-    case JobType::kAltSvcQuicPreconnect:
-      auto [it, inserted] = preconnect_jobs_.emplace(job);
-      CHECK(inserted);
-      if (job->type() == JobType::kPreconnect) {
-        const size_t active_stream_count =
-            group_->HandedOutStreamSocketCount() +
-            group_->IdleStreamSocketCount();
-        CHECK_GT(job->num_streams(), active_stream_count);
-        const size_t remaining = job->num_streams() - active_stream_count;
-        job->SetPreconnectTcpAttemptRemaining(remaining);
-      }
-      break;
+  const auto id = reinterpret_cast<uintptr_t>(job);
+  CHECK(native_jobs_.emplace(id, job).second);
+  if (!job->is_preconnect()) {
+    jobs_->enqueue_request(id, job->priority());
+    if (base_ssl_config_.has_value()) {
+      base_ssl_config_->allowed_bad_certs = job->allowed_bad_certs();
+    }
+  } else {
+    size_t remaining = 0;
+    if (job->type() == JobType::kPreconnect) {
+      remaining = stream_pool::preconnect_need(
+          job->num_streams(), group_->HandedOutStreamSocketCount(),
+          group_->IdleStreamSocketCount());
+      CHECK_GT(remaining, 0u);
+    }
+    jobs_->enqueue_preconnect(id, remaining);
   }
-
-  if (job->respect_limits() == RespectLimits::kIgnore) {
-    limit_ignoring_jobs_.emplace(job);
-  }
-
-  if (!job->enable_ip_based_pooling_for_h2()) {
-    ip_based_pooling_disabling_jobs_.emplace(job);
-  }
+  const bool ignore_limits = job->respect_limits() == RespectLimits::kIgnore;
+  jobs_->set_exceptions(id, ignore_limits,
+                        !job->enable_ip_based_pooling_for_h2());
 
   quic_version_ = job->quic_version();
   RestrictAllowedProtocols(job->allowed_alpns());
@@ -1083,7 +1023,7 @@ void HttpStreamPool::AttemptManager::StartInternal(Job* job) {
     MaybeRunTcpBasedAttemptDelayTimer();
   }
 
-  if (service_endpoint_request_ || service_endpoint_request_finished_) {
+  if (service_endpoint_request_ || attempts_->dns_finished) {
     MaybeAttemptQuic();
     MaybeAttemptTcpBased();
   } else {
@@ -1131,13 +1071,13 @@ void HttpStreamPool::AttemptManager::RestrictAllowedProtocols(
 
 void HttpStreamPool::AttemptManager::
     MaybeChangeServiceEndpointRequestPriority() {
-  if (service_endpoint_request_ && !service_endpoint_request_finished_) {
+  if (service_endpoint_request_ && !attempts_->dns_finished) {
     service_endpoint_request_->ChangeRequestPriority(GetPriority());
   }
 }
 
 void HttpStreamPool::AttemptManager::ProcessServiceEndpointChanges() {
-  CHECK(!is_shutting_down());
+  CHECK(attempts_->availability == Availability::Available);
   CHECK(service_endpoint_request_);
 
   // The order of the following checks is important, see the following comments.
@@ -1148,7 +1088,7 @@ void HttpStreamPool::AttemptManager::ProcessServiceEndpointChanges() {
   // trigger HTTP -> HTTPS upgrade when HTTPS RR is received during the endpoint
   // resolution.
   if (!is_using_tls_ && !service_endpoint_request_->EndpointsCryptoReady() &&
-      !service_endpoint_request_finished_) {
+      !attempts_->dns_finished) {
     return;
   }
 
@@ -1292,7 +1232,7 @@ void HttpStreamPool::AttemptManager::MaybeNotifySSLConfigReady() {
 }
 
 void HttpStreamPool::AttemptManager::MaybeAttemptQuic() {
-  if (!scheduler_->can_consider_quic(CanUseQuic())) {
+  if (!attempts_->may_attempt_quic(CanUseQuic())) {
     return;
   }
 
@@ -1304,7 +1244,7 @@ void HttpStreamPool::AttemptManager::MaybeAttemptQuic() {
   std::optional<QuicEndpoint> endpoint = GetQuicEndpointToAttempt();
   using Action = stream_pool_attempts::QuicStartAction;
   switch (stream_pool_attempts::quic_start_action(
-      endpoint.has_value(), service_endpoint_request_finished_)) {
+      endpoint.has_value(), attempts_->dns_finished)) {
     case Action::Wait:
       return;
     case Action::Start:
@@ -1335,11 +1275,11 @@ void HttpStreamPool::AttemptManager::MaybeAttemptTcpBased() {
     std::optional<IPEndPoint> ip_endpoint =
         ip_endpoint_state_tracker_.GetIPEndPointToAttemptTcpBased();
     if (!ip_endpoint.has_value()) {
-      const auto error = scheduler_->tcp_endpoints_exhausted(
-          service_endpoint_request_finished_, !tcp_based_attempt_slots_.empty(),
-          !!quic_attempt_);
-      if (error.present) {
-        HandleFinalError(error.value);
+      if (attempts_->no_endpoint(tcp_based_attempt_slots_.size(),
+                                 quic_attempt_ != nullptr)) {
+        // Tried all endpoints.
+        CHECK(attempts_->has_tcp_error);
+        HandleFinalError(attempts_->tcp_error);
       }
       return;
     }
@@ -1358,13 +1298,12 @@ void HttpStreamPool::AttemptManager::MaybeAttemptTcpBased() {
 void HttpStreamPool::AttemptManager::CreateAndStartTcpBasedAttempt(
     IPEndPoint ip_endpoint,
     TcpBasedAttemptSlot* slot) {
-  if (!initial_attempt_state_.has_value() &&
-      scheduler_->tcp_has_not_started()) {
+  if (attempts_->tcp == TcpState::NotStarted) {
     SetInitialAttemptState();
-    scheduler_->mark_tcp_started();
+    attempts_->mark_tcp_started();
   }
 
-  CHECK(!preconnect_jobs_.empty() || group_->IdleStreamSocketCount() == 0);
+  CHECK(jobs_->preconnect_count() != 0 || group_->IdleStreamSocketCount() == 0);
 
   auto attempt =
       std::make_unique<TcpBasedAttempt>(this, slot, std::move(ip_endpoint));
@@ -1386,17 +1325,15 @@ HttpStreamPool::AttemptManager::FindTcpBasedAttemptSlot(
     return it->get();
   }
 
-  const bool ipv4 = ip_endpoint.address().IsIPv4();
-  if (!ipv4 && !ip_endpoint.address().IsIPv6()) {
-    return nullptr;
+  for (auto& slot : tcp_based_attempt_slots_) {
+    if (ip_endpoint.address().IsIPv4() && !slot->ipv4_attempt()) {
+      return slot.get();
+    }
+    if (ip_endpoint.address().IsIPv6() && !slot->ipv6_attempt()) {
+      return slot.get();
+    }
   }
-  const auto slots = GetTcpSlotStates();
-  const size_t index = stream_pool_attempts::find_reusable_slot(
-      rust::Slice<const stream_pool_attempts::SlotState>(slots), ipv4);
-  if (index == slots.size()) {
-    return nullptr;
-  }
-  return std::next(tcp_based_attempt_slots_.begin(), index)->get();
+  return nullptr;
 }
 
 void HttpStreamPool::AttemptManager::CancelTcpBasedAttemptSlot(
@@ -1412,10 +1349,10 @@ void HttpStreamPool::AttemptManager::CancelTcpBasedAttemptSlot(
 
 bool HttpStreamPool::AttemptManager::IsTcpBasedAttemptReady() {
   CanAttemptResult can_attempt = CanAttemptConnection();
-  if (can_attempt == CanAttemptResult::kAttempt && ShouldRespectLimits()) {
+  if (can_attempt == CanAttemptResult::Attempt && ShouldRespectLimits()) {
     pool()->UpdateExpandabilityBeforeAllocation();
     if (pool()->ReachedMaxStreamLimit()) {
-      can_attempt = CanAttemptResult::kReachedPoolLimit;
+      can_attempt = CanAttemptResult::ReachedPoolLimit;
     }
   }
   // TODO(crbug.com/383606724): Consider removing these trace and net log event
@@ -1427,8 +1364,8 @@ bool HttpStreamPool::AttemptManager::IsTcpBasedAttemptReady() {
         return base::DictValue().Set("can_attempt",
                                      static_cast<int>(can_attempt));
       });
-  switch (can_attempt) {
-    case CanAttemptResult::kAttempt:
+  switch (stream_pool::ready_action(can_attempt)) {
+    case Ready::Start:
       // If we ignore stream limits and the pool's limit has already reached,
       // try to close as much as possible.
       while (pool()->ReachedMaxStreamLimit()) {
@@ -1438,11 +1375,9 @@ bool HttpStreamPool::AttemptManager::IsTcpBasedAttemptReady() {
         }
       }
       return true;
-    case CanAttemptResult::kNoPendingJob:
+    case Ready::Wait:
       return false;
-    case CanAttemptResult::kTcpWaitingOnUdp:
-      return false;
-    case CanAttemptResult::kThrottledForSpdy:
+    case Ready::Throttle:
       // TODO(crbug.com/346835898): Consider throttling less aggressively (e.g.
       // allow TCP handshake but throttle TLS handshake) so that endpoints we've
       // used HTTP/2 on aren't penalised on slow or lossy connections.
@@ -1453,18 +1388,15 @@ bool HttpStreamPool::AttemptManager::IsTcpBasedAttemptReady() {
                            base::Unretained(this)));
       }
       return false;
-    case CanAttemptResult::kReachedGroupLimit: {
-      const auto slots = GetTcpSlotStates();
-      if (stream_pool_attempts::can_start_fallback(
-              rust::Slice<const stream_pool_attempts::SlotState>(slots))) {
+    case Ready::GroupLimit:
+      if (CanStartFallbackTcpBasedAttempt()) {
         return true;
       }
       // TODO(crbug.com/346835898): Better to handle cases where we partially
       // attempted some connections.
       NotifyPreconnectsComplete(ERR_PRECONNECT_MAX_SOCKET_LIMIT);
       return false;
-    }
-    case CanAttemptResult::kReachedPoolLimit:
+    case Ready::Reclaim:
       while (pool()->TotalIdleStreamCount() > 0) {
         if (!pool()->CloseOneIdleStreamSocket()) {
           break;
@@ -1486,31 +1418,20 @@ bool HttpStreamPool::AttemptManager::IsTcpBasedAttemptReady() {
         return false;
       }
       return true;
-    case CanAttemptResult::kTcpNotAllowed:
-      return false;
-    case CanAttemptResult::kUdpSucceeded:
-      return false;
-    case CanAttemptResult::kShuttingDown:
-      return false;
   }
+  NOTREACHED();
 }
 
-std::vector<stream_pool_attempts::SlotState>
-HttpStreamPool::AttemptManager::GetTcpSlotStates() const {
-  using SlotAttempt = stream_pool_attempts::SlotAttempt;
-  auto state_of = [](const TcpBasedAttempt* attempt) {
-    if (!attempt) {
-      return SlotAttempt::Absent;
-    }
-    return attempt->is_slow() ? SlotAttempt::Slow : SlotAttempt::Active;
-  };
-  std::vector<stream_pool_attempts::SlotState> states;
-  states.reserve(tcp_based_attempt_slots_.size());
+bool HttpStreamPool::AttemptManager::CanStartFallbackTcpBasedAttempt() const {
   for (const auto& slot : tcp_based_attempt_slots_) {
-    states.push_back(
-        {state_of(slot->ipv4_attempt()), state_of(slot->ipv6_attempt())});
+    const auto* v4 = slot->ipv4_attempt();
+    const auto* v6 = slot->ipv6_attempt();
+    if (stream_pool::can_fallback(v4 != nullptr, v4 && v4->is_slow(),
+                                  v6 != nullptr, v6 && v6->is_slow())) {
+      return true;
+    }
   }
-  return states;
+  return false;
 }
 
 size_t HttpStreamPool::AttemptManager::NonSlowTcpBasedAttemptCount() const {
@@ -1523,45 +1444,35 @@ size_t HttpStreamPool::AttemptManager::NonSlowTcpBasedAttemptCount() const {
 
 HttpStreamPool::AttemptManager::CanAttemptResult
 HttpStreamPool::AttemptManager::CanAttemptConnection() const {
-  const stream_pool_attempts::TcpDemand demand = {
-      .request_jobs = request_jobs_.size(),
-      .max_preconnect_attempts = CalculateMaxPreconnectCount(),
-      .non_slow_slots = NonSlowTcpBasedAttemptCount(),
-      .tcp_allowed = CanUseTcpBasedProtocols(),
-      .quic_allowed = CanUseQuic(),
-      .using_tls = is_using_tls_,
-  };
-  const bool respect_limits = ShouldRespectLimits();
-  const stream_pool_attempts::TcpLimits limits = {
-      .respect_limits = respect_limits,
-      .group_at_limit = respect_limits && group_->ReachedMaxStreamLimit(),
-      .pool_at_limit = respect_limits && pool()->ReachedMaxStreamLimit(),
-  };
-
-  using SpdySupport = stream_pool_attempts::SpdySupport;
-  auto support = [](bool supported) {
-    return supported ? SpdySupport::Supported : SpdySupport::Unsupported;
-  };
-  auto admission = scheduler_->tcp_admission(
-      demand, supports_spdy_ ? support(*supports_spdy_) : SpdySupport::Unknown,
-      limits);
-  if (admission.needs_spdy_support) {
-    // Load HttpServerProperties only when the scheduler finds unmet demand.
-    admission =
-        scheduler_->tcp_admission(demand, support(SupportsSpdy()), limits);
+  auto gate = attempts_->precheck(CanUseTcpBasedProtocols(), CanUseQuic());
+  if (gate != CanAttemptResult::Attempt) {
+    return gate;
   }
-  if (admission.result == CanAttemptResult::kThrottledForSpdy) {
+  const size_t fast = NonSlowTcpBasedAttemptCount();
+  if (stream_pool::enough_attempts(jobs_->request_count(),
+                                   CalculateMaxPreconnectCount(), fast)) {
+    return CanAttemptResult::NoPendingJob;
+  }
+
+  // Read HttpServerProperties only when another connection is needed.
+  const bool supports_spdy = SupportsSpdy();
+  CHECK(!supports_spdy || is_using_tls_);
+  const bool respect = ShouldRespectLimits();
+  gate = attempts_->check_limits(fast, supports_spdy, respect,
+                                 respect && group_->ReachedMaxStreamLimit(),
+                                 respect && pool()->ReachedMaxStreamLimit());
+  if (gate == CanAttemptResult::ThrottledForSpdy) {
     DCHECK(!HasAvailableSpdySession());
   }
-  return admission.result;
+  return gate;
 }
 
 bool HttpStreamPool::AttemptManager::ShouldRespectLimits() const {
-  return limit_ignoring_jobs_.empty();
+  return jobs_->ignoring_limits() == 0;
 }
 
 bool HttpStreamPool::AttemptManager::IsIpBasedPoolingEnabledForH2() const {
-  return ip_based_pooling_disabling_jobs_.empty();
+  return jobs_->pooling_enabled();
 }
 
 bool HttpStreamPool::AttemptManager::SupportsSpdy() const {
@@ -1575,11 +1486,7 @@ bool HttpStreamPool::AttemptManager::SupportsSpdy() const {
 }
 
 size_t HttpStreamPool::AttemptManager::CalculateMaxPreconnectCount() const {
-  size_t num_streams = 0;
-  for (const auto& job : preconnect_jobs_) {
-    num_streams = std::max(num_streams, job->NumRequiredTcpAttempts());
-  }
-  return num_streams;
+  return jobs_->max_tcp_attempts();
 }
 
 std::optional<QuicEndpoint>
@@ -1616,7 +1523,7 @@ HttpStreamPool::AttemptManager::GetQuicEndpointToAttempt() {
 void HttpStreamPool::AttemptManager::HandleFinalError(int error) {
   // `this` may already be failing, e.g. IP address change happens while failing
   // for a different reason.
-  if (!scheduler_->begin_failure(error)) {
+  if (!attempts_->fail(error)) {
     return;
   }
   service_endpoint_request_.reset();
@@ -1634,8 +1541,8 @@ void HttpStreamPool::AttemptManager::HandleFinalError(int error) {
   NotifyRequestJobsOfFailure();
 
   CHECK(tcp_based_attempt_slots_.empty());
-  CHECK(request_jobs_.empty());
-  CHECK(preconnect_jobs_.empty());
+  CHECK(jobs_->request_count() == 0);
+  CHECK(jobs_->preconnect_count() == 0);
   CHECK(!quic_attempt_);
 
   group_->OnAttemptManagerShuttingDown(this);
@@ -1643,8 +1550,7 @@ void HttpStreamPool::AttemptManager::HandleFinalError(int error) {
 }
 
 void HttpStreamPool::AttemptManager::NotifyRequestJobsOfFailure() {
-  CHECK_EQ(scheduler_->availability(),
-           stream_pool_attempts::Availability::Failing);
+  CHECK_EQ(attempts_->availability, Availability::Failing);
 
   const int error = final_error_to_notify_jobs();
   while (Job* job = ExtractFirstJobToNotify()) {
@@ -1656,8 +1562,7 @@ void HttpStreamPool::AttemptManager::NotifySingleRequestJobOfFailure(
     Job& job,
     int error,
     const ConnectionAttempts& connection_attempts) {
-  CHECK_EQ(scheduler_->availability(),
-           stream_pool_attempts::Availability::Failing);
+  CHECK_EQ(attempts_->availability, Availability::Failing);
 
   job.AddConnectionAttempts(connection_attempts);
 
@@ -1679,50 +1584,29 @@ void HttpStreamPool::AttemptManager::NotifySingleRequestJobOfFailure(
 }
 
 void HttpStreamPool::AttemptManager::NotifyPreconnectsComplete(int rv) {
-  while (!preconnect_jobs_.empty()) {
-    NotifyJobOfPreconnectComplete(preconnect_jobs_.begin(), rv);
+  while (const uintptr_t id = jobs_->next_preconnect(0, false)) {
+    NotifyJobOfPreconnectComplete(id, rv);
   }
-
-  // TODO(crbug.com/414173943): Start draining if there is no request/preconnect
-  // jobs.
-
-  // TODO(crbug.com/396998469): Do we still need this? Remove if this is not
-  // needed.
   MaybeCompleteLater();
 }
 
 void HttpStreamPool::AttemptManager::ProcessPreconnectsAfterTcpAttemptComplete(
     int rv) {
-  for (auto preconnect_it = preconnect_jobs_.begin();
-       preconnect_it != preconnect_jobs_.end();) {
-    auto current_it = preconnect_it;
-    ++preconnect_it;
-    Job* job = current_it->get();
-    if (job->type() == JobType::kAltSvcQuicPreconnect) {
-      continue;
-    }
-    job->OnPreconnectTcpAttemptComplete();
-    if (job->IsPreconnectTcpAttemptComplete()) {
-      // Since jobs complete asynchronously, this cannot modify `next`.
-      NotifyJobOfPreconnectComplete(current_it, rv);
-    }
+  // Callbacks are posted. Resume after the last notified identity so each
+  // remaining preconnect observes exactly one TCP completion.
+  uintptr_t after = 0;
+  while (const uintptr_t id = jobs_->next_preconnect(after, true)) {
+    after = id;
+    NotifyJobOfPreconnectComplete(id, rv);
   }
-
-  // TODO(crbug.com/414173943): Start draining if there is no request/preconnect
-  // jobs.
-
-  // TODO(crbug.com/396998469): Do we still need this? Remove if this is not
-  // needed.
-  if (preconnect_jobs_.empty()) {
+  if (jobs_->preconnect_count() == 0) {
     MaybeCompleteLater();
   }
 }
 
-void HttpStreamPool::AttemptManager::NotifyJobOfPreconnectComplete(
-    PreconnectJobs::iterator job_it,
-    int rv) {
-  DCHECK(job_it != preconnect_jobs_.end());
-  Job* raw_job = job_it->get();
+void HttpStreamPool::AttemptManager::NotifyJobOfPreconnectComplete(uintptr_t id,
+                                                                   int rv) {
+  Job* raw_job = native_jobs_.at(id);
 
   TRACE_EVENT("net.stream", "Job::OnPreconnectComplete", raw_job->flow(),
               "result", rv);
@@ -1730,7 +1614,6 @@ void HttpStreamPool::AttemptManager::NotifyJobOfPreconnectComplete(
                       "AttemptManager::NotifyJobOfPreconnectComplete", track_,
                       NetLogWithSourceToFlow(raw_job->request_net_log()));
 
-  preconnect_jobs_.erase(job_it);
   OnJobDone(raw_job);
   raw_job->OnPreconnectComplete(rv);
 }
@@ -1739,7 +1622,7 @@ void HttpStreamPool::AttemptManager::CreateTextBasedStreamAndNotify(
     std::unique_ptr<StreamSocket> stream_socket,
     StreamSocketHandle::SocketReuseType reuse_type,
     LoadTimingInfo::ConnectTiming connect_timing) {
-  CHECK(!request_jobs_.empty());
+  CHECK(jobs_->request_count() != 0);
 
   NextProto negotiated_protocol = stream_socket->GetNegotiatedProtocol();
   CHECK_NE(negotiated_protocol, NextProto::kProtoHTTP2);
@@ -1758,17 +1641,9 @@ void HttpStreamPool::AttemptManager::CreateTextBasedStreamAndNotify(
 }
 
 void HttpStreamPool::AttemptManager::OnJobDone(Job* job) {
-  // `job` should already have been removed from the main job lists.
-  DCHECK(
-      request_jobs_
-          .FindIf(base::BindRepeating(
-              [](Job* job, raw_ptr<Job> other_job) { return other_job == job; },
-              job))
-          .is_null());
-  DCHECK(!preconnect_jobs_.contains(job));
-
-  limit_ignoring_jobs_.erase(job);
-  ip_based_pooling_disabling_jobs_.erase(job);
+  const auto id = reinterpret_cast<uintptr_t>(job);
+  jobs_->finish(id);
+  native_jobs_.erase(id);
   if (!job->is_preconnect()) {
     // MaybeStartDraining() is only called for non-preconnects. That does mean
     // slow QUIC attempts will never be cancelled at this layer unless there's a
@@ -1800,8 +1675,7 @@ bool HttpStreamPool::AttemptManager::HasAvailableSpdySession() const {
 }
 
 void HttpStreamPool::AttemptManager::MaybeStartDraining() {
-  if (!scheduler_->begin_draining(!request_jobs_.empty() ||
-                                  !preconnect_jobs_.empty())) {
+  if (!attempts_->drain(jobs_->request_count(), jobs_->preconnect_count())) {
     return;
   }
   service_endpoint_request_.reset();
@@ -1825,11 +1699,11 @@ void HttpStreamPool::AttemptManager::MaybeStartDraining() {
 void HttpStreamPool::AttemptManager::MaybeCreateSpdyStreamAndNotify(
     base::WeakPtr<SpdySession> spdy_session,
     SessionSource session_source) {
-  if (request_jobs_.empty()) {
+  if (jobs_->request_count() == 0) {
     return;
   }
 
-  CHECK(!is_shutting_down());
+  CHECK(attempts_->availability == Availability::Available);
   CHECK(spdy_session);
   CHECK(spdy_session->IsAvailable());
 
@@ -1837,7 +1711,7 @@ void HttpStreamPool::AttemptManager::MaybeCreateSpdyStreamAndNotify(
       http_network_session()->spdy_session_pool()->GetDnsAliasesForSessionKey(
           spdy_session_key());
 
-  std::vector<std::unique_ptr<SpdyHttpStream>> streams(request_jobs_.size());
+  std::vector<std::unique_ptr<SpdyHttpStream>> streams(jobs_->request_count());
   std::ranges::generate(streams, [&] {
     return std::make_unique<SpdyHttpStream>(spdy_session, net_log().source(),
                                             dns_aliases);
@@ -1849,24 +1723,24 @@ void HttpStreamPool::AttemptManager::MaybeCreateSpdyStreamAndNotify(
     NotifyStreamReady(std::move(stream), NextProto::kProtoHTTP2,
                       session_source);
   }
-  CHECK(request_jobs_.empty());
+  CHECK(jobs_->request_count() == 0);
 }
 
 void HttpStreamPool::AttemptManager::MaybeCreateQuicStreamAndNotify(
     QuicChromiumClientSession* quic_session,
     SessionSource session_source) {
-  if (request_jobs_.empty()) {
+  if (jobs_->request_count() == 0) {
     return;
   }
 
-  CHECK(!is_shutting_down());
+  CHECK(attempts_->availability == Availability::Available);
   CHECK(quic_session);
 
   base::flat_set<std::string> dns_aliases =
       quic_session->GetDnsAliasesForSessionKey(
           quic_session_alias_key().session_key());
 
-  std::vector<std::unique_ptr<QuicHttpStream>> streams(request_jobs_.size());
+  std::vector<std::unique_ptr<QuicHttpStream>> streams(jobs_->request_count());
   std::ranges::generate(streams, [&] {
     return std::make_unique<QuicHttpStream>(
         quic_session->CreateHandle(stream_key().destination()), dns_aliases);
@@ -1877,7 +1751,7 @@ void HttpStreamPool::AttemptManager::MaybeCreateQuicStreamAndNotify(
     streams.pop_back();
     NotifyStreamReady(std::move(stream), NextProto::kProtoQUIC, session_source);
   }
-  CHECK(request_jobs_.empty());
+  CHECK(jobs_->request_count() == 0);
 }
 
 void HttpStreamPool::AttemptManager::NotifyStreamReady(
@@ -1898,7 +1772,7 @@ void HttpStreamPool::AttemptManager::HandleSpdySessionReady(
     base::WeakPtr<SpdySession> spdy_session,
     StreamSocketCloseReason refresh_group_reason) {
   CHECK(!group_->force_quic());
-  CHECK(!is_shutting_down());
+  CHECK(attempts_->availability == Availability::Available);
   CHECK(spdy_session);
   CHECK(spdy_session->IsAvailable());
 
@@ -1920,7 +1794,7 @@ void HttpStreamPool::AttemptManager::HandleSpdySessionReady(
 void HttpStreamPool::AttemptManager::HandleQuicSessionReady(
     QuicChromiumClientSession* quic_session,
     StreamSocketCloseReason refresh_group_reason) {
-  CHECK(!is_shutting_down());
+  CHECK(attempts_->availability == Availability::Available);
   CHECK(!quic_attempt_);
   CHECK(quic_session);
   // TODO(crbug.com/415488524): Change to DCHECK once we confirm the bug is
@@ -1943,19 +1817,11 @@ void HttpStreamPool::AttemptManager::HandleQuicSessionReady(
 }
 
 HttpStreamPool::Job* HttpStreamPool::AttemptManager::ExtractFirstJobToNotify() {
-  if (request_jobs_.empty()) {
+  const uintptr_t id = jobs_->take_request();
+  if (id == 0) {
     return nullptr;
   }
-  Job* job = RemoveJobFromQueue(request_jobs_.FirstMax());
-  return job;
-}
-
-HttpStreamPool::Job* HttpStreamPool::AttemptManager::RemoveJobFromQueue(
-    JobQueue::Pointer job_pointer) {
-  // If the extracted job is the last job that ignores the limit, cancel
-  // in-flight attempts until the active stream count goes down to the limit.
-  Job* job = request_jobs_.Erase(job_pointer).get();
-  limit_ignoring_jobs_.erase(job);
+  Job* job = native_jobs_.at(id);
   if (ShouldRespectLimits()) {
     while (group_->ActiveStreamSocketCount() >
                pool()->max_stream_sockets_per_group() &&
@@ -1964,26 +1830,13 @@ HttpStreamPool::Job* HttpStreamPool::AttemptManager::RemoveJobFromQueue(
     }
   }
 
-  // Remove Job from other lists as well.
   OnJobDone(job);
   return job;
 }
 
 void HttpStreamPool::AttemptManager::SetJobPriority(Job* job,
                                                     RequestPriority priority) {
-  for (JobQueue::Pointer pointer = request_jobs_.FirstMax(); !pointer.is_null();
-       pointer = request_jobs_.GetNextTowardsLastMin(pointer)) {
-    if (pointer.value() == job) {
-      if (pointer.priority() == priority) {
-        break;
-      }
-
-      raw_ptr<Job> entry = request_jobs_.Erase(pointer);
-      request_jobs_.Insert(std::move(entry), priority);
-      break;
-    }
-  }
-
+  jobs_->reprioritize(reinterpret_cast<uintptr_t>(job), priority);
   MaybeChangeServiceEndpointRequestPriority();
 }
 
@@ -2023,51 +1876,53 @@ void HttpStreamPool::AttemptManager::HandleTcpBasedAttemptFailure(
   if (tcp_based_attempt->is_aborted()) {
     CHECK_EQ(rv, ERR_ABORTED);
     // TODO(crbug.com/403373872): Reduce this failure.
-    scheduler_->record_aborted_tcp_attempt(rv);
+    attempts_->record_tcp_error(ERR_ABORTED);
     return;
   }
 
   ProcessPreconnectsAfterTcpAttemptComplete(rv);
 
-  using Kind = stream_pool_attempts::TcpFailureKind;
-  Kind kind = Kind::Network;
-  if (rv == ERR_SSL_CLIENT_AUTH_CERT_NEEDED) {
-    kind = Kind::ClientAuth;
-  } else if (IsCertificateError(rv)) {
-    kind = Kind::Certificate;
+  const auto failure = attempts_->tcp_failure(rv, IsCertificateError(rv));
+  if (failure == TcpFailure::Ignore) {
+    return;
+  }
+  if (failure == TcpFailure::NeedClientAuth) {
+    CHECK(is_using_tls_);
+    client_auth_cert_info_ = tcp_based_attempt->attempt()->GetCertRequestInfo();
+    tcp_based_attempt.reset();
+    HandleFinalError(rv);
+    return;
   }
 
-  using Action = stream_pool_attempts::TcpFailureAction;
-  switch (scheduler_->tcp_failed(kind, rv)) {
-    case Action::Ignore:
-      return;
-    case Action::Retry:
-      tcp_based_attempt.reset();
-      MaybeAttemptTcpBased();
-      return;
-    case Action::ReportClientAuth:
-      CHECK(is_using_tls_);
-      client_auth_cert_info_ =
-          tcp_based_attempt->attempt()->GetCertRequestInfo();
-      break;
-    case Action::ReportCertificate: {
-      CHECK(is_using_tls_);
-      CHECK(tcp_based_attempt->attempt()->stream_socket());
-      SSLInfo ssl_info;
-      CHECK(
-          tcp_based_attempt->attempt()->stream_socket()->GetSSLInfo(&ssl_info));
-      cert_error_ssl_info_ = ssl_info;
-      break;
-    }
+  if (failure == TcpFailure::Certificate) {
+    // When a certificate error happened for an attempt, notifies all jobs of
+    // the error.
+    CHECK(is_using_tls_);
+    CHECK(tcp_based_attempt->attempt()->stream_socket());
+    SSLInfo ssl_info;
+    bool has_ssl_info =
+        tcp_based_attempt->attempt()->stream_socket()->GetSSLInfo(&ssl_info);
+    CHECK(has_ssl_info);
+    cert_error_ssl_info_ = ssl_info;
+    tcp_based_attempt.reset();
+    HandleFinalError(rv);
+    return;
   }
+
+  DCHECK_EQ(failure, TcpFailure::Retry);
   tcp_based_attempt.reset();
-  HandleFinalError(rv);
+  // Try to connect to a different destination, if any.
+  // TODO(crbug.com/383606724): Figure out better way to make connection
+  // attempts, see the review comment at
+  // https://chromium-review.googlesource.com/c/chromium/src/+/6160855/comment/60e04065_805b0b89/
+  MaybeAttemptTcpBased();
 }
 
 void HttpStreamPool::AttemptManager::OnSpdyThrottleDelayPassed() {
   TRACE_EVENT_INSTANT("net.stream", "AttemptManager::OnSpdyThrottleDelayPassed",
                       track_);
-  scheduler_->spdy_throttle_elapsed();
+  CHECK(!attempts_->throttle_passed);
+  attempts_->throttle_elapsed();
   MaybeAttemptTcpBased();
 }
 
@@ -2081,15 +1936,14 @@ base::TimeDelta HttpStreamPool::AttemptManager::GetTcpBasedAttemptDelay() {
 }
 
 void HttpStreamPool::AttemptManager::UpdateTcpBasedAttemptState() {
-  if (scheduler_->tcp_blocked() && !CanUseQuic()) {
+  if (attempts_->blocked && !CanUseQuic()) {
     CancelTcpBasedAttemptDelayTimer();
   }
 }
 
 void HttpStreamPool::AttemptManager::MaybeRunTcpBasedAttemptDelayTimer() {
-  if (!scheduler_->should_start_tcp_delay(
-          tcp_based_attempt_delay_timer_.IsRunning(),
-          CanUseTcpBasedProtocols())) {
+  if (!attempts_->start_delay(tcp_based_attempt_delay_timer_.IsRunning(),
+                              CanUseTcpBasedProtocols())) {
     return;
   }
   CHECK(!tcp_based_attempt_delay_.is_zero());
@@ -2100,7 +1954,7 @@ void HttpStreamPool::AttemptManager::MaybeRunTcpBasedAttemptDelayTimer() {
 }
 
 void HttpStreamPool::AttemptManager::CancelTcpBasedAttemptDelayTimer() {
-  scheduler_->unblock_tcp();
+  attempts_->allow_tcp();
   tcp_based_attempt_delay_timer_.Stop();
 }
 
@@ -2114,7 +1968,8 @@ void HttpStreamPool::AttemptManager::OnTcpBasedAttemptDelayPassed() {
                  static_cast<int>(tcp_based_attempt_delay_.InMilliseconds()));
         return dict;
       });
-  scheduler_->tcp_delay_elapsed();
+  CHECK(attempts_->blocked);
+  attempts_->allow_tcp();
   MaybeAttemptTcpBased();
 }
 
@@ -2141,8 +1996,7 @@ bool HttpStreamPool::AttemptManager::IsEchEnabled() const {
 }
 
 void HttpStreamPool::AttemptManager::MaybeMarkQuicBroken() {
-  const auto candidate = scheduler_->quic_result_for_brokenness();
-  if (!candidate.present || !IsQuicErrorBrokenable(candidate.value)) {
+  if (!attempts_->mark_quic_broken()) {
     return;
   }
 
@@ -2172,8 +2026,9 @@ base::DictValue HttpStreamPool::AttemptManager::GetTcpBasedAttemptSlotsAsValue()
 }
 
 bool HttpStreamPool::AttemptManager::CanComplete() const {
-  return request_jobs_.empty() && preconnect_jobs_.empty() &&
-         tcp_based_attempt_slots_.empty() && !quic_attempt_;
+  return stream_pool::can_complete(
+      jobs_->request_count(), jobs_->preconnect_count(),
+      tcp_based_attempt_slots_.size(), !!quic_attempt_);
 }
 
 void HttpStreamPool::AttemptManager::MaybeComplete() {
@@ -2181,8 +2036,9 @@ void HttpStreamPool::AttemptManager::MaybeComplete() {
     return;
   }
 
-  CHECK(limit_ignoring_jobs_.empty());
-  CHECK(ip_based_pooling_disabling_jobs_.empty());
+  CHECK(jobs_->ignoring_limits() == 0);
+  CHECK(jobs_->pooling_enabled());
+  CHECK(native_jobs_.empty());
 
   MaybeMarkQuicBroken();
 

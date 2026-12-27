@@ -7,12 +7,21 @@
 
 #include "base/time/time.h"
 #include "net/base/net_export.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace quic_session_connectivity {
+struct ClockSkew;
+}
 
 class NET_EXPORT_PRIVATE QuicClockSkewDetector {
  public:
   QuicClockSkewDetector(base::TimeTicks ticks_time, base::Time wall_time);
+
+  QuicClockSkewDetector(const QuicClockSkewDetector& other);
+  QuicClockSkewDetector& operator=(const QuicClockSkewDetector& other);
+  ~QuicClockSkewDetector();
 
   // Returns true if the delta between |wall_now| and |last_wall_time_| is
   // more than one second larger than the delta between |ticks_now| and
@@ -20,9 +29,7 @@ class NET_EXPORT_PRIVATE QuicClockSkewDetector {
   bool ClockSkewDetected(base::TimeTicks ticks_now, base::Time wall_now);
 
  private:
-  // Clock skew detection members
-  base::TimeTicks last_ticks_time_;
-  base::Time last_wall_time_;
+  rust::Box<quic_session_connectivity::ClockSkew> state_;
 };
 
 }  // namespace net

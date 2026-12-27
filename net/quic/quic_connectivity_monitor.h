@@ -11,8 +11,13 @@
 #include "base/numerics/clamped_math.h"
 #include "net/base/network_handle.h"
 #include "net/quic/quic_chromium_client_session.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace quic_session_connectivity {
+struct Monitor;
+}
 
 // Responsible for monitoring path degrading detection/recovery events on the
 // default network interface.
@@ -83,40 +88,7 @@ class NET_EXPORT_PRIVATE QuicConnectivityMonitor
   void OnSessionRemoved(QuicChromiumClientSession* session) override;
 
  private:
-  // Size chosen per net.QuicSession.WriteError histogram.
-  using WriteErrorMap = base::flat_map<int, size_t>;
-  // The most common QuicErrorCode cared by this monitor is:
-  // QUIC_PUBLIC_RESET by the peer, or
-  // QUIC_PACKET_WRITE_ERROR/QUIC_TOO_MANY_RTOS by self.
-  using QuicErrorCodeMap = base::flat_map<quic::QuicErrorCode, size_t>;
-
-  // If handles::NetworkHandle is not supported, always set to
-  // handles::kInvalidNetworkHandle.
-  handles::NetworkHandle default_network_;
-  // Sessions that are currently degrading on the |default_network_|.
-  std::set<raw_ptr<QuicChromiumClientSession, SetExperimental>>
-      degrading_sessions_;
-  // Sessions that are currently active on the |default_network_|.
-  std::set<raw_ptr<QuicChromiumClientSession, SetExperimental>>
-      active_sessions_;
-
-  // Number of sessions that have been active or created during the period of
-  // a speculative connectivity failure.
-  // The period of a speculative connectivity failure
-  // - starts by the earliest detection of path degradation or a connectivity
-  //   related packet write error,
-  // - ends immediately by the detection of path recovery or a network change.
-  // Use clamped math to cap number of sessions at INT_MAX.
-  std::optional<base::ClampedNumeric<int>>
-      num_sessions_active_during_current_speculative_connectivity_failure_;
-  // Total number of sessions that has been degraded before any recovery,
-  // including no longer active sessions.
-  // Use clamped math to cap number of sessions at INT_MAX.
-  base::ClampedNumeric<int> num_all_degraded_sessions_{0};
-
-  // Map from the write error code to the corresponding number of reports.
-  WriteErrorMap write_error_map_;
-  QuicErrorCodeMap quic_error_map_;
+  rust::Box<quic_session_connectivity::Monitor> state_;
 
   base::WeakPtrFactory<QuicConnectivityMonitor> weak_factory_{this};
 };

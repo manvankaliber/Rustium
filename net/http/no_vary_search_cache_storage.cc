@@ -32,6 +32,7 @@
 #include "net/base/pickle_traits.h"
 #include "net/http/http_no_vary_search_data.h"
 #include "net/http/no_vary_search_cache.h"
+#include "net/http/cache_network_nvs_storage.rs.h"
 #include "net/http/no_vary_search_cache.rs.h"
 #include "net/http/no_vary_search_cache_storage_file_operations.h"
 
@@ -126,8 +127,9 @@ class NoVarySearchCacheStorage::Journaller final {
         storage_ptr_(std::move(storage_ptr)),
         parent_sequence_(std::move(parent_sequence)),
         writer_(std::move(writer)),
-        size_(sizeof(kJournalMagicNumber)),
-        snapshot_size_(snapshot_size) {}
+        state_(cache_nvs_storage::new_journal(sizeof(kJournalMagicNumber),
+                                              snapshot_size,
+                                              kMinimumAutoSnapshotSize)) {}
 
   ~Journaller() { DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_); }
 
@@ -138,29 +140,23 @@ class NoVarySearchCacheStorage::Journaller final {
 
     // Multiple calls to `Append()` may be pending in the task queue. After one
     // has failed the rest should be ignored.
-    if (failed_) {
+    if (state_->failed()) {
       return;
     }
 
-    // The Pickle format has a length field, but because it supports arbitrary
-    // header lengths it is not properly self-delimiting. So we need to prepend
-    // our own length field to be able to read it back reliably. It's better to
-    // do a single write to increase the chance that it will succeed or fail
-    // atomically, so pre-assemble the output.
     const auto record =
         policy::frame_record(base::SpanToRustSlice(pickle.AsBytes()));
     const base::span<const uint8_t> assembled(record);
-
     if (!writer_->Write(assembled)) {
       base::UmaHistogramBoolean("HttpCache.NoVarySearch.JournalAppendError",
                                 true);
       JournallingFailed();
       return;
     }
-    size_ += assembled.size();
-    if (policy::should_snapshot(size_, snapshot_size_,
-                                kMinimumAutoSnapshotSize)) {
-      MaybeRequestSnapshot();
+    if (state_->appended(assembled.size())) {
+      parent_sequence_->PostTask(
+          FROM_HERE, base::BindOnce(&NoVarySearchCacheStorage::TakeSnapshot,
+                                    storage_ptr_));
     }
   }
 
@@ -169,12 +165,9 @@ class NoVarySearchCacheStorage::Journaller final {
   void WriteSnapshot(base::Pickle pickle) {
     DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 
-    if (failed_) {
+    if (!state_->begin_snapshot(pickle.size())) {
       return;
     }
-
-    requested_snapshot_ = false;
-    snapshot_size_ = pickle.size();
 
     if (!PersistPickleAsSnapshot(operations_.get(), std::move(pickle))) {
       JournallingFailed();
@@ -187,33 +180,19 @@ class NoVarySearchCacheStorage::Journaller final {
       return;
     }
     writer_ = std::move(result.value());
-    size_ = sizeof(kJournalMagicNumber);
+    state_->snapshot_written();
   }
 
  private:
   // Notify NoVarySearchCacheStorage that journalling has failed and it should
   // destroy this object.
   void JournallingFailed() VALID_CONTEXT_REQUIRED(sequence_checker_) {
-    CHECK(!failed_);
-    failed_ = true;
+    state_->fail();
     // This object will be deleted shortly.
     parent_sequence_->PostTask(
         FROM_HERE,
         base::BindOnce(&NoVarySearchCacheStorage::OnJournallingFailed,
                        storage_ptr_));
-  }
-
-  // Request NoVarySearchCacheStorage to serialize the NoVarySearchCache object
-  // and call WriteSnapshot() with it.
-  void MaybeRequestSnapshot() VALID_CONTEXT_REQUIRED(sequence_checker_) {
-    if (requested_snapshot_) {
-      // TODO(https://crbug.com/399562754): Write a unit test for this line.
-      return;
-    }
-    requested_snapshot_ = true;
-    parent_sequence_->PostTask(
-        FROM_HERE,
-        base::BindOnce(&NoVarySearchCacheStorage::TakeSnapshot, storage_ptr_));
   }
 
   // The FileOperations implementation to be used for file operations.
@@ -231,18 +210,8 @@ class NoVarySearchCacheStorage::Journaller final {
   std::unique_ptr<FileOperations::Writer> writer_
       GUARDED_BY_CONTEXT(sequence_checker_);
 
-  // The current size of "journal.baj".
-  size_t size_ GUARDED_BY_CONTEXT(sequence_checker_) = 0;
-
-  // The current size of "snapshot.baf".
-  size_t snapshot_size_ GUARDED_BY_CONTEXT(sequence_checker_);
-
-  // True if journalling has failed. There may still be tasks in flight.
-  bool failed_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
-
-  // True if we've requested a snapshot since the last one. This stops us
-  // sending multiple requests.
-  bool requested_snapshot_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
+  rust::Box<cache_nvs_storage::Journal> state_
+      GUARDED_BY_CONTEXT(sequence_checker_);
 
   SEQUENCE_CHECKER(sequence_checker_);
 };

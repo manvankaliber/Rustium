@@ -55,7 +55,14 @@ mod ffi {
             throttle_download: bool,
             throttle_upload: bool,
         ) -> Box<Pipeline>;
-        fn reset(self: &mut Pipeline);
+        fn disconnect(self: &mut Pipeline);
+        fn begin_connect(self: &mut Pipeline) -> bool;
+        fn finish_connect(self: &mut Pipeline);
+        fn connect_pending(self: &Pipeline) -> bool;
+        fn note_result(self: &mut Pipeline, result: i32);
+        fn was_used(self: &Pipeline) -> bool;
+        fn read_passthrough(self: &Pipeline) -> bool;
+        fn write_passthrough(self: &Pipeline) -> bool;
         fn connect_delay(self: &Pipeline, elapsed_us: i64) -> i64;
         fn timer_plan(self: &Pipeline, upload: bool, now: i64, fired: bool) -> TimerPlan;
         fn download_empty(self: &Pipeline) -> bool;
@@ -103,7 +110,12 @@ impl Buffer {
         let capacity = if rate == 0 || latency_us == 0 {
             2 * 1024 * 1024
         } else {
-            let bdp = rate as f64 * 2.0 * (latency_us as f64 / 1_000_000.0);
+            let latency_seconds = if latency_us == i64::MAX {
+                f64::INFINITY
+            } else {
+                latency_us as f64 / 1_000_000.0
+            };
+            let bdp = rate as f64 * 2.0 * latency_seconds;
             ((2.0 * bdp) as usize).max(16 * 1024)
         };
         Self { chunks: VecDeque::new(), bytes: 0, capacity }
@@ -169,6 +181,9 @@ pub struct Pipeline {
     latency_us: i64,
     throttle_download: bool,
     throttle_upload: bool,
+    connect_pending: bool,
+    disconnected: bool,
+    was_used: bool,
     download: Buffer,
     upload: Buffer,
     inner_read_pending: bool,
@@ -186,13 +201,16 @@ fn new_pipeline(
     throttle_download: bool,
     throttle_upload: bool,
 ) -> Box<Pipeline> {
-    let latency_us = rtt_us / 2;
+    let latency_us = if rtt_us == i64::MAX { i64::MAX } else { rtt_us / 2 };
     assert!(latency_us >= 0);
     Box::new(Pipeline {
         rtt_us,
         latency_us,
         throttle_download,
         throttle_upload,
+        connect_pending: false,
+        disconnected: false,
+        was_used: false,
         download: Buffer::new(download_rate, latency_us),
         upload: Buffer::new(upload_rate, latency_us),
         inner_read_pending: false,
@@ -211,7 +229,9 @@ impl WritePlan {
 }
 
 impl Pipeline {
-    fn reset(&mut self) {
+    fn disconnect(&mut self) {
+        self.connect_pending = false;
+        self.disconnected = true;
         self.download.clear();
         self.upload.clear();
         self.inner_read_pending = false;
@@ -221,7 +241,44 @@ impl Pipeline {
         self.inner_write = InnerWrite::default();
     }
 
+    fn begin_connect(&mut self) -> bool {
+        assert!(!self.connect_pending);
+        if self.disconnected {
+            self.was_used = false;
+            self.disconnected = false;
+        }
+        self.connect_pending = self.rtt_us > 0;
+        self.connect_pending
+    }
+
+    fn finish_connect(&mut self) {
+        self.connect_pending = false;
+    }
+
+    fn connect_pending(&self) -> bool {
+        self.connect_pending
+    }
+
+    fn note_result(&mut self, result: i32) {
+        self.was_used |= result > 0;
+    }
+
+    fn was_used(&self) -> bool {
+        self.was_used
+    }
+
+    fn read_passthrough(&self) -> bool {
+        self.rtt_us <= 0 && !self.throttle_download
+    }
+
+    fn write_passthrough(&self) -> bool {
+        self.rtt_us <= 0 && !self.throttle_upload
+    }
+
     fn connect_delay(&self, elapsed_us: i64) -> i64 {
+        if self.rtt_us == i64::MAX {
+            return i64::MAX;
+        }
         self.rtt_us.saturating_sub(elapsed_us).max(0)
     }
 
@@ -230,7 +287,11 @@ impl Pipeline {
         let Some(front) = buffer.chunks.front() else {
             return TimerPlan { delay_us: -1, notify: false };
         };
-        let delay_us = front.available_at.saturating_sub(now).max(0);
+        let delay_us = if front.available_at == i64::MAX {
+            i64::MAX
+        } else {
+            front.available_at.saturating_sub(now).max(0)
+        };
         if fired && delay_us == 0 {
             TimerPlan { delay_us: -1, notify: true }
         } else {

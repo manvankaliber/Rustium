@@ -51,6 +51,7 @@
 #include "net/disk_cache/disk_cache.h"
 #include "net/disk_cache/simple/simple_version_upgrade.h"
 #include "net/http/cache_entries.rs.h"
+#include "net/http/cache_network_entry.rs.h"
 #include "net/http/http_cache_transaction.h"
 #include "net/http/http_cache_writers.h"
 #include "net/http/http_network_layer.h"
@@ -228,10 +229,18 @@ void HttpCache::DefaultBackend::SetMaxBytes(int max_bytes) {
 
 //-----------------------------------------------------------------------------
 
+struct HttpCache::ActiveEntry::RustSchedule {
+  rust::Box<cache_entry::EntrySchedule> entry =
+      cache_entry::new_entry_schedule();
+};
+
 HttpCache::ActiveEntry::ActiveEntry(base::WeakPtr<HttpCache> cache,
                                     disk_cache::Entry* entry,
                                     bool opened_in)
-    : cache_(std::move(cache)), disk_entry_(entry), opened_(opened_in) {
+    : cache_(std::move(cache)),
+      disk_entry_(entry),
+      opened_(opened_in),
+      schedule_(std::make_unique<RustSchedule>()) {
   CHECK(disk_entry_);
   cache_->active_entries_.emplace(disk_entry_->GetKey(),
                                   base::raw_ref<ActiveEntry>::from_ptr(this));
@@ -334,7 +343,7 @@ void HttpCache::ActiveEntry::RestartHeadersPhaseTransactions() {
 
 void HttpCache::ActiveEntry::RestartHeadersTransaction() {
   Transaction* headers_transaction = headers_transaction_;
-  headers_transaction_ = nullptr;
+  ClearHeadersTransaction();
   // May destroy `this`.
   headers_transaction->SetValidatingCannotProceed();
 }
@@ -1371,11 +1380,9 @@ void HttpCache::ProcessQueuedTransactions(scoped_refptr<ActiveEntry> entry) {
   // Multiple readers may finish with an entry at once, so we want to batch up
   // calls to OnProcessQueuedTransactions. This flag also tells us that we
   // should not delete the entry before OnProcessQueuedTransactions runs.
-  if (entry->will_process_queued_transactions()) {
+  if (!entry->schedule_->entry->post_queue()) {
     return;
   }
-
-  entry->set_will_process_queued_transactions(true);
 
   // Post a task instead of invoking the io callback of another transaction here
   // to avoid re-entrancy.
@@ -1404,25 +1411,27 @@ void HttpCache::ProcessAddToEntryQueueImpl(scoped_refptr<ActiveEntry> entry) {
 
 HttpCache::ParallelWritingPattern HttpCache::CanTransactionJoinExistingWriters(
     Transaction* transaction) {
-  if (transaction->method() != "GET") {
-    return PARALLEL_WRITING_NOT_JOIN_METHOD_NOT_GET;
-  }
-  if (transaction->partial()) {
-    return PARALLEL_WRITING_NOT_JOIN_RANGE;
-  }
-  if (transaction->mode() == Transaction::READ) {
-    return PARALLEL_WRITING_NOT_JOIN_READ_ONLY;
-  }
-  if (transaction->GetResponseInfo()->headers) {
-    std::optional<base::ByteSize> content_length =
+  static_assert(PARALLEL_WRITING_JOIN == 2 &&
+                PARALLEL_WRITING_NOT_JOIN_RANGE == 3 &&
+                PARALLEL_WRITING_NOT_JOIN_METHOD_NOT_GET == 4 &&
+                PARALLEL_WRITING_NOT_JOIN_READ_ONLY == 5 &&
+                PARALLEL_WRITING_NOT_JOIN_TOO_BIG_FOR_CACHE == 7);
+  const bool get = transaction->method() == "GET";
+  const bool partial = get && transaction->partial();
+  const bool read_only =
+      get && !partial && transaction->mode() == Transaction::READ;
+  bool too_big = false;
+  if (get && !partial && !read_only &&
+      transaction->GetResponseInfo()->headers) {
+    const auto length =
         transaction->GetResponseInfo()->headers->GetContentLength();
-    if (content_length && disk_cache_->MaxFileSize() >= 0 &&
-        content_length->InBytes() >
-            base::as_unsigned(disk_cache_->MaxFileSize())) {
-      return PARALLEL_WRITING_NOT_JOIN_TOO_BIG_FOR_CACHE;
+    if (length && disk_cache_->MaxFileSize() >= 0) {
+      too_big =
+          length->InBytes() > base::as_unsigned(disk_cache_->MaxFileSize());
     }
   }
-  return PARALLEL_WRITING_JOIN;
+  return static_cast<ParallelWritingPattern>(
+      cache_entry::join_pattern(get, partial, read_only, too_big));
 }
 
 void HttpCache::ProcessDoneHeadersQueue(scoped_refptr<ActiveEntry> entry) {
@@ -1561,24 +1570,21 @@ void HttpCache::MaybeLoadNoVarySearchCacheFromDisk() {
 }
 
 void HttpCache::OnProcessQueuedTransactions(scoped_refptr<ActiveEntry> entry) {
-  entry->set_will_process_queued_transactions(false);
-
-  // Note that this function should only invoke one transaction's IO callback
-  // since its possible for IO callbacks' consumers to destroy the cache/entry.
-
-  const bool has_done_headers = !entry->done_headers_queue().empty();
+  // Invoke at most one transaction callback: it may destroy the cache.
+  const bool done = !entry->done_headers_queue().empty();
   ParallelWritingPattern unused_reason;
-  const bool can_add_writers = !has_done_headers || !entry->writers() ||
-                               entry->writers()->CanAddWriters(&unused_reason);
-  switch (policy::queue_phase(has_done_headers, can_add_writers,
-                              !entry->add_to_entry_queue().empty())) {
-    case policy::QueuePhase::DoneHeaders:
-      ProcessDoneHeadersQueue(entry);
+  const bool can_process_done =
+      done &&
+      (!entry->writers() || entry->writers()->CanAddWriters(&unused_reason));
+  switch (entry->schedule_->entry->begin_queue(
+      done, can_process_done, !entry->add_to_entry_queue().empty())) {
+    case cache_entry::QueueAction::Idle:
       return;
-    case policy::QueuePhase::AddToEntry:
+    case cache_entry::QueueAction::DoneHeaders:
+      ProcessDoneHeadersQueue(std::move(entry));
+      return;
+    case cache_entry::QueueAction::AddToEntry:
       ProcessAddToEntryQueue(std::move(entry));
-      return;
-    case policy::QueuePhase::Idle:
       return;
   }
 }

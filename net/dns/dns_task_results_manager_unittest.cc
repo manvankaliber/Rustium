@@ -830,6 +830,30 @@ TEST_F(DnsTaskResultsManagerTest, AddressHintsFirst) {
   EXPECT_EQ(delegate()->update_count(), 1u);
 }
 
+TEST_F(DnsTaskResultsManagerTest, DuplicateIpv6HintsAndFamilyNoData) {
+  auto manager = factory().Create();
+  HostResolverInternalMetadataResult::AddressHintsMap hints;
+  hints[std::string(kHostName)] =
+      MakeAddressHints({"192.0.2.10"}, {"2001:db8::10", "2001:db8::10"});
+  auto metadata =
+      CreateMetadata(kHostName, {{1, kMetadata1}}, std::move(hints));
+  manager->ProcessDnsTransactionResults(DnsQueryType::HTTPS, {metadata.get()});
+  ASSERT_THAT(
+      manager->GetCurrentEndpoints(),
+      ElementsAre(ExpectServiceEndpoint(
+          ElementsAre(MakeIPEndPoint("192.0.2.10", 443)),
+          ElementsAre(MakeIPEndPoint("2001:db8::10", 443)), kMetadata1)));
+
+  manager->ProcessDnsTransactionResults(DnsQueryType::A, {});
+  ASSERT_THAT(manager->GetCurrentEndpoints(),
+              ElementsAre(ExpectServiceEndpoint(
+                  IsEmpty(), ElementsAre(MakeIPEndPoint("2001:db8::10", 443)),
+                  kMetadata1)));
+  manager->ProcessDnsTransactionResults(DnsQueryType::AAAA, {});
+  EXPECT_THAT(manager->GetCurrentEndpoints(), IsEmpty());
+  EXPECT_EQ(delegate()->update_count(), 3u);
+}
+
 TEST_F(DnsTaskResultsManagerTest, AddressHintsSupersededByRealResponses) {
   std::unique_ptr<DnsTaskResultsManager> manager = factory().Create();
 

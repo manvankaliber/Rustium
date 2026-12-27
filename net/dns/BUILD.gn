@@ -11,7 +11,12 @@ enable_built_in_dns = use_blink
 
 rust_static_library("https_record_parser_rust") {
   crate_root = "https_record_parser.rs"
-  sources = [ crate_root ]
+  sources = [
+    "dns_network_https.rs",
+    "https_record_parser.rs",
+  ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "https_record_parser_rust_unittests"
   cxx_bindings = [ crate_root ]
   allow_unsafe = true  # Generated CXX bindings.
   visibility = [ ":dns" ]
@@ -35,7 +40,12 @@ rust_static_library("record_data_parser_rust") {
 
 rust_static_library("dns_result_policy_rust") {
   crate_root = "dns_result_policy.rs"
-  sources = [ crate_root ]
+  sources = [
+    "dns_network_answer.rs",
+    "dns_result_policy.rs",
+  ]
+  build_native_rust_unit_tests = true
+  unit_test_target = "dns_result_policy_rust_unittests"
   cxx_bindings = [ crate_root ]
   allow_unsafe = true  # Generated CXX bindings.
   visibility = [ ":dns" ]
@@ -235,6 +245,7 @@ source_set("dns") {
     ":record_data_parser_rust",
     "//net:dns_host_cache_rust",
     "//net:dns_names_rust",
+    "//net:dns_network_rust",
     "//net:dns_query_rust",
     "//net:dns_response_rust",
     "//net:net_deps",
@@ -245,6 +256,7 @@ source_set("dns") {
     ":host_resolver",
     ":host_resolver_manager",
     ":mdns_client",
+    "//build/rust:cxx_cppdeps",
     "//net:net_public_deps",
   ]
 

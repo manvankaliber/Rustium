@@ -36,10 +36,15 @@
 #include "net/third_party/quiche/src/quiche/quic/core/quic_types.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_versions.h"
 #include "net/third_party/quiche/src/quiche/quic/core/web_transport_interface.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 #include "url/gurl.h"
 #include "url/origin.h"
 
 namespace net {
+
+namespace quic_stream_state {
+struct Transport;
+}
 
 class ProxyResolutionRequest;
 class QuicChromiumAlarmFactory;
@@ -63,7 +68,7 @@ class NET_EXPORT DedicatedWebTransportHttp3Client
       const WebTransportParameters& parameters);
   ~DedicatedWebTransportHttp3Client() override;
 
-  WebTransportState state() const { return state_; }
+  WebTransportState state() const;
 
   // Connect() is an asynchronous operation.  Once the operation is finished,
   // OnConnected() or OnConnectionFailed() is called on the Visitor.
@@ -128,6 +133,8 @@ class NET_EXPORT DedicatedWebTransportHttp3Client
 
  private:
   // State of the connection establishment process.
+  rust::Box<quic_stream_state::Transport> transport_state_;
+
   enum ConnectState {
     CONNECT_STATE_NONE,
     CONNECT_STATE_INIT,
@@ -204,8 +211,8 @@ class NET_EXPORT DedicatedWebTransportHttp3Client
   std::unique_ptr<QuicChromiumAlarmFactory> alarm_factory_;
   quic::QuicCryptoClientConfig crypto_config_;
 
-  WebTransportState state_ = WebTransportState::NEW;
-  ConnectState next_connect_state_ = CONNECT_STATE_NONE;
+  ConnectState next_connect_state() const;
+  void SetNextConnectState(ConnectState state);
   std::optional<WebTransportError> error_;
   bool retried_with_new_version_ = false;
   bool session_ready_ = false;

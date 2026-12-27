@@ -25,6 +25,7 @@
 #include "net/base/network_activity_monitor.h"
 #include "net/log/net_log.h"
 #include "net/socket/socket_net_log_params.h"
+#include "net/socket/socket_windows.rs.h"
 
 namespace net {
 
@@ -222,12 +223,14 @@ TcpSocketIoCompletionPortWin::TcpSocketIoCompletionPortWin(
     std::unique_ptr<SocketPerformanceWatcher> socket_performance_watcher,
     NetLog* net_log,
     const NetLogSource& source)
-    : TCPSocketWin(std::move(socket_performance_watcher), net_log, source) {}
+    : TCPSocketWin(std::move(socket_performance_watcher), net_log, source),
+      port_(socket_windows::new_port()) {}
 
 TcpSocketIoCompletionPortWin::TcpSocketIoCompletionPortWin(
     std::unique_ptr<SocketPerformanceWatcher> socket_performance_watcher,
     NetLogWithSource net_log_source)
-    : TCPSocketWin(std::move(socket_performance_watcher), net_log_source) {}
+    : TCPSocketWin(std::move(socket_performance_watcher), net_log_source),
+      port_(socket_windows::new_port()) {}
 
 TcpSocketIoCompletionPortWin::~TcpSocketIoCompletionPortWin() {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
@@ -290,47 +293,27 @@ int TcpSocketIoCompletionPortWin::Write(
                 /*dwFlags=*/0, context->GetOverlapped(),
                 /*lpCompletionRoutine=*/nullptr);
 
-  // "Citations" below are from
-  // https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsasend
-
-  if (rv == 0) {
-    // When "the send operation has completed immediately, WSASend returns zero"
-    // and "completion routine will have already been scheduled", unless the
-    // option to skip completion port on success is set.
-
-    if (skip_completion_port_on_success_) {
-      // Free `context` here since it will no longer be accessed.
-      context.reset();
-    } else {
-      // Release `context` so that `OnIOCompleted()` can take ownership, but
-      // don't set any member since completion is already handled.
-      context.release();
-    }
-
-    return DidCompleteWrite(bytes_sent, ERROR_SUCCESS, buf, buf_len);
-  }
-
-  CHECK_EQ(rv, SOCKET_ERROR);
-  const int wsa_error = ::WSAGetLastError();
-  if (wsa_error == WSA_IO_PENDING) {
-    // "The error code WSA_IO_PENDING indicates that the overlapped operation
-    // has been successfully initiated and that completion will be indicated at
-    // a later time." Set members of `context` for proper completion handling
-    // and release it so that `OnIOCompleted()` can take ownership.
+  CHECK(rv == 0 || rv == SOCKET_ERROR);
+  const int wsa_error = rv == 0 ? ERROR_SUCCESS : ::WSAGetLastError();
+  const bool pending = wsa_error == WSA_IO_PENDING;
+  if (pending) {
     context->buffer = buf;
     context->buffer_length = buf_len;
     context->completion_callback = std::move(callback);
     context->completion_method =
         &TcpSocketIoCompletionPortWin::DidCompleteWrite;
+  }
+  // A synchronous success can still post a packet. Leave that context
+  // empty so that OnIOCompleted only reclaims its storage.
+  if (port_->expect_packet(rv == 0, pending)) {
     context.release();
-
+  }
+  if (rv == 0) {
+    return DidCompleteWrite(bytes_sent, ERROR_SUCCESS, buf, buf_len);
+  }
+  if (pending) {
     return ERR_IO_PENDING;
   }
-
-  // "Any other error code [than WSA_IO_PENDING] indicates that [...] no
-  // completion indication will occur", so free `context` here.
-  context.reset();
-
   int net_error = MapSystemError(wsa_error);
   NetLogSocketError(net_log_, NetLogEventType::SOCKET_WRITE_ERROR, net_error,
                     wsa_error);
@@ -342,10 +325,15 @@ scoped_refptr<TCPSocketWin::Core> TcpSocketIoCompletionPortWin::CreateCore() {
 }
 
 bool TcpSocketIoCompletionPortWin::HasPendingRead() const {
-  return num_pending_reads_ != 0;
+  return port_->has_reads();
 }
 
-void TcpSocketIoCompletionPortWin::OnClosed() {}
+void TcpSocketIoCompletionPortWin::OnClosed() {
+  // Detached cores consume their own late packets. A reopened descriptor
+  // must register a fresh handler and negotiate its completion mode again.
+  registered_as_io_handler_ = false;
+  port_->reset_port();
+}
 
 bool TcpSocketIoCompletionPortWin::EnsureOverlappedIOInitialized() {
   CHECK_NE(socket_, INVALID_SOCKET);
@@ -365,19 +353,21 @@ bool TcpSocketIoCompletionPortWin::EnsureOverlappedIOInitialized() {
   // immediately.
   static const bool skip_completion_port_on_success_is_supported =
       SkipCompletionPortOnSuccessIsSupported();
+  bool skip_on_success = false;
   if (g_skip_completion_port_on_success_enabled &&
       skip_completion_port_on_success_is_supported) {
     BOOL result = ::SetFileCompletionNotificationModes(
         reinterpret_cast<HANDLE>(socket_),
         FILE_SKIP_COMPLETION_PORT_ON_SUCCESS);
-    skip_completion_port_on_success_ = (result != 0);
+    skip_on_success = (result != 0);
+    port_->set_skip_on_success(skip_on_success);
   }
 
   // Report the outcome of activating an option to skip the completion port when
   // an operation completes immediately to UMA. Subsampled for efficiency.
   if (base::ShouldRecordSubsampledMetric(0.001)) {
     SkipCompletionPortOnSuccessOutcome outcome;
-    if (skip_completion_port_on_success_) {
+    if (skip_on_success) {
       outcome = SkipCompletionPortOnSuccessOutcome::kSuccess;
     } else if (skip_completion_port_on_success_is_supported) {
       outcome = SkipCompletionPortOnSuccessOutcome::
@@ -402,11 +392,7 @@ int TcpSocketIoCompletionPortWin::DidCompleteRead(
 
   // We can clear out the pending ReadIfReady IO context here as
   // the ReadIfReady operation has completed.
-  GetCoreImpl().take_pending_read_if_ready_io_context();
-
-  CHECK_GT(num_pending_reads_, 0);
-  --num_pending_reads_;
-
+  port_->read_completed();
   if (error == ERROR_SUCCESS) {
     if (buffer) {
       // `bytes_transferred` should be <= `buffer_length` so cast should
@@ -436,12 +422,13 @@ int TcpSocketIoCompletionPortWin::DidCompleteWrite(
   if (error == ERROR_SUCCESS) {
     // `bytes_transferred` should be <= `buffer_length` so cast should succeed.
     const int rv = base::checked_cast<int>(bytes_transferred);
-    if (rv > buffer_length) {
+    const int result = socket_windows::write_result(buffer_length, rv);
+    if (result < 0) {
       // It seems that some winsock interceptors report that more was written
       // than was available. Treat this as an error.  https://crbug.com/27870
       LOG(ERROR) << "Detected broken LSP: Asked to write " << buffer_length
                  << " bytes, but " << rv << " bytes reported.";
-      return ERR_WINSOCK_UNEXPECTED_WRITTEN_BYTES;
+      return result;
     }
 
     net_log_.AddByteTransferEvent(NetLogEventType::SOCKET_BYTES_SENT, rv,
@@ -471,115 +458,56 @@ int TcpSocketIoCompletionPortWin::HandleReadRequest(
   CoreImpl& core = GetCoreImpl();
   CHECK(!core.has_pending_read_if_ready_io_context());
 
-  WSABUF read_buffer{.len = static_cast<ULONG>(buf_len), .buf = buffer->data()};
+  using socket_windows::Step;
   DWORD flags = 0;
   DWORD bytes_read = 0;
-
   std::unique_ptr<CoreImpl::IOContext> context;
-  if (!allow_zero_byte_overlapped_read) {
-    context = std::make_unique<CoreImpl::IOContext>(&core);
-  }
-
-  auto handle_immediate_completion = [&](DWORD bytes_transferred, DWORD error) {
-    if (skip_completion_port_on_success_) {
-      // Free `context` here since it will no longer be accessed.
-      context.reset();
-    } else {
-      // Release `context` so that `OnIOCompleted()` can take ownership, but
-      // don't set any member since completion is already handled.
-      context.release();
+  auto step = socket_windows::first_step(allow_zero_byte_overlapped_read);
+  int wsa_error;
+  for (;;) {
+    const bool overlapped = step == Step::Receive || step == Step::Probe;
+    if (overlapped) {
+      context = std::make_unique<CoreImpl::IOContext>(&core);
     }
-    ++num_pending_reads_;
-    return DidCompleteRead(bytes_transferred, error, buffer, buf_len);
-  };
-
-  // Perform a read. The presence of an OVERLAPPED structure depends on
-  // whether zero-byte overlapped reads are allowed (for ReadIfReady).
-  auto rv = ::WSARecv(
-      socket_, &read_buffer, /*dwBufferCount=*/1, &bytes_read, &flags,
-      allow_zero_byte_overlapped_read ? nullptr : context->GetOverlapped(),
-      nullptr);
-
-  // "Citations" below are from
-  // https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsarecv
-
-  if (rv == 0) {
-    // When "the receive operation has completed immediately, WSARecv returns
-    // zero" and "completion routine will have already been scheduled", unless
-    // the option to skip completion port on success is set.
-    return handle_immediate_completion(bytes_read, ERROR_SUCCESS);
-  }
-
-  int wsa_error = ::WSAGetLastError();
-
-  if (allow_zero_byte_overlapped_read) {
-    context = std::make_unique<CoreImpl::IOContext>(&core);
-    // Clear the buffer and retry with an overlapped zero-byte read. The
-    // expectation here is that this WSARecv call will complete later and
-    // we will receive a notification about data being available in the
-    // completion callback. See CoreImpl::OnIOCompleted(). The return
-    // value from WSARecv here in that case will be WSA_IO_PENDING.
-    read_buffer = {};
-    rv = ::WSARecv(socket_, &read_buffer, /*dwBufferCount=*/1, &bytes_read,
-                   &flags, context->GetOverlapped(), nullptr);
-    if (rv == 0) {
-      // Immediate completion for zero-byte read. The contract for ReadIfReady
-      // explicitly states that on synchronous completion we need to return
-      // bytes read or 0 for EOF. As we passed in a 0 byte buffer, WSARecv
-      // returns 0 and bytes_read is also set to 0. If we return 0, the
-      // callers assume it is EOF and propagate failures like ERR_EMPTY_RESPONSE
-      // etc.
-      //
-      // We need to issue another non overlapped WSARecv here with the passed
-      // in buffer which should hopefully complete synchronously. If it fails
-      // we need to propagate the error upstream.
-      read_buffer.len = buf_len;
-      read_buffer.buf = buffer->data();
-      rv = ::WSARecv(socket_, &read_buffer, /*dwBufferCount=*/1, &bytes_read,
-                     &flags, nullptr, nullptr);
-      if (rv == 0) {
-        return handle_immediate_completion(bytes_read, ERROR_SUCCESS);
-      }
-
-      wsa_error = ::WSAGetLastError();
-
+    WSABUF read_buffer{};
+    if (step != Step::Probe) {
+      read_buffer = {static_cast<ULONG>(buf_len), buffer->data()};
+    }
+    const int rv =
+        ::WSARecv(socket_, &read_buffer, 1, &bytes_read, &flags,
+                  overlapped ? context->GetOverlapped() : nullptr, nullptr);
+    wsa_error = rv == 0 ? ERROR_SUCCESS : ::WSAGetLastError();
+    step = port_->advance(step, rv == 0, wsa_error == WSA_IO_PENDING);
+    if (step == Step::Probe || step == Step::Consume) {
+      continue;
+    }
+    if (step == Step::Inconsistent) {
       SCOPED_CRASH_KEY_NUMBER("TcpSocketIOCP", "ReadIfReadyError", wsa_error);
-
-      NOTREACHED() << "ReadIfReady(). Synchronous WSARecv on socket failed "
-                   << "with error: " << wsa_error
-                   << " after zero byte overlapped WSARecv reported data.";
-    } else {
-      wsa_error = ::WSAGetLastError();
+      NOTREACHED() << "ReadIfReady failed after a successful zero-byte read: "
+                   << wsa_error;
     }
-  }
-
-  if (wsa_error == WSA_IO_PENDING) {
-    // "The error code WSA_IO_PENDING indicates that the overlapped operation
-    // has been successfully initiated and that completion will be indicated at
-    // a later time." Set members of `context` for proper completion handling
-    // and release it so that `OnIOCompleted()` can take ownership.
-    context->completion_callback = std::move(callback);
-    context->completion_method = &TcpSocketIoCompletionPortWin::DidCompleteRead;
-    if (!allow_zero_byte_overlapped_read) {
-      // Hold a reference to the caller buffer if they called Read().
-      context->buffer = buffer;
-      context->buffer_length = buf_len;
-    } else {
-      // Hold a weak reference to the IOContext created for the ReadIfReady()
-      // operation in case this operation is cancelled later.
-      // See TcpSocketIoCompletionPortWin::CancelReadIfReady().
-      core.set_pending_read_if_ready_io_context(context.get());
+    if (step == Step::Complete) {
+      if (port_->expect_packet(true, false)) {
+        context.release();
+      }
+      return DidCompleteRead(bytes_read, ERROR_SUCCESS, buffer, buf_len);
     }
-    context.release();
-
-    ++num_pending_reads_;
-    return ERR_IO_PENDING;
+    if (step == Step::Pending) {
+      context->completion_callback = std::move(callback);
+      context->completion_method =
+          &TcpSocketIoCompletionPortWin::DidCompleteRead;
+      if (allow_zero_byte_overlapped_read) {
+        core.set_pending_read_if_ready_io_context(context.get());
+      } else {
+        context->buffer = buffer;
+        context->buffer_length = buf_len;
+      }
+      context.release();
+      return ERR_IO_PENDING;
+    }
+    CHECK(step == Step::Failed);
+    break;
   }
-
-  // "Any other error code [than WSA_IO_PENDING] indicates that [...] no
-  // completion indication will occur", so free `context` here.
-  context.reset();
-
   int net_error = MapSystemError(wsa_error);
   NetLogSocketError(net_log_, NetLogEventType::SOCKET_READ_ERROR, net_error,
                     wsa_error);
@@ -646,6 +574,11 @@ void TcpSocketIoCompletionPortWin::CoreImpl::OnIOCompleted(
   // issued with the OVERLAPPED member of an `IOContext` object.
   std::unique_ptr<IOContext> derived_context(static_cast<IOContext*>(context));
 
+  // A canceled readiness request can complete after its replacement was
+  // submitted. Only the matching packet may disarm the replacement.
+  if (pending_read_if_ready_io_context_ == derived_context.get()) {
+    pending_read_if_ready_io_context_ = nullptr;
+  }
   if (socket_ && derived_context->completion_method) {
     const int rv = std::invoke(
         derived_context->completion_method, socket_, bytes_transferred, error,

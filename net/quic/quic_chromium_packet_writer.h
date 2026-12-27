@@ -21,8 +21,13 @@
 #include "net/third_party/quiche/src/quiche/quic/core/quic_packet_writer.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_packets.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_types.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace quic_packet_state {
+struct Writer;
+}
 
 // Chrome specific packet writer which uses a datagram Socket for writing data.
 class NET_EXPORT_PRIVATE QuicChromiumPacketWriter
@@ -136,24 +141,7 @@ class NET_EXPORT_PRIVATE QuicChromiumPacketWriter
   // moved to the delegate in the case of a write error.
   scoped_refptr<ReusableIOBuffer> packet_;
 
-  // Whether a write is currently in progress: true if an asynchronous write is
-  // in flight, or a retry of a previous write is in progress, or session is
-  // handling write error of a previous write.
-  bool write_in_progress_ = false;
-
-  // If ture, IsWriteBlocked() will return true regardless of
-  // |write_in_progress_|.
-  bool force_write_blocked_ = false;
-
-  // The current ECN codepoint the UDP socket is sending.
-  EcnCodePoint outgoing_ecn_ = ECN_NOT_ECT;
-
-  // Bitmap of outgoing IP ECN marks observed on this session. Bit 0 = Not-ECT,
-  // Bit 1 = ECT(1), Bit 2 = ECT(0), Bit 3 = CE. Reported to metrics at the
-  // end of the session.
-  uint8_t outgoing_ecn_history_ = 0;
-
-  int retry_count_ = 0;
+  rust::Box<quic_packet_state::Writer> state_;
   // Timer set when a packet should be retried after ENOBUFS.
   base::OneShotTimer retry_timer_;
 

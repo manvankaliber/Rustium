@@ -13,6 +13,7 @@
 #include <stddef.h>
 
 #include <list>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -73,7 +74,14 @@
 #include "net/websockets/websocket_basic_stream_adapters.h"
 #endif  // BUILDFLAG(ENABLE_WEBSOCKETS)
 
+#include "third_party/rust/cxx/v1/cxx.h"
+
 namespace net {
+
+namespace quic_session_state {
+struct Session;
+struct StreamRequest;
+}  // namespace quic_session_state
 
 class CertVerifyResult;
 class DatagramClientSocket;
@@ -430,14 +438,6 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
    private:
     friend class QuicChromiumClientSession;
 
-    enum State {
-      STATE_NONE,
-      STATE_WAIT_FOR_CONFIRMATION,
-      STATE_WAIT_FOR_CONFIRMATION_COMPLETE,
-      STATE_REQUEST_STREAM,
-      STATE_REQUEST_STREAM_COMPLETE,
-    };
-
     // |session| must outlive this request.
     StreamRequest(QuicChromiumClientSession::Handle* session,
                   bool requires_confirmation,
@@ -448,9 +448,7 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
 
     int DoLoop(int rv);
     int DoWaitForConfirmation();
-    int DoWaitForConfirmationComplete(int rv);
     int DoRequestStream();
-    int DoRequestStreamComplete(int rv);
 
     // Called by |session_| for an asynchronous request when the stream
     // request has finished successfully.
@@ -468,7 +466,7 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
     std::unique_ptr<QuicChromiumClientStream::Handle> stream_;
     // For tracking how much time pending stream requests wait.
     base::TimeTicks pending_start_time_;
-    State next_state_;
+    rust::Box<quic_session_state::StreamRequest> request_state_;
 
     const NetworkTrafficAnnotationTag traffic_annotation_;
 
@@ -1004,7 +1002,10 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
     enable_periodic_ping_ = enable_periodic_ping;
   }
 
-  void SetGoingAwayForTesting(bool going_away) { going_away_ = going_away; }
+  void SetGoingAwayForTesting(bool going_away);
+  bool GoingAwayForTesting() const;
+  QuicMigrationAttemptCause MigrationCauseForTesting() const;
+  void SetDefaultNetworkForTesting(handles::NetworkHandle network);
   void SetConnectionMigrationInformationForTesting(
       net::ConnectionMigrationInformation migration_info) {
     migration_info_ = migration_info;
@@ -1026,7 +1027,6 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
   friend class test::QuicChromiumClientSessionPeer;
 
   typedef std::set<raw_ptr<Handle>> HandleSet;
-  typedef std::list<raw_ptr<StreamRequest>> StreamRequestQueue;
 
   bool WasConnectionEverUsed();
 
@@ -1214,12 +1214,10 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
   // TODO(crbug.com/558250723): Consider moving this, and every other field
   // connected to a migration attempt state, into a new manager-like entity for
   // migration attempts.
-  bool pending_migrate_session_on_write_error_ = false;
   // True when a session migration starts from MigrateNetworkImmediately.
   // TODO(crbug.com/558250723): Consider moving this, and every other field
   // connected to a migration attempt state, into a new manager-like entity for
   // migration attempts.
-  bool pending_migrate_network_immediately_ = false;
   bool migrate_idle_session_;
   bool allow_port_migration_;
   // Session can be migrated if its idle time is within this period.
@@ -1234,7 +1232,6 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
   // TODO(crbug.com/558250723): Consider moving this, and every other field
   // connected to a migration attempt state, into a new manager-like entity for
   // migration attempts.
-  int current_migrations_to_non_default_network_on_write_error_ = 0;
   // Maximum allowed number of migrations to non-default network triggered by
   // path degrading per default network.
   // TODO(crbug.com/558250723): Consider moving this, and every other field
@@ -1244,7 +1241,6 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
   // TODO(crbug.com/558250723): Consider moving this, and every other field
   // connected to a migration attempt state, into a new manager-like entity for
   // migration attempts.
-  int current_migrations_to_non_default_network_on_path_degrading_ = 0;
   raw_ptr<const quic::QuicClock> clock_;  // Unowned.
   int yield_after_packets_;
   quic::QuicTime::Delta yield_after_duration_;
@@ -1258,7 +1254,6 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
   base::TimeTicks most_recent_write_error_timestamp_;
   // Generation counter for the packet writer on the connection, incremented
   // whenever the connection writer changes during socket migration.
-  uint64_t packet_writer_generation_ = 0;
 
   std::unique_ptr<QuicCryptoClientConfigHandle> crypto_config_;
 
@@ -1274,7 +1269,12 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
   bool is_fatal_cert_error_ = false;
   const bool enable_origin_frame_;
   HandleSet handles_;
-  StreamRequestQueue stream_requests_;
+  void QueueStreamRequest(StreamRequest* request);
+  StreamRequest* TakeStreamRequest();
+  rust::Box<quic_session_state::Session> session_state_;
+  // The Rust queue owns order and removal. Native retains the handles used
+  // to invoke the request callbacks after ending the Rust borrow.
+  std::map<uintptr_t, raw_ptr<StreamRequest>> stream_request_handles_;
   std::vector<CompletionOnceCallback> waiting_for_confirmation_callbacks_;
   CompletionOnceCallback callback_;
   size_t num_total_streams_ = 0;
@@ -1287,7 +1287,6 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
   std::unique_ptr<QuicHttp3Logger> http3_logger_;
   // True when the session is going away, and streams may no longer be created
   // on this session. Existing stream will continue to be processed.
-  bool going_away_ = false;
   // Connection close source
   quic::ConnectionCloseSource source_ = quic::ConnectionCloseSource::FROM_SELF;
   // Connection close error. Set together with `source_`, before the pool is
@@ -1295,8 +1294,6 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
   quic::QuicErrorCode connection_close_error_ = quic::QUIC_NO_ERROR;
   // True when the session receives a go away from server due to port migration.
   bool port_migration_detected_ = false;
-  bool quic_connection_migration_attempted_ = false;
-  bool quic_connection_migration_successful_ = false;
   // Stores the packet that witnesses socket write error. This packet will be
   // written to an alternate socket when the migration completes and the
   // alternate socket is unblocked.
@@ -1309,34 +1306,27 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
   // TODO(crbug.com/558250723): Consider moving this, and every other field
   // connected to a migration attempt state, into a new manager-like entity for
   // migration attempts.
-  handles::NetworkHandle default_network_;
   // TODO(crbug.com/558250723): Consider moving this, and every other field
   // connected to a migration attempt state, into a new manager-like entity for
   // migration attempts.
-  int retry_migrate_back_count_ = 0;
   // TODO(crbug.com/558250723): Consider moving this, and every other field
   // connected to a migration attempt state, into a new manager-like entity for
   // migration attempts.
   base::OneShotTimer migrate_back_to_default_timer_;
   // TODO(crbug.com/557126867): Remove this when we remove the old connection
   // migration UMAs.
-  QuicMigrationAttemptCause current_migration_cause_ =
-      QuicMigrationAttemptCause::kUnknown;
   // True if a packet needs to be sent when packet writer is unblocked to
   // complete connection migration. The packet can be a cached packet if
   // `packet_` is set, a queued packet, or a PING packet.
   // TODO(crbug.com/558250723): Consider moving this, and every other field
   // connected to a migration attempt state, into a new manager-like entity for
   // migration attempts.
-  bool send_packet_after_migration_ = false;
   // Cause of migration if migration is triggered, and there is no alternate
   // network to migrate to.
   // TODO(crbug.com/558250723): Consider moving this, and every other field
   // connected to a migration attempt state, into a new manager-like entity for
   // migration attempts.
-  std::optional<QuicMigrationAttemptCause> wait_for_new_network_cause_;
   // Timestamp when the session started waiting for a new network.
-  base::TimeTicks wait_for_new_network_start_time_;
   // Timer to close the session if no new network connects within the wait
   // timeout.
   base::OneShotTimer wait_for_new_network_timer_;
@@ -1345,7 +1335,6 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
   // TODO(crbug.com/558250723): Consider moving this, and every other field
   // connected to a migration attempt state, into a new manager-like entity for
   // migration attempts.
-  bool ignore_read_error_ = false;
 
   bool attempted_zero_rtt_ = false;
 

@@ -34,8 +34,12 @@
 #include "net/socket/socket_tag.h"
 #include "net/socket/udp_socket_global_limits.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+namespace socket_io {
+struct Datagram;
+}  // namespace socket_io
 
 class IPAddress;
 class NetLog;
@@ -184,7 +188,7 @@ class NET_EXPORT UDPSocketPosix {
   void SetMsgConfirm(bool confirm);
 
   // Returns true if the socket is already connected or bound.
-  bool is_connected() const { return is_connected_; }
+  bool is_connected() const;
 
   const NetLogWithSource& NetLog() const { return net_log_; }
 
@@ -324,9 +328,7 @@ class NET_EXPORT UDPSocketPosix {
   // not bound or connected to an address.
   int AdoptOpenedSocket(AddressFamily address_family, int socket);
 
-  uint32_t get_multicast_interface_for_testing() const {
-    return multicast_interface_;
-  }
+  uint32_t get_multicast_interface_for_testing() const;
   bool get_msg_confirm_for_testing() const { return sendto_flags_; }
   bool get_experimental_recv_optimization_enabled_for_testing() const {
     return experimental_recv_optimization_enabled_;
@@ -346,10 +348,6 @@ class NET_EXPORT UDPSocketPosix {
     kUnconfigured,
     kEnabled,
     kDisabled,
-  };
-
-  enum SocketOptions {
-    SOCKET_OPTION_MULTICAST_LOOP = 1 << 0
   };
 
   class ReadWatcher : public base::MessagePumpForIO::FdWatcher {
@@ -476,9 +474,11 @@ class NET_EXPORT UDPSocketPosix {
                                          IPEndPoint* address);
   int InternalSendTo(IOBuffer* buf, int buf_len, const IPEndPoint* address);
 
-  // Applies |socket_options_| to |socket_|. Should be called before
-  // Bind().
+  // Apply the stored multicast options before Bind().
   int SetMulticastOptions();
+
+  int SetGroupMembership(const IPAddress& group_address, bool join) const;
+  size_t FamilyLength() const;
 
   // Helper for JoinSourceGroup/LeaveSourceGroup. Performs the setsockopt call
   // with the specified `option` (MCAST_JOIN_SOURCE_GROUP or
@@ -502,21 +502,10 @@ class NET_EXPORT UDPSocketPosix {
   int socket_hash_ = 0;
 
   int addr_family_ = 0;
-  bool is_connected_ = false;
-
-  // Bitwise-or'd combination of SocketOptions. Specifies the set of
-  // options that should be applied to |socket_| before Bind().
-  int socket_options_ = SOCKET_OPTION_MULTICAST_LOOP;
+  rust::Box<socket_io::Datagram> datagram_;
 
   // Flags passed to sendto().
   int sendto_flags_ = 0;
-
-  // Multicast interface.
-  uint32_t multicast_interface_ = 0;
-
-  // Multicast socket options cached for SetMulticastOption.
-  // Cannot be used after Bind().
-  int multicast_time_to_live_ = 1;
 
   // How to do source port binding, used only when UDPSocket is part of
   // UDPClientSocket, since UDPServerSocket provides Bind.

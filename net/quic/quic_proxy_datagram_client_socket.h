@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 
+#include <optional>
 #include <queue>
 #include <string_view>
 
@@ -24,9 +25,14 @@
 #include "net/spdy/spdy_http_utils.h"
 #include "net/third_party/quiche/src/quiche/common/http/http_header_block.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 #include "url/scheme_host_port.h"
 
 namespace net {
+
+namespace quic_packet_state {
+struct DatagramSocket;
+}
 
 class ProxyDelegate;
 
@@ -131,7 +137,7 @@ class NET_EXPORT_PRIVATE QuicProxyDatagramClientSocket
   const HttpResponseInfo* GetConnectResponseInfo() const;
   bool IsConnectedForTesting() const;
 
-  const std::queue<std::string>& GetDatagramsForTesting() { return datagrams_; }
+  const std::queue<std::string>& GetDatagramsForTesting();
 
   static constexpr char kMaxQueueSizeHistogram[] =
       "Net.QuicProxyDatagramClientSocket.MaxQueueSizeReached";
@@ -140,6 +146,7 @@ class NET_EXPORT_PRIVATE QuicProxyDatagramClientSocket
   static constexpr size_t kMaxDatagramQueueSize = 16;
 
  private:
+  rust::Box<quic_packet_state::DatagramSocket> socket_state_;
   enum State {
     STATE_DISCONNECTED,
     STATE_CALCULATE_HEADERS,
@@ -183,7 +190,8 @@ class NET_EXPORT_PRIVATE QuicProxyDatagramClientSocket
   const ProxyChain& proxy_chain() { return proxy_chain_; }
   size_t proxy_chain_index() { return proxy_chain_.length() - 1; }
 
-  State next_state_ = STATE_DISCONNECTED;
+  State next_state() const;
+  void SetNextState(State state);
 
   // Stores the callback for Connect().
   CompletionOnceCallback connect_callback_;
@@ -197,19 +205,9 @@ class NET_EXPORT_PRIVATE QuicProxyDatagramClientSocket
   // Handle to the QUIC Stream that this sits on top of.
   std::unique_ptr<QuicChromiumClientStream::Handle> stream_handle_;
 
-  // Queue for storing incoming datagrams received over QUIC. This queue acts as
-  // a buffer, allowing datagrams to be stored when received and processed
-  // asynchronously at a later time.
-  std::queue<std::string> datagrams_;
-
-  // Tracks whether the CONNECT-UDP request has been sent (even if response not
-  // received yet).
-  bool connect_request_sent_ = false;
-
-  // True if the response from the CONNECT-UDP request has not been received or
-  // processed yet. Will only be true if the client isn't waiting for the
-  // response before performing writes.
-  bool awaiting_connect_response_ = false;
+  // Only materialized when the testing accessor is used. It preserves the
+  // accessor's live reference without duplicating buffered data in production.
+  std::optional<std::queue<std::string>> test_datagrams_;
 
   // CONNECT request and response.
   HttpRequestInfo request_;

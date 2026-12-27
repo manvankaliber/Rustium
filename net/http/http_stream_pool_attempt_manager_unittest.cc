@@ -7357,6 +7357,115 @@ TEST_F(HttpStreamPoolAttemptManagerTest, AltSvcSetPriority) {
   EXPECT_EQ(alt_manager->GetPriority(), RequestPriority::HIGHEST);
 }
 
+TEST_F(HttpStreamPoolAttemptManagerTest,
+       SynchronousAltSvcSuccessDoesNotStartOrigin) {
+  AddScopedFeatureList().InitAndDisableFeature(
+      net::features::kAsyncQuicSession);
+  const AlternativeService alt(NextProto::kProtoQUIC,
+                               HostPortPair("alt.example.org", 443));
+  StreamRequester requester;
+  requester.set_destination("https://origin.example.org")
+      .set_alternative_service_info(
+          AlternativeServiceInfo::CreateQuicAlternativeServiceInfo(
+              alt, base::Time::Now() + base::Days(1),
+              DefaultSupportedQuicVersions()));
+  AddQuicData();
+  // There is no second resolution. The result arrives inside Start(), but
+  // notification of the request must still be asynchronous.
+  resolver()->ClearDefaultResolution();
+  resolver()
+      ->AddFakeRequest()
+      ->add_endpoint(ServiceEndpointBuilder().add_v4("192.0.2.1").endpoint())
+      .CompleteStartSynchronously(OK);
+  requester.RequestStream(pool());
+  EXPECT_FALSE(requester.result().has_value());
+  EXPECT_FALSE(pool().GetGroupForTesting(requester.GetStreamKey()));
+  RunUntilIdle();
+  ASSERT_THAT(requester.result(), Optional(IsOk()));
+  EXPECT_EQ(requester.negotiated_protocol(), NextProto::kProtoQUIC);
+  requester.ResetRequest();
+  EXPECT_EQ(pool().JobControllerCountForTesting(), 0u);
+}
+
+TEST_F(HttpStreamPoolAttemptManagerTest,
+       BothResolutionsFailSynchronouslyAndCancellationDropsPostedFailure) {
+  const AlternativeService alt(NextProto::kProtoHTTP2,
+                               HostPortPair("alt.example.org", 443));
+  resolver()->set_expect_all_fake_requests_consumed();
+  for (bool cancel : {true, false}) {
+    SCOPED_TRACE(cancel);
+    StreamRequester requester;
+    requester.set_destination("https://origin.example.org")
+        .set_alternative_service_info(
+            AlternativeServiceInfo::CreateHttp2AlternativeServiceInfo(
+                alt, base::Time::Now() + base::Days(1)));
+    resolver()->AddFakeRequest()->CompleteStartSynchronously(ERR_FAILED);
+    resolver()->AddFakeRequest()->CompleteStartSynchronously(
+        ERR_NAME_NOT_RESOLVED);
+    requester.RequestStream(pool());
+    EXPECT_FALSE(requester.result().has_value());
+    if (cancel) {
+      requester.ResetRequest();
+    }
+    RunUntilIdle();
+    if (cancel) {
+      EXPECT_FALSE(requester.result().has_value());
+    } else {
+      EXPECT_THAT(requester.result(), Optional(IsError(ERR_NAME_NOT_RESOLVED)));
+      requester.ResetRequest();
+    }
+    EXPECT_EQ(pool().JobControllerCountForTesting(), 0u);
+    EXPECT_FALSE(http_server_properties()->IsAlternativeServiceBroken(
+        alt, NetworkAnonymizationKey()));
+  }
+}
+
+TEST_F(HttpStreamPoolAttemptManagerTest,
+       DestroyRequestInAltSvcSuccessWithOriginFailureAlreadyPosted) {
+  class ResettingRequester : public StreamRequester {
+   public:
+    void OnStreamReady(const ProxyInfo& proxy,
+                       std::unique_ptr<HttpStream> stream) override {
+      EXPECT_EQ(negotiated_protocol(), NextProto::kProtoQUIC);
+      ++notifications;
+      StreamRequester::OnStreamReady(proxy, std::move(stream));
+      ResetRequest();
+    }
+    void OnStreamFailed(int status,
+                        const NetErrorDetails& details,
+                        const ProxyInfo& proxy,
+                        ResolveErrorInfo info) override {
+      ++notifications;
+      ADD_FAILURE() << "Unexpected second callback " << status;
+    }
+    int notifications = 0;
+  };
+  AddScopedFeatureList().InitAndDisableFeature(
+      net::features::kAsyncQuicSession);
+  const AlternativeService alt(NextProto::kProtoQUIC,
+                               HostPortPair("alt.example.org", 443));
+  ResettingRequester requester;
+  requester.set_destination("https://origin.example.org")
+      .set_alternative_service_info(
+          AlternativeServiceInfo::CreateQuicAlternativeServiceInfo(
+              alt, base::Time::Now() + base::Days(1),
+              DefaultSupportedQuicVersions()));
+  AddQuicData();
+  auto alternative_dns = resolver()->AddFakeRequest();
+  auto origin_dns = resolver()->AddFakeRequest();
+  requester.RequestStream(pool());
+  alternative_dns
+      ->add_endpoint(ServiceEndpointBuilder().add_v4("192.0.2.1").endpoint())
+      .CallOnServiceEndpointRequestFinished(OK);
+  ASSERT_TRUE(origin_dns);
+  origin_dns->CallOnServiceEndpointRequestFinished(ERR_NAME_NOT_RESOLVED);
+  EXPECT_EQ(requester.notifications, 0);
+  RunUntilIdle();
+  EXPECT_THAT(requester.result(), Optional(IsOk()));
+  EXPECT_EQ(requester.notifications, 1);
+  EXPECT_EQ(pool().JobControllerCountForTesting(), 0u);
+}
+
 TEST_F(HttpStreamPoolAttemptManagerTest, AltSvcQuicOk) {
   AddScopedFeatureList().InitAndEnableFeature(net::features::kAsyncQuicSession);
 

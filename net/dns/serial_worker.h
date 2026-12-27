@@ -15,8 +15,13 @@
 #include "base/timer/timer.h"
 #include "net/base/backoff_entry.h"
 #include "net/base/net_export.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace dns_config_publish {
+struct Worker;
+}
 
 // `SerialWorker` executes a job on `ThreadPool` serially -- **one at a time**.
 // On `WorkNow()`, a `WorkItem` is created using `CreateWorkItem()` and sent to
@@ -76,7 +81,7 @@ class NET_EXPORT_PRIVATE SerialWorker {
   // Stop scheduling jobs.
   void Cancel();
 
-  bool IsCancelled() const { return state_ == State::kCancelled; }
+  bool IsCancelled() const;
 
   // Allows tests to inspect the current backoff/retry state.
   const BackoffEntry& GetBackoffEntryForTesting() const;
@@ -103,13 +108,6 @@ class NET_EXPORT_PRIVATE SerialWorker {
   SEQUENCE_CHECKER(sequence_checker_);
 
  private:
-  enum class State {
-    kCancelled = -1,
-    kIdle = 0,
-    kWorking,  // |DoWorkJob| posted to ThreadPool, until |OnWorkJobFinished|
-    kPending,  // |WorkNow| while WORKING, must re-do work
-  };
-
   void WorkNowInternal();
 
   // Called on the origin thread after `WorkItem::DoWork()` completes.
@@ -118,12 +116,9 @@ class NET_EXPORT_PRIVATE SerialWorker {
   // Called on the origin thread after `WorkItem::FollowupWork()` completes.
   void OnFollowupWorkFinished(std::unique_ptr<WorkItem> work_item);
 
-  void RerunWork(std::unique_ptr<WorkItem> work_item);
+  void PostWork(std::unique_ptr<WorkItem> work_item);
 
-  State state_ = State::kIdle;
-
-  // Max retries and backoff entry to control timing.
-  const int max_number_of_retries_;
+  rust::Box<dns_config_publish::Worker> state_;
   BackoffEntry backoff_entry_;
   base::OneShotTimer retry_timer_;
 

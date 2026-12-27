@@ -136,6 +136,9 @@ class NET_EXPORT_PRIVATE WebSocketHttp2HandshakeStream
 
   void OnHandshakeConfirmed(CompletionOnceCallback callback, int rv);
 
+  struct RustState;
+  std::unique_ptr<RustState> handshake_state_;
+
   HandshakeResult result_ = HandshakeResult::HTTP2_INCOMPLETE;
 
   // The connection to open the Websocket stream on.
@@ -172,16 +175,6 @@ class NET_EXPORT_PRIVATE WebSocketHttp2HandshakeStream
   // WebSocketSpdyStreamAdapter holding a WeakPtr to |stream_|.
   // This can be passed on to WebSocketBasicStream when created.
   std::unique_ptr<WebSocketSpdyStreamAdapter> stream_adapter_;
-
-  // True if |stream_| has been created then closed.
-  bool stream_closed_ = false;
-
-  // The error code corresponding to the reason for closing the stream.
-  // Only meaningful if |stream_closed_| is true.
-  int stream_error_ = OK;
-
-  // True if complete response headers have been received.
-  bool response_headers_complete_ = false;
 
   // Save callback provided in asynchronous HttpStream methods.
   CompletionOnceCallback callback_;

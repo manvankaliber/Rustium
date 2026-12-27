@@ -2,7 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    ops::Bound::{Excluded, Unbounded},
+};
 
 // The cache format uses the native byte order and fixed-width records.
 // The native I/O adapter asserts these sizes against the format structs.
@@ -94,12 +97,6 @@ mod ffi {
         length: usize,
     }
 
-    struct SparsePlan {
-        transfers: Vec<SparseTransfer>,
-        length: usize,
-        appended: usize,
-    }
-
     struct AvailableRange {
         start: u64,
         length: usize,
@@ -163,8 +160,20 @@ mod ffi {
             crc: u32,
         ) -> ScanResult;
 
-        fn plan_read(self: &SparseIndex, offset: u64, length: usize) -> SparsePlan;
-        fn plan_write(self: &SparseIndex, offset: u64, length: usize) -> SparsePlan;
+        type SparseScan;
+        fn begin_scan(
+            self: &SparseIndex,
+            offset: u64,
+            length: usize,
+            write: bool,
+        ) -> Box<SparseScan>;
+        fn next_transfer(
+            self: &SparseIndex,
+            scan: &mut SparseScan,
+            out: &mut SparseTransfer,
+        ) -> bool;
+        fn progress(self: &SparseScan) -> usize;
+        fn appended(self: &SparseScan) -> usize;
         fn available_range(self: &SparseIndex, offset: u64, length: usize) -> AvailableRange;
         fn sparse_write_action(current: u64, length: usize, limit: u64) -> SparseWriteAction;
         fn advance_tail(self: &mut SparseIndex, written: usize) -> u64;
@@ -181,8 +190,7 @@ mod ffi {
 
 use ffi::{
     AvailableRange, DenseWriteLayout, EofStatus, HeaderStatus, OpenStreamLayout, ParsedHeader,
-    PrefetchKind, PrefetchPlan, PrefetchRange, ScanResult, SparsePlan, SparseTransfer,
-    SparseWriteAction,
+    PrefetchKind, PrefetchPlan, PrefetchRange, ScanResult, SparseTransfer, SparseWriteAction,
 };
 
 fn header_size(key_length: usize) -> i64 {
@@ -393,19 +401,36 @@ fn sparse_write_action(current: u64, length: usize, limit: u64) -> SparseWriteAc
     }
 }
 
-impl SparsePlan {
-    fn empty() -> Self {
-        Self { transfers: Vec::new(), length: 0, appended: 0 }
+// Keep range IDs instead of borrowing the index across CacheFile calls.
+// Remember the next original range so newly appended gaps are not visited.
+struct SparseScan {
+    start: u64,
+    length: usize,
+    progress: usize,
+    appended: usize,
+    predecessor: Option<u64>,
+    next: Option<u64>,
+    write: bool,
+}
+
+impl SparseScan {
+    fn progress(&self) -> usize {
+        self.progress
     }
 
-    fn push_existing(&mut self, start: u64, range: &SparseRange, skip: usize, remaining: usize) {
-        let length = remaining.min(range.length - skip);
-        self.transfers.push(range.transfer(start, skip, length, self.length));
-        self.length += length;
+    fn appended(&self) -> usize {
+        self.appended
     }
 
-    fn push_append(&mut self, start: u64, length: usize) {
-        self.transfers.push(SparseTransfer {
+    fn existing(&mut self, start: u64, range: &SparseRange, skip: usize) -> SparseTransfer {
+        let length = (self.length - self.progress).min(range.length - skip);
+        let transfer = range.transfer(start, skip, length, self.progress);
+        self.progress += length;
+        transfer
+    }
+
+    fn append(&mut self, start: u64, length: usize) -> SparseTransfer {
+        let transfer = SparseTransfer {
             append: true,
             whole_range: true,
             range_offset: start,
@@ -413,11 +438,12 @@ impl SparsePlan {
             range_crc32: 0,
             range_header_offset: 0,
             file_offset: 0,
-            buffer_offset: self.length,
+            buffer_offset: self.progress,
             length,
-        });
-        self.length += length;
+        };
+        self.progress += length;
         self.appended += length;
+        transfer
     }
 }
 
@@ -484,51 +510,55 @@ impl SparseIndex {
         self.ranges.range(..offset).next_back().map(|(&start, range)| (start, range))
     }
 
-    fn plan_from_predecessor(&self, offset: u64, length: usize) -> SparsePlan {
-        let mut plan = SparsePlan::empty();
-        if let Some((start, range)) = self.predecessor(offset) {
-            // Sparse reads and writes have always checked this invariant.
-            let end = start.checked_add(range.length as u64).unwrap();
-            if end > offset {
-                plan.push_existing(start, range, (offset - start) as usize, length);
-            }
-        }
-        plan
+    fn begin_scan(&self, offset: u64, length: usize, write: bool) -> Box<SparseScan> {
+        Box::new(SparseScan {
+            start: offset,
+            length,
+            progress: 0,
+            appended: 0,
+            predecessor: self.predecessor(offset).map(|(start, _)| start),
+            next: self.ranges.range(offset..).next().map(|(&start, _)| start),
+            write,
+        })
     }
 
-    fn plan_read(&self, offset: u64, length: usize) -> SparsePlan {
-        let mut plan = self.plan_from_predecessor(offset, length);
-        for (&start, range) in self.ranges.range(offset..) {
-            if plan.length == length || start != offset.wrapping_add(plan.length as u64) {
-                break;
-            }
-            let remaining = length - plan.length;
-            plan.push_existing(start, range, 0, remaining);
+    fn next_transfer(&self, scan: &mut SparseScan, out: &mut SparseTransfer) -> bool {
+        let remaining = scan.length - scan.progress;
+        if remaining == 0 {
+            return false;
         }
-        plan
-    }
+        if let Some(start) = scan.predecessor.take() {
+            let range = &self.ranges[&start];
+            if start.checked_add(range.length as u64).expect("invalid sparse range") > scan.start {
+                let skip = (scan.start - start) as usize;
+                *out = scan.existing(start, range, skip);
+                return true;
+            }
+        }
 
-    fn plan_write(&self, offset: u64, length: usize) -> SparsePlan {
-        let mut plan = self.plan_from_predecessor(offset, length);
-        let end = offset.wrapping_add(length as u64);
-        // Fill holes with append operations. Existing ranges stay at their
-        // current file offsets and receive overwrites in request order.
-        for (&start, range) in self.ranges.range(offset..) {
-            if plan.length == length || start >= end {
-                break;
+        let position = scan.start.wrapping_add(scan.progress as u64);
+        if let Some(start) = scan.next {
+            let in_range = if scan.write {
+                start < scan.start.wrapping_add(scan.length as u64)
+            } else {
+                start == position
+            };
+            if in_range {
+                if position < start {
+                    *out = scan.append(position, (start - position) as usize);
+                    return true;
+                }
+                scan.next =
+                    self.ranges.range((Excluded(start), Unbounded)).next().map(|(&next, _)| next);
+                *out = scan.existing(start, &self.ranges[&start], 0);
+                return true;
             }
-            let current = offset.wrapping_add(plan.length as u64);
-            if current < start {
-                plan.push_append(current, (start - current) as usize);
-            }
-            let remaining = length - plan.length;
-            plan.push_existing(start, range, 0, remaining);
         }
-        if plan.length < length {
-            let remaining = length - plan.length;
-            plan.push_append(offset.wrapping_add(plan.length as u64), remaining);
+        if scan.write {
+            *out = scan.append(position, remaining);
+            return true;
         }
-        plan
+        false
     }
 
     fn available_range(&self, offset: u64, length: usize) -> AvailableRange {

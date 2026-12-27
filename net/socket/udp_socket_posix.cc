@@ -55,7 +55,9 @@
 #include "net/log/net_log_source_type.h"
 #include "net/socket/extra_socket_defines.h"
 #include "net/socket/socket_descriptor.h"
+#include "net/socket/socket_io.rs.h"
 #include "net/socket/socket_options.h"
+#include "net/socket/socket_posix.rs.h"
 #include "net/socket/socket_tag.h"
 #include "net/socket/udp_net_log_parameters.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
@@ -204,6 +206,7 @@ UDPSocketPosix::UDPSocketPosix(DatagramSocket::BindType bind_type,
                                net::NetLog* net_log,
                                const net::NetLogSource& source)
     : socket_(kInvalidSocket),
+      datagram_(socket_io::new_datagram()),
       bind_type_(bind_type),
       read_socket_watcher_(FROM_HERE),
       write_socket_watcher_(FROM_HERE),
@@ -217,6 +220,7 @@ UDPSocketPosix::UDPSocketPosix(DatagramSocket::BindType bind_type,
 UDPSocketPosix::UDPSocketPosix(DatagramSocket::BindType bind_type,
                                NetLogWithSource source_net_log)
     : socket_(kInvalidSocket),
+      datagram_(socket_io::new_datagram()),
       bind_type_(bind_type),
       read_socket_watcher_(FROM_HERE),
       write_socket_watcher_(FROM_HERE),
@@ -408,7 +412,7 @@ void UDPSocketPosix::Close() {
 
   socket_ = kInvalidSocket;
   addr_family_ = 0;
-  is_connected_ = false;
+  datagram_->close();
   tag_ = SocketTag();
 }
 
@@ -640,7 +644,7 @@ int UDPSocketPosix::Connect(const IPEndPoint& address) {
   }
   rv = InternalConnect(address);
   net_log_.EndEventWithNetErrorCode(NetLogEventType::UDP_CONNECT, rv);
-  is_connected_ = (rv == OK);
+  datagram_->set_bound(rv == OK);
   if (rv != OK) {
     tag_ = SocketTag();
   }
@@ -700,7 +704,7 @@ int UDPSocketPosix::Bind(const IPEndPoint& address) {
     return rv;
   }
 
-  is_connected_ = true;
+  datagram_->set_bound(true);
   local_address_.reset();
   return rv;
 }
@@ -1019,7 +1023,7 @@ int UDPSocketPosix::InternalRecvFrom(IOBuffer* buf,
                                      IPEndPoint* address) {
   // If the socket is connected and the remote address is known
   // use the more efficient method that uses read() instead of recvmsg().
-  if (experimental_recv_optimization_enabled_ && is_connected_ &&
+  if (experimental_recv_optimization_enabled_ && is_connected() &&
       remote_address_) {
     return InternalRecvFromConnectedSocket(buf, buf_len, address);
   }
@@ -1228,13 +1232,14 @@ base::expected<DatagramsMetadata, Error> UDPSocketPosix::ProcessRecvMmsgResults(
   DatagramsMetadata datagrams;
   datagrams.reserve(mmsg.size());
   for (size_t i = 0; i < mmsg.size(); ++i) {
-    if (mmsg[i].msg_hdr.msg_flags & MSG_TRUNC) {
-      return base::unexpected(ERR_MSG_TOO_BIG);
+    const auto packet = socket_posix::mmsg_packet(
+        i, maximum_packet_size, mmsg[i].msg_len,
+        (mmsg[i].msg_hdr.msg_flags & MSG_TRUNC) != 0,
+        (mmsg[i].msg_hdr.msg_flags & MSG_CTRUNC) != 0);
+    if (packet.error) {
+      return base::unexpected(static_cast<Error>(packet.error));
     }
-    if (mmsg[i].msg_hdr.msg_flags & MSG_CTRUNC) {
-      return base::unexpected(ERR_CONTROL_MSG_TOO_BIG);
-    }
-    size_t msg_len = mmsg[i].msg_len;
+    const size_t msg_len = packet.length;
     uint8_t msg_tos = 0;
     if (msg_len > 0) {
       RecvmsgResult temp_res;
@@ -1242,7 +1247,7 @@ base::expected<DatagramsMetadata, Error> UDPSocketPosix::ProcessRecvMmsgResults(
       msg_tos = temp_res.tos.value_or(0);
     }
     datagrams.push_back(DatagramMetadata{
-        .offset = i * maximum_packet_size, .length = msg_len, .tos = msg_tos});
+        .offset = packet.offset, .length = msg_len, .tos = msg_tos});
   }
   RecordRecvMmsgPacketsRead(datagrams.size());
   return datagrams;
@@ -1285,49 +1290,18 @@ UDPSocketPosix::InternalReadMultipleWithGro(IOBuffer* buffer,
 base::expected<DatagramsMetadata, Error> UDPSocketPosix::ProcessGroResult(
     const RecvmsgResult& res,
     size_t maximum_packet_size) {
+  const auto layout = socket_posix::gro_layout(
+      res.bytes_read, res.gso_size.value_or(0), maximum_packet_size,
+      (res.msg_flags & MSG_TRUNC) != 0, (res.msg_flags & MSG_CTRUNC) != 0);
+  if (layout.error) {
+    return base::unexpected(static_cast<Error>(layout.error));
+  }
   DatagramsMetadata datagrams;
-
-  if (res.msg_flags & MSG_TRUNC) {
-    return base::unexpected(ERR_MSG_TOO_BIG);
-  }
-
-  if (res.msg_flags & MSG_CTRUNC) {
-    return base::unexpected(ERR_CONTROL_MSG_TOO_BIG);
-  }
-
-  // Fast-path for empty reads and single un-coalesced datagrams. If no GRO
-  // coalescing occurred, the kernel typically does not attach a UDP_GRO cmsg.
-  // We also check for gso_size == 0 defensively in case the kernel ever
-  // attaches a zero-sized segment control message.
-  if (res.bytes_read == 0 || res.gso_size.value_or(0) == 0) {
-    if (res.bytes_read > maximum_packet_size) {
-      return base::unexpected(ERR_MSG_TOO_BIG);
-    }
-    datagrams.push_back(DatagramMetadata{
-        .offset = 0, .length = res.bytes_read, .tos = res.tos.value_or(0)});
-    RecordGroPacketsRead(1);
-    return datagrams;
-  }
-
-  const size_t gso_size = *res.gso_size;
-  if (gso_size > maximum_packet_size) {
-    return base::unexpected(ERR_MSG_TOO_BIG);
-  }
-
-  size_t remaining = res.bytes_read;
-  size_t offset = 0;
-  while (remaining > 0) {
-    // When UDP GRO is active, the Linux kernel coalesces datagrams with the
-    // same payload length (gso_size) into a single superpacket. However, the
-    // final packet in the coalesced train is allowed to be smaller than
-    // gso_size (e.g., the final segment of a transfer). Therefore, bytes_read
-    // is not guaranteed to be divisible by gso_size, and std::min is required
-    // to handle the smaller final chunk.
-    size_t chunk_len = std::min(remaining, gso_size);
-    datagrams.push_back(DatagramMetadata{
-        .offset = offset, .length = chunk_len, .tos = res.tos.value_or(0)});
-    offset += chunk_len;
-    remaining -= chunk_len;
+  datagrams.reserve(layout.packets.size());
+  for (const auto& packet : layout.packets) {
+    datagrams.push_back(DatagramMetadata{.offset = packet.offset,
+                                         .length = packet.length,
+                                         .tos = res.tos.value_or(0)});
   }
   RecordGroPacketsRead(datagrams.size());
   return datagrams;
@@ -1337,7 +1311,7 @@ base::expected<DatagramsMetadata, Error> UDPSocketPosix::ProcessGroResult(
 int UDPSocketPosix::InternalRecvFromConnectedSocket(IOBuffer* buf,
                                                     int buf_len,
                                                     IPEndPoint* address) {
-  DCHECK(is_connected_);
+  DCHECK(is_connected());
   DCHECK(remote_address_);
   int result;
   int bytes_transferred = HANDLE_EINTR(read(socket_, buf->data(), buf_len));
@@ -1443,7 +1417,8 @@ int UDPSocketPosix::InternalSendTo(IOBuffer* buf,
 }
 
 int UDPSocketPosix::SetMulticastOptions() {
-  if (!(socket_options_ & SOCKET_OPTION_MULTICAST_LOOP)) {
+  const auto options = datagram_->options();
+  if (!options.loopback) {
     int rv;
     if (addr_family_ == AF_INET) {
       u_char loop = 0;
@@ -1458,14 +1433,14 @@ int UDPSocketPosix::SetMulticastOptions() {
       return MapSystemError(errno);
     }
   }
-  if (multicast_time_to_live_ != IP_DEFAULT_MULTICAST_TTL) {
+  if (options.ttl != IP_DEFAULT_MULTICAST_TTL) {
     int rv;
     if (addr_family_ == AF_INET) {
-      u_char ttl = multicast_time_to_live_;
+      u_char ttl = options.ttl;
       rv = setsockopt(socket_, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
     } else {
       // Signed integer. -1 to use route default.
-      int ttl = multicast_time_to_live_;
+      int ttl = options.ttl;
       rv = setsockopt(socket_, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &ttl,
                       sizeof(ttl));
     }
@@ -1473,11 +1448,11 @@ int UDPSocketPosix::SetMulticastOptions() {
       return MapSystemError(errno);
     }
   }
-  if (multicast_interface_ != 0) {
+  if (options.interface_index != 0) {
     switch (addr_family_) {
       case AF_INET: {
         ip_mreqn mreq = {};
-        mreq.imr_ifindex = multicast_interface_;
+        mreq.imr_ifindex = options.interface_index;
         mreq.imr_address.s_addr = htonl(INADDR_ANY);
         int rv = setsockopt(socket_, IPPROTO_IP, IP_MULTICAST_IF,
                             reinterpret_cast<const char*>(&mreq), sizeof(mreq));
@@ -1487,7 +1462,7 @@ int UDPSocketPosix::SetMulticastOptions() {
         break;
       }
       case AF_INET6: {
-        uint32_t interface_index = multicast_interface_;
+        uint32_t interface_index = options.interface_index;
         int rv = setsockopt(socket_, IPPROTO_IPV6, IPV6_MULTICAST_IF,
                             reinterpret_cast<const char*>(&interface_index),
                             sizeof(interface_index));
@@ -1535,180 +1510,106 @@ int UDPSocketPosix::RandomBind(const IPAddress& address) {
   return DoBind(IPEndPoint(address, 0));
 }
 
-int UDPSocketPosix::JoinGroup(const IPAddress& group_address) const {
-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-  if (!is_connected()) {
-    return ERR_SOCKET_NOT_CONNECTED;
-  }
+bool UDPSocketPosix::is_connected() const {
+  return datagram_->bound();
+}
 
-  switch (group_address.size()) {
-    case IPAddress::kIPv4AddressSize: {
-      if (addr_family_ != AF_INET) {
-        return ERR_ADDRESS_INVALID;
-      }
-      ip_mreqn mreq = {};
-      mreq.imr_ifindex = multicast_interface_;
-      mreq.imr_address.s_addr = htonl(INADDR_ANY);
-      mreq.imr_multiaddr = ToInAddr(group_address);
-      int rv = setsockopt(socket_, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq,
-                          sizeof(mreq));
-      if (rv < 0) {
-        return MapSystemError(errno);
-      }
-      return OK;
-    }
-    case IPAddress::kIPv6AddressSize: {
-      if (addr_family_ != AF_INET6) {
-        return ERR_ADDRESS_INVALID;
-      }
-      ipv6_mreq mreq;
-      mreq.ipv6mr_interface = multicast_interface_;
-      mreq.ipv6mr_multiaddr = ToIn6Addr(group_address);
-      int rv = setsockopt(socket_, IPPROTO_IPV6, IPV6_JOIN_GROUP, &mreq,
-                          sizeof(mreq));
-      if (rv < 0) {
-        return MapSystemError(errno);
-      }
-      return OK;
-    }
-    default:
-      NOTREACHED() << "Invalid address family";
+uint32_t UDPSocketPosix::get_multicast_interface_for_testing() const {
+  return datagram_->options().interface_index;
+}
+
+size_t UDPSocketPosix::FamilyLength() const {
+  if (addr_family_ == AF_INET) {
+    return IPAddress::kIPv4AddressSize;
   }
+  return addr_family_ == AF_INET6 ? IPAddress::kIPv6AddressSize : 0;
+}
+
+int UDPSocketPosix::JoinGroup(const IPAddress& group_address) const {
+  return SetGroupMembership(group_address, true);
 }
 
 int UDPSocketPosix::LeaveGroup(const IPAddress& group_address) const {
+  return SetGroupMembership(group_address, false);
+}
+
+int UDPSocketPosix::SetGroupMembership(const IPAddress& group_address,
+                                       bool join) const {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-
-  if (!is_connected()) {
-    return ERR_SOCKET_NOT_CONNECTED;
+  int rv =
+      datagram_->membership(FamilyLength(), group_address.size(), 0, false);
+  if (rv != OK) {
+    return rv;
   }
-
-  switch (group_address.size()) {
-    case IPAddress::kIPv4AddressSize: {
-      if (addr_family_ != AF_INET) {
-        return ERR_ADDRESS_INVALID;
-      }
-      ip_mreqn mreq = {};
-      mreq.imr_ifindex = multicast_interface_;
-      mreq.imr_address.s_addr = INADDR_ANY;
-      mreq.imr_multiaddr = ToInAddr(group_address);
-      int rv = setsockopt(socket_, IPPROTO_IP, IP_DROP_MEMBERSHIP, &mreq,
-                          sizeof(mreq));
-      if (rv < 0) {
-        return MapSystemError(errno);
-      }
-      return OK;
-    }
-    case IPAddress::kIPv6AddressSize: {
-      if (addr_family_ != AF_INET6) {
-        return ERR_ADDRESS_INVALID;
-      }
-      ipv6_mreq mreq;
-      mreq.ipv6mr_interface = 0;  // 0 indicates default multicast interface.
-      mreq.ipv6mr_multiaddr = ToIn6Addr(group_address);
-      int rv = setsockopt(socket_, IPPROTO_IPV6, IPV6_LEAVE_GROUP, &mreq,
-                          sizeof(mreq));
-      if (rv < 0) {
-        return MapSystemError(errno);
-      }
-      return OK;
-    }
-    default:
-      NOTREACHED() << "Invalid address family";
+  const uint32_t index = datagram_->options().interface_index;
+  if (group_address.IsIPv4()) {
+    ip_mreqn request = {};
+    request.imr_ifindex = index;
+    request.imr_address.s_addr = htonl(INADDR_ANY);
+    request.imr_multiaddr = ToInAddr(group_address);
+    rv = setsockopt(socket_, IPPROTO_IP,
+                    join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, &request,
+                    sizeof(request));
+  } else {
+    ipv6_mreq request;
+    // POSIX leaves on the default interface, even when join used an explicit
+    // one.
+    request.ipv6mr_interface = join ? index : 0;
+    request.ipv6mr_multiaddr = ToIn6Addr(group_address);
+    rv = setsockopt(socket_, IPPROTO_IPV6,
+                    join ? IPV6_JOIN_GROUP : IPV6_LEAVE_GROUP, &request,
+                    sizeof(request));
   }
+  return rv < 0 ? MapSystemError(errno) : OK;
 }
 
 int UDPSocketPosix::SetSourceGroupMembership(const IPAddress& group_address,
                                              const IPAddress& source_address,
                                              int option) const {
-  uint32_t interface_index = multicast_interface_;
+  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+  int rv = datagram_->membership(FamilyLength(), group_address.size(),
+                                 source_address.size(), true);
+  if (rv != OK) {
+    return rv;
+  }
+  uint32_t index = datagram_->options().interface_index;
 #if BUILDFLAG(IS_MAC)
-  // macOS currently requires explicit interface index for IGMPv3/MLDv2.
-  // Try to determine the interface; if it fails, pass 0 and let the kernel
-  // handle it (in case macOS adds automatic interface selection in the future).
-  if (interface_index == 0) {
-    interface_index = GetInterfaceForDestination(source_address);
+  if (index == 0) {
+    index = GetInterfaceForDestination(source_address);
   }
 #endif
-
-  int expected_family = group_address.IsIPv4() ? AF_INET : AF_INET6;
-  if (addr_family_ != expected_family) {
-    return ERR_ADDRESS_INVALID;
-  }
-
   group_source_req mreq =
-      CreateSourceGroupRequest(group_address, source_address, interface_index);
-  int proto = group_address.IsIPv4() ? IPPROTO_IP : IPPROTO_IPV6;
-  int rv = setsockopt(socket_, proto, option, &mreq, sizeof(mreq));
+      CreateSourceGroupRequest(group_address, source_address, index);
+  const int proto = group_address.IsIPv4() ? IPPROTO_IP : IPPROTO_IPV6;
+  rv = setsockopt(socket_, proto, option, &mreq, sizeof(mreq));
   return rv < 0 ? MapSystemError(errno) : OK;
 }
 
 int UDPSocketPosix::JoinSourceGroup(const IPAddress& group_address,
                                     const IPAddress& source_address) const {
-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-
-  if (!is_connected()) {
-    return ERR_SOCKET_NOT_CONNECTED;
-  }
-  // Validate that both addresses are the same IP version.
-  if (group_address.size() != source_address.size()) {
-    return ERR_INVALID_ARGUMENT;
-  }
-
   return SetSourceGroupMembership(group_address, source_address,
                                   MCAST_JOIN_SOURCE_GROUP);
 }
 
 int UDPSocketPosix::LeaveSourceGroup(const IPAddress& group_address,
                                      const IPAddress& source_address) const {
-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-
-  if (!is_connected()) {
-    return ERR_SOCKET_NOT_CONNECTED;
-  }
-  // Validate that both addresses are the same IP version.
-  if (group_address.size() != source_address.size()) {
-    return ERR_INVALID_ARGUMENT;
-  }
-
   return SetSourceGroupMembership(group_address, source_address,
                                   MCAST_LEAVE_SOURCE_GROUP);
 }
 
 int UDPSocketPosix::SetMulticastInterface(uint32_t interface_index) {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-  if (is_connected()) {
-    return ERR_SOCKET_IS_CONNECTED;
-  }
-  multicast_interface_ = interface_index;
-  return OK;
+  return datagram_->set_interface(interface_index);
 }
 
 int UDPSocketPosix::SetMulticastTimeToLive(int time_to_live) {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-  if (is_connected()) {
-    return ERR_SOCKET_IS_CONNECTED;
-  }
-
-  if (time_to_live < 0 || time_to_live > 255) {
-    return ERR_INVALID_ARGUMENT;
-  }
-  multicast_time_to_live_ = time_to_live;
-  return OK;
+  return datagram_->set_ttl(time_to_live);
 }
 
 int UDPSocketPosix::SetMulticastLoopbackMode(bool loopback) {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-  if (is_connected()) {
-    return ERR_SOCKET_IS_CONNECTED;
-  }
-
-  if (loopback) {
-    socket_options_ |= SOCKET_OPTION_MULTICAST_LOOP;
-  } else {
-    socket_options_ &= ~SOCKET_OPTION_MULTICAST_LOOP;
-  }
-  return OK;
+  return datagram_->set_loopback(loopback);
 }
 
 int UDPSocketPosix::SetDiffServCodePoint(DiffServCodePoint dscp) {

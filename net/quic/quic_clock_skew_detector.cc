@@ -4,24 +4,31 @@
 
 #include "net/quic/quic_clock_skew_detector.h"
 
+#include "net/quic/quic_session_connectivity.rs.h"
+
 namespace net {
 
 QuicClockSkewDetector::QuicClockSkewDetector(base::TimeTicks ticks_time,
                                              base::Time wall_time)
-    : last_ticks_time_(ticks_time), last_wall_time_(wall_time) {}
+    : state_(quic_session_connectivity::new_clock_skew(
+          ticks_time.since_origin().InMicroseconds(),
+          wall_time.ToDeltaSinceWindowsEpoch().InMicroseconds())) {}
+
+QuicClockSkewDetector::QuicClockSkewDetector(const QuicClockSkewDetector& other)
+    : state_(other.state_->clone_clock()) {}
+
+QuicClockSkewDetector& QuicClockSkewDetector::operator=(
+    const QuicClockSkewDetector& other) {
+  state_ = other.state_->clone_clock();
+  return *this;
+}
+
+QuicClockSkewDetector::~QuicClockSkewDetector() = default;
 
 bool QuicClockSkewDetector::ClockSkewDetected(base::TimeTicks ticks_now,
                                               base::Time wall_now) {
-  base::TimeDelta ticks_delta = ticks_now - last_ticks_time_;
-  base::TimeDelta wall_delta = wall_now - last_wall_time_;
-  base::TimeDelta offset = wall_delta - ticks_delta;
-  last_wall_time_ = wall_now;
-  last_ticks_time_ = ticks_now;
-
-  if (offset < base::Seconds(1))
-    return false;
-
-  return true;
+  return state_->observe(ticks_now.since_origin().InMicroseconds(),
+                         wall_now.ToDeltaSinceWindowsEpoch().InMicroseconds());
 }
 
 }  // namespace net

@@ -10,8 +10,11 @@
 #include <tuple>
 #include <utility>
 
+#include "base/check.h"
+#include "base/containers/span_rust.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
+#include "net/dns/dns_network_mdns_cache.rs.h"
 #include "net/dns/public/dns_protocol.h"
 #include "net/dns/record_parsed.h"
 #include "net/dns/record_rdata.h"
@@ -23,11 +26,6 @@ namespace net {
 namespace {
 constexpr size_t kDefaultEntryLimit = 100'000;
 }  // namespace
-
-// The effective TTL given to records with a nominal zero TTL.
-// Allows time for hosts to send updated records, as detailed in RFC 6762
-// Section 10.1.
-static constexpr uint32_t kZeroTTLSeconds = 1;
 
 MDnsCache::Key::Key(uint32_t type,
                     const std::string& name,
@@ -60,77 +58,61 @@ MDnsCache::Key MDnsCache::Key::CreateFor(const RecordParsed* record) {
              GetOptionalFieldForRecord(record));
 }
 
-MDnsCache::MDnsCache() : entry_limit_(kDefaultEntryLimit) {}
+MDnsCache::MDnsCache()
+    : index_(dns_mdns_cache::new_cache()), entry_limit_(kDefaultEntryLimit) {}
 
 MDnsCache::~MDnsCache() = default;
 
 const RecordParsed* MDnsCache::LookupKey(const Key& key) {
-  auto found = mdns_cache_.find(key);
-  if (found != mdns_cache_.end()) {
-    return found->second.get();
-  }
-  return nullptr;
+  const size_t id = index_->lookup(
+      base::SpanToRustSlice(base::as_byte_span(key.name_lowercase())),
+      key.type(), base::SpanToRustSlice(base::as_byte_span(key.optional())));
+  return id ? records_.at(id).get() : nullptr;
 }
 
 MDnsCache::UpdateType MDnsCache::UpdateDnsRecord(
     std::unique_ptr<const RecordParsed> record) {
-  Key cache_key = Key::CreateFor(record.get());
-
-  // Ignore "goodbye" packets for records not in cache.
-  if (record->ttl() == 0 && !mdns_cache_.contains(cache_key)) {
+  const auto optional = GetOptionalFieldForRecord(record.get());
+  const auto name = base::SpanToRustSlice(base::as_byte_span(record->name()));
+  const auto discriminator =
+      base::SpanToRustSlice(base::as_byte_span(optional));
+  const size_t existing = index_->lookup(name, record->type(), discriminator);
+  const bool goodbye = record->ttl() == 0;
+  const size_t id = index_->upsert(
+      name, record->type(), discriminator,
+      dns_mdns_cache::expiration(record->time_created().ToInternalValue(),
+                                 record->ttl()),
+      goodbye);
+  if (!id) {
     return NoChange;
   }
-
-  base::Time new_expiration = GetEffectiveExpiration(record.get());
-  if (next_expiration_ != base::Time())
-    new_expiration = std::min(new_expiration, next_expiration_);
-
-  std::pair<RecordMap::iterator, bool> insert_result =
-      mdns_cache_.emplace(cache_key, nullptr);
-  UpdateType type = NoChange;
-  if (insert_result.second) {
-    type = RecordAdded;
-  } else {
-    if (record->ttl() != 0 &&
-        !record->IsEqual(insert_result.first->second.get(), true)) {
-      type = RecordChanged;
-    }
+  const auto change =
+      !existing ? RecordAdded
+      : !goodbye && !record->IsEqual(records_.at(existing).get(), true)
+          ? RecordChanged
+          : NoChange;
+  if (existing) {
+    records_.erase(existing);
   }
-
-  insert_result.first->second = std::move(record);
-  next_expiration_ = new_expiration;
-  return type;
+  records_.emplace(id, std::move(record));
+  return change;
 }
 
 void MDnsCache::CleanupRecords(
     base::Time now,
     const RecordRemovedCallback& record_removed_callback) {
-  base::Time next_expiration;
-
-  // TODO(crbug.com/41449550): Make overfill pruning more intelligent than a
-  // bulk clearing of everything.
-  bool clear_cache = IsCacheOverfilled();
-
-  // We are guaranteed that |next_expiration_| will be at or before the next
-  // expiration. This allows clients to eagrely call CleanupRecords with
-  // impunity.
-  if (now < next_expiration_ && !clear_cache)
-    return;
-
-  for (auto i = mdns_cache_.begin(); i != mdns_cache_.end();) {
-    base::Time expiration = GetEffectiveExpiration(i->second.get());
-    if (clear_cache || now >= expiration) {
-      record_removed_callback.Run(i->second.get());
-      i = mdns_cache_.erase(i);
-    } else {
-      if (next_expiration == base::Time() ||  expiration < next_expiration) {
-        next_expiration = expiration;
-      }
-      ++i;
+  auto cleanup = index_->start_cleanup(now.ToInternalValue(), entry_limit_);
+  auto weak_this = weak_factory_.GetWeakPtr();
+  while (const size_t id = cleanup->next_removed(*index_)) {
+    record_removed_callback.Run(records_.at(id).get());
+    if (!weak_this) {
+      return;
+    }
+    if (cleanup->erase_removed(*index_, id)) {
+      records_.erase(id);
     }
   }
-
-  next_expiration_ = next_expiration;
+  cleanup->finish(*index_);
 }
 
 void MDnsCache::FindDnsRecords(uint32_t type,
@@ -139,40 +121,33 @@ void MDnsCache::FindDnsRecords(uint32_t type,
                                base::Time now) const {
   DCHECK(results);
   results->clear();
-
-  const std::string name_lowercase = base::ToLowerASCII(name);
-  auto i = mdns_cache_.lower_bound(Key(type, name, ""));
-  for (; i != mdns_cache_.end(); ++i) {
-    if (i->first.name_lowercase() != name_lowercase ||
-        (type != 0 && i->first.type() != type)) {
-      break;
-    }
-
-    const RecordParsed* record = i->second.get();
-
-    // Records are deleted only upon request.
-    if (now >= GetEffectiveExpiration(record)) continue;
-
-    results->push_back(record);
+  for (size_t id : index_->find(base::SpanToRustSlice(base::as_byte_span(name)),
+                                type, now.ToInternalValue())) {
+    results->push_back(records_.at(id).get());
   }
+}
+
+base::Time MDnsCache::next_expiration() const {
+  return base::Time::FromInternalValue(index_->next_expiration());
 }
 
 std::unique_ptr<const RecordParsed> MDnsCache::RemoveRecord(
     const RecordParsed* record) {
-  Key key = Key::CreateFor(record);
-  auto found = mdns_cache_.find(key);
-
-  if (found != mdns_cache_.end() && found->second.get() == record) {
-    std::unique_ptr<const RecordParsed> result = std::move(found->second);
-    mdns_cache_.erase(key);
-    return result;
+  const Key key = Key::CreateFor(record);
+  const auto name =
+      base::SpanToRustSlice(base::as_byte_span(key.name_lowercase()));
+  const auto discriminator =
+      base::SpanToRustSlice(base::as_byte_span(key.optional()));
+  const size_t id = index_->lookup(name, key.type(), discriminator);
+  if (!id || records_.at(id).get() != record) {
+    return nullptr;
   }
-
-  return nullptr;
+  CHECK(index_->remove(name, key.type(), discriminator, id));
+  return std::move(records_.extract(id).mapped());
 }
 
 bool MDnsCache::IsCacheOverfilled() const {
-  return mdns_cache_.size() > entry_limit_;
+  return index_->overfilled(entry_limit_);
 }
 
 // static
@@ -185,19 +160,6 @@ std::string MDnsCache::GetOptionalFieldForRecord(const RecordParsed* record) {
     default:  // Most records are considered unique for our purposes
       return "";
   }
-}
-
-// static
-base::Time MDnsCache::GetEffectiveExpiration(const RecordParsed* record) {
-  base::TimeDelta ttl;
-
-  if (record->ttl()) {
-    ttl = base::Seconds(record->ttl());
-  } else {
-    ttl = base::Seconds(kZeroTTLSeconds);
-  }
-
-  return record->time_created() + ttl;
 }
 
 }  // namespace net

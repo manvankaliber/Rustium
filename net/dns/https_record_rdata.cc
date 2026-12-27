@@ -14,7 +14,6 @@
 #include <vector>
 
 #include "base/check.h"
-#include "base/containers/fixed_flat_set.h"
 #include "base/containers/flat_set.h"
 #include "base/containers/span.h"
 #include "base/containers/span_reader.h"
@@ -31,18 +30,17 @@ namespace net {
 
 namespace {
 
-constexpr auto kSupportedKeys = base::MakeFixedFlatSet<uint16_t>(
-    base::sorted_unique,
-    {
-        dns_protocol::kHttpsServiceParamKeyMandatory,
-        dns_protocol::kHttpsServiceParamKeyAlpn,
-        dns_protocol::kHttpsServiceParamKeyNoDefaultAlpn,
-        dns_protocol::kHttpsServiceParamKeyPort,
-        dns_protocol::kHttpsServiceParamKeyIpv4Hint,
-        dns_protocol::kHttpsServiceParamKeyEchConfig,
-        dns_protocol::kHttpsServiceParamKeyIpv6Hint,
-        dns_protocol::kHttpsServiceParamKeyTrustAnchorIDs,
-    });
+bool IsKnownParam(uint16_t key) {
+  static_assert(dns_protocol::kHttpsServiceParamKeyMandatory == 0);
+  static_assert(dns_protocol::kHttpsServiceParamKeyAlpn == 1);
+  static_assert(dns_protocol::kHttpsServiceParamKeyNoDefaultAlpn == 2);
+  static_assert(dns_protocol::kHttpsServiceParamKeyPort == 3);
+  static_assert(dns_protocol::kHttpsServiceParamKeyIpv4Hint == 4);
+  static_assert(dns_protocol::kHttpsServiceParamKeyEchConfig == 5);
+  static_assert(dns_protocol::kHttpsServiceParamKeyIpv6Hint == 6);
+  static_assert(dns_protocol::kHttpsServiceParamKeyTrustAnchorIDs == 13930);
+  return https_record_parser::supported(key);
+}
 
 using https_record_parser::ByteRange;
 using https_record_parser::RecordForm;
@@ -262,7 +260,7 @@ std::unique_ptr<ServiceFormHttpsRecordRdata> ServiceFormHttpsRecordRdata::Parse(
 bool ServiceFormHttpsRecordRdata::IsCompatible() const {
   for (uint16_t mandatory_key : mandatory_keys_) {
     DCHECK_NE(mandatory_key, dns_protocol::kHttpsServiceParamKeyMandatory);
-    if (!kSupportedKeys.contains(mandatory_key)) {
+    if (!IsKnownParam(mandatory_key)) {
       return false;
     }
   }

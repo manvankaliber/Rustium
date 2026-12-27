@@ -15,8 +15,8 @@ namespace net::auth_challenge_reference {
 // Preserve the original public class's out-of-line destructor and iterator
 // boundaries as well as its algorithm, including in component benchmarks.
 Tokenizer::~Tokenizer() = default;
-HttpUtil::NameValuePairsIterator Tokenizer::param_pairs() const {
-  return HttpUtil::NameValuePairsIterator(params_, ',');
+frozen::Parameters Tokenizer::param_pairs() const {
+  return frozen::Parameters(params_);
 }
 
 namespace {

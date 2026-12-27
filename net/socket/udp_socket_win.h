@@ -36,8 +36,12 @@
 #include "net/socket/diff_serv_code_point.h"
 #include "net/socket/udp_socket_global_limits.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+namespace socket_io {
+struct Datagram;
+}  // namespace socket_io
 
 class IPAddress;
 class NetLog;
@@ -282,7 +286,7 @@ class NET_EXPORT UDPSocketWin : public base::win::ObjectWatcher::Delegate {
   void SetMsgConfirm(bool confirm);
 
   // Returns true if the socket is already connected or bound.
-  bool is_connected() const { return is_connected_; }
+  bool is_connected() const;
 
   const NetLogWithSource& NetLog() const { return net_log_; }
 
@@ -404,9 +408,7 @@ class NET_EXPORT UDPSocketWin : public base::win::ObjectWatcher::Delegate {
   // non-blocking IO flag set.
   int AdoptOpenedSocket(AddressFamily address_family, SOCKET socket);
 
-  uint32_t get_multicast_interface_for_testing() {
-    return multicast_interface_;
-  }
+  uint32_t get_multicast_interface_for_testing();
   bool get_use_non_blocking_io_for_testing() { return use_non_blocking_io_; }
 
   // Because the windows API separates out DSCP and ECN better than Posix, this
@@ -419,10 +421,6 @@ class NET_EXPORT UDPSocketWin : public base::win::ObjectWatcher::Delegate {
   DscpAndEcn GetLastTos() const { return last_tos_; }
 
  private:
-  enum SocketOptions {
-    SOCKET_OPTION_MULTICAST_LOOP = 1 << 0
-  };
-
   class Core;
 
   void DoReadCallback(int rv);
@@ -433,8 +431,6 @@ class NET_EXPORT UDPSocketWin : public base::win::ObjectWatcher::Delegate {
 
   // base::ObjectWatcher::Delegate implementation.
   void OnObjectSignaled(HANDLE object) override;
-  void OnReadSignaled();
-  void OnWriteSignaled();
 
   void WatchForReadWrite();
 
@@ -492,9 +488,11 @@ class NET_EXPORT UDPSocketWin : public base::win::ObjectWatcher::Delegate {
                                 int buf_len,
                                 const IPEndPoint* address);
 
-  // Applies |socket_options_| to |socket_|. Should be called before
-  // Bind().
+  // Apply the stored multicast options before Bind().
   int SetMulticastOptions();
+
+  int SetGroupMembership(const IPAddress& group_address, bool join) const;
+  size_t FamilyLength() const;
 
   // Helper for JoinSourceGroup/LeaveSourceGroup. Performs the setsockopt call
   // with the specified |option| (MCAST_JOIN_SOURCE_GROUP or
@@ -515,18 +513,7 @@ class NET_EXPORT UDPSocketWin : public base::win::ObjectWatcher::Delegate {
 
   SOCKET socket_;
   int addr_family_ = 0;
-  bool is_connected_ = false;
-
-  // Bitwise-or'd combination of SocketOptions. Specifies the set of
-  // options that should be applied to |socket_| before Bind().
-  int socket_options_;
-
-  // Multicast interface.
-  uint32_t multicast_interface_ = 0;
-
-  // Multicast socket options cached for SetMulticastOption.
-  // Cannot be used after Bind().
-  int multicast_time_to_live_ = 1;
+  rust::Box<socket_io::Datagram> datagram_;
 
   // These are mutable since they're just cached copies to make
   // GetPeerAddress/GetLocalAddress smarter.
@@ -550,9 +537,6 @@ class NET_EXPORT UDPSocketWin : public base::win::ObjectWatcher::Delegate {
   // The buffers used in Read() and Write().
   scoped_refptr<IOBuffer> read_iobuffer_;
   scoped_refptr<IOBuffer> write_iobuffer_;
-
-  int read_iobuffer_len_ = 0;
-  int write_iobuffer_len_ = 0;
 
   raw_ptr<IPEndPoint> recv_from_address_ = nullptr;
 

@@ -200,6 +200,9 @@ class NET_EXPORT WebSocketChannel {
                   // has been closed; or the connection is failed.
   };
 
+  struct Impl;
+  State state() const;
+
   // Returns the name of the given state for NetLog reporting.
   [[nodiscard]] static const char* StateToString(State state);
 
@@ -287,8 +290,30 @@ class NET_EXPORT WebSocketChannel {
   // within the ReadFrames() loop and does not need to call ReadFrames() itself.
   [[nodiscard]] ChannelState OnReadDone(bool synchronous, int result);
 
-  // Handles a received frame. May call event handlers or change channel state.
+  // Handles a single frame that the object has received enough of to process.
+  // May call |event_interface_| methods, send responses to the server, and
+  // change the value of |state_|.
+  //
+  // This method performs sanity checks on the frame that are needed regardless
+  // of the current state. Then, calls the HandleFrameByState() method below
+  // which performs the appropriate action(s) depending on the current state.
   [[nodiscard]] ChannelState HandleFrame(std::unique_ptr<WebSocketFrame> frame);
+
+  // Handles a single frame depending on the current state. It's used by the
+  // HandleFrame() method.
+  [[nodiscard]] ChannelState HandleFrameByState(
+      const WebSocketFrameHeader::OpCode opcode,
+      bool final,
+      base::span<const char> payload);
+
+  // Forwards a received data frame to the event interface, if connected.
+  // Fails the channel if continuation frame state is inconsistent with
+  // |expecting_to_handle_continuation_|. Also checks the UTF-8 validity of
+  // text frames.
+  [[nodiscard]] ChannelState HandleDataFrame(
+      WebSocketFrameHeader::OpCode opcode,
+      bool final,
+      base::span<const char> payload);
 
   // Handles an incoming close frame with |code| and |reason|.
   [[nodiscard]] ChannelState HandleCloseFrame(uint16_t code,
@@ -343,9 +368,10 @@ class NET_EXPORT WebSocketChannel {
   // Called if the closing handshake times out. Closes the connection and
   // informs the |event_interface_| if appropriate.
   void CloseTimeout();
-
-  // Reports the peer's close status, or abnormal closure if it sent none.
   void DropAfterClose(bool clean_transport);
+
+  // Rust-owned protocol state, borrowed only between external callbacks.
+  std::unique_ptr<Impl> impl_;
 
   // The URL of the remote server.
   GURL socket_url_;
@@ -392,13 +418,6 @@ class NET_EXPORT WebSocketChannel {
   bool has_received_close_frame_ = false;
   uint16_t received_close_code_ = 0;
   std::string received_close_reason_;
-
-  // The current state of the channel. Mainly used for sanity checking, but also
-  // used to track the close state.
-  State state_ = FRESHLY_CONSTRUCTED;
-
-  struct Protocol;
-  std::unique_ptr<Protocol> protocol_;
 
   // Timestamp when this channel was created (for NetLog tracking).
   // This is captured at WebSocketChannel construction time, which occurs after

@@ -11,6 +11,7 @@
 
 #include "base/base64url.h"
 #include "base/byte_size.h"
+#include "base/containers/span_rust.h"
 #include "base/memory/weak_ptr.h"
 #include "base/no_destructor.h"
 #include "base/task/sequenced_task_runner.h"
@@ -26,6 +27,7 @@
 #include "net/base/request_priority.h"
 #include "net/base/upload_bytes_element_reader.h"
 #include "net/dns/dns_names_util.h"
+#include "net/dns/dns_network_doh.rs.h"
 #include "net/dns/dns_query.h"
 #include "net/dns/dns_response.h"
 #include "net/dns/host_resolver.h"
@@ -47,11 +49,6 @@ namespace net {
 namespace {
 
 const char kDnsOverHttpResponseContentType[] = "application/dns-message";
-
-// The maximum size of the DNS message for DoH, per
-// https://datatracker.ietf.org/doc/html/rfc8484#section-6
-constexpr base::ByteSize kDnsOverHttpResponseMaximumSize =
-    base::ByteSize(65535);
 
 }  // namespace
 
@@ -76,6 +73,7 @@ DnsHTTPAttempt::DnsHTTPAttempt(base::WeakPtr<ResolveContext> resolve_context,
     : DnsAttempt(doh_server_index),
       is_probe_(is_probe),
       request_priority_(request_priority),
+      body_(dns_doh_body::new_body()),
       query_(std::move(query)),
       net_log_(NetLogWithSource::Make(NetLog::Get(),
                                       NetLogSourceType::DNS_OVER_HTTPS)) {
@@ -218,52 +216,31 @@ const NetLogWithSource& DnsHTTPAttempt::GetSocketNetLog() const {
 
 void DnsHTTPAttempt::OnResponseStarted(net::URLRequest* request,
                                        int net_error) {
-  DCHECK_NE(net::ERR_IO_PENDING, net_error);
+  DCHECK_NE(ERR_IO_PENDING, net_error);
+  int status = 0;
   std::string content_type;
-  if (net_error != OK) {
-    // Update the error code if there was an issue resolving the secure
-    // server hostname.
-    if (IsHostnameResolutionError(net_error)) {
-      net_error = ERR_DNS_SECURE_RESOLVER_HOSTNAME_RESOLUTION_FAILED;
+  std::optional<base::ByteSize> content_length;
+  if (net_error == OK) {
+    status = request_->GetResponseCode();
+    if (status == 200 &&
+        request->response_headers()->GetMimeType(&content_type)) {
+      content_length = request_->response_headers()->GetContentLength();
     }
-    ResponseCompleted(net_error);
+  }
+  const auto plan = body_->headers(
+      net_error, net_error != OK && IsHostnameResolutionError(net_error),
+      status, base::SpanToRustSlice(base::as_byte_span(content_type)),
+      content_length.has_value(),
+      content_length ? content_length->InBytes() : 0);
+  if (plan.action == dns_doh_body::ReadAction::Finish) {
+    ResponseCompleted(plan.error);
     return;
   }
-
-  if (request_->GetResponseCode() != 200 ||
-      !request->response_headers()->GetMimeType(&content_type) ||
-      0 != content_type.compare(kDnsOverHttpResponseContentType)) {
-    ResponseCompleted(ERR_DNS_MALFORMED_RESPONSE);
-    return;
-  }
-
   buffer_ = base::MakeRefCounted<GrowableIOBuffer>();
-
-  std::optional<base::ByteSize> content_length =
-      request_->response_headers()->GetContentLength();
-  if (content_length.has_value()) {
-    if (content_length.value() > kDnsOverHttpResponseMaximumSize) {
-      ResponseCompleted(ERR_DNS_MALFORMED_RESPONSE);
-      return;
-    }
-    buffer_->SetCapacity(
-        base::checked_cast<int>(content_length->InBytes() + 1));
-  } else {
-    buffer_->SetCapacity(
-        base::checked_cast<int>(kDnsOverHttpResponseMaximumSize.InBytes() + 1));
+  const int bytes_read = ReadBody(plan);
+  if (bytes_read != ERR_IO_PENDING) {
+    OnReadCompleted(request_.get(), bytes_read);
   }
-
-  DCHECK(buffer_->data());
-  DCHECK_GT(buffer_->capacity(), 0);
-
-  int bytes_read = request_->Read(buffer_.get(), buffer_->RemainingCapacity());
-
-  // If IO is pending, wait for the URLRequest to call OnReadCompleted.
-  if (bytes_read == net::ERR_IO_PENDING) {
-    return;
-  }
-
-  OnReadCompleted(request_.get(), bytes_read);
 }
 
 void DnsHTTPAttempt::OnReceivedRedirect(URLRequest* request,
@@ -276,53 +253,37 @@ void DnsHTTPAttempt::OnReceivedRedirect(URLRequest* request,
 }
 
 void DnsHTTPAttempt::OnReadCompleted(net::URLRequest* request, int bytes_read) {
-  // bytes_read can be an error.
-  if (bytes_read < 0) {
-    ResponseCompleted(bytes_read);
+  const auto plan = body_->body_read(bytes_read);
+  using dns_doh_body::ReadAction;
+  if (plan.action == ReadAction::Finish) {
+    ResponseCompleted(plan.error);
+    return;
+  }
+  if (plan.action == ReadAction::Pending) {
     return;
   }
 
-  DCHECK_GE(bytes_read, 0);
-
-  if (bytes_read > 0) {
-    if (buffer_->offset() + bytes_read >
-        static_cast<int>(kDnsOverHttpResponseMaximumSize.InBytes())) {
-      ResponseCompleted(ERR_DNS_MALFORMED_RESPONSE);
-      return;
-    }
-
-    buffer_->set_offset(buffer_->offset() + bytes_read);
-
-    if (buffer_->RemainingCapacity() == 0) {
-      buffer_->SetCapacity(buffer_->capacity() + 16384);  // Grow by 16kb.
-    }
-
-    DCHECK(buffer_->data());
-    DCHECK_GT(buffer_->capacity(), 0);
-
-    int read_result =
-        request_->Read(buffer_.get(), buffer_->RemainingCapacity());
-
-    // If IO is pending, wait for the URLRequest to call OnReadCompleted.
-    if (read_result == net::ERR_IO_PENDING) {
-      return;
-    }
-
-    if (read_result <= 0) {
-      OnReadCompleted(request_.get(), read_result);
-    } else {
-      // Else, trigger OnReadCompleted asynchronously to avoid starving the IO
-      // thread in case the URLRequest can provide data synchronously.
-      HostResolver::GetTaskRunner(request_priority_)
-          ->PostTask(FROM_HERE, base::BindOnce(&DnsHTTPAttempt::OnReadCompleted,
-                                               weak_factory_.GetWeakPtr(),
-                                               request_.get(), read_result));
-    }
-  } else {
-    // URLRequest reported an EOF. Call ResponseCompleted.
-    DCHECK_EQ(0, bytes_read);
-    ResponseCompleted(net::OK);
+  const int result = ReadBody(plan);
+  if (result == ERR_IO_PENDING) {
+    return;
   }
+  if (result <= 0) {
+    OnReadCompleted(request_.get(), result);
+    return;
+  }
+  // Yield when the provider can supply a series of synchronous reads.
+  HostResolver::GetTaskRunner(request_priority_)
+      ->PostTask(FROM_HERE, base::BindOnce(&DnsHTTPAttempt::OnReadCompleted,
+                                           weak_factory_.GetWeakPtr(),
+                                           request_.get(), result));
+}
+
+int DnsHTTPAttempt::ReadBody(const dns_doh_body::ReadPlan& plan) {
+  if (buffer_->capacity() != plan.capacity) {
+    buffer_->SetCapacity(plan.capacity);
+  }
+  buffer_->set_offset(plan.offset);
+  return request_->Read(buffer_.get(), buffer_->RemainingCapacity());
 }
 
 bool DnsHTTPAttempt::IsPending() const {
@@ -375,15 +336,12 @@ int DnsHTTPAttempt::CompleteResponse(int net_error) {
   if (net_error != OK) {
     return net_error;
   }
-  if (!buffer_.get() || 0 == buffer_->capacity()) {
+  if (!buffer_ || body_->body_size() == 0) {
     return ERR_DNS_MALFORMED_RESPONSE;
   }
 
-  size_t size = buffer_->offset();
+  const size_t size = body_->body_size();
   buffer_->set_offset(0);
-  if (size == 0u) {
-    return ERR_DNS_MALFORMED_RESPONSE;
-  }
   response_ = std::make_unique<DnsResponse>(buffer_, size);
   if (!response_->InitParse(size, *query_)) {
     return ERR_DNS_MALFORMED_RESPONSE;
