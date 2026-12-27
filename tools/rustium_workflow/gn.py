@@ -49,7 +49,7 @@ class Graph:
     self.by_file = defaultdict(set)
     self.dependents = defaultdict(set)
     self.kinds = {}
-    self.roots = {}
+    self.roots = set()
     self.units = {}
     self.bindings = set()
     self.files = defaultdict(set)
@@ -78,7 +78,14 @@ class Graph:
     for kind, name, body in blocks(source):
       target = directory + ":" + name
       self.kinds[target] = kind
-      quoted = re.findall(r'"([^"$\n]+)"', body)
+      # GN output paths live under gen/. A protobuf cc_include names an
+      # include relative to the source root, not a local target source.
+      inputs = re.sub(r"(?m)^\s*outputs\s*\+?=\s*\[[^\]]*\]", "", body)
+      if kind == "buildflag_header":
+        inputs = re.sub(r'\bheader\s*=\s*"[^"]*"', "", inputs)
+      if kind == "proto_library":
+        inputs = re.sub(r'\bcc_include\s*=\s*"[^"]*"', "", inputs)
+      quoted = re.findall(r'"([^"$\n]+)"', inputs)
       for value in quoted:
         if value.endswith(CODE) and not value.startswith(("net/", "gen/")):
           path = relative(directory, value)
@@ -89,17 +96,20 @@ class Graph:
           if ":" not in dependency:
             dependency += ":" + posixpath.basename(dependency)
           self.dependents[dependency].add(target)
-      root = re.search(r'\bcrate_root\s*=\s*"([^"$]+)"', body)
-      if root:
-        self.roots[target] = relative(directory, root[1])
+      # Feature flags can replace the default root with a reference probe.
+      roots = {
+        relative(directory, filename)
+        for filename in re.findall(r'\bcrate_root\s*=\s*"([^"$]+)"', body)
+      }
+      self.roots.update(roots)
       for match in re.finditer(
         r"\bcxx_bindings\s*\+?=\s*(sources|\[[^\]]*\])", body
       ):
         if match[1] == "sources":
           self.bindings.update(self.files[target])
         else:
-          if root and re.search(r"\bcrate_root\b", match[1]):
-            self.bindings.add(self.roots[target])
+          if re.search(r"\bcrate_root\b", match[1]):
+            self.bindings.update(roots)
           self.bindings.update(
             relative(directory, p) for p in re.findall(r'"([^"]+)"', match[1])
           )
@@ -118,7 +128,7 @@ class Graph:
       target in self.inventory
       or target in self.units.values()
       or target.endswith(("_unittests", "_differential_tests"))
-      or self.kinds.get(target) == "test"
+      or self.kinds.get(target) in ("test", "rust_unit_test")
     )
 
   def impacted(self, repo, paths, configured=()):

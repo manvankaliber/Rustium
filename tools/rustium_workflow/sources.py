@@ -29,7 +29,7 @@ CPP_MACROS = re.compile(
 TEST = re.compile(
   r"^(?:\w+_)?(?:TEST(?:_F|_P|_WITH_PARAM)?|TYPED_TEST(?:_P)?)$"
 )
-CACHE_VERSION = "5"
+CACHE_VERSION = "7"
 
 
 @lru_cache(maxsize=2)
@@ -103,7 +103,10 @@ def analyze(path, data):
     "sha": sha(data),
     "symbols": [],
     "fields": [],
+    "field_owners": {},
     "modules": [],
+    "imports": [],
+    "includes": [],
     "bridges": [],
     "errors": [],
   }
@@ -120,6 +123,28 @@ def analyze(path, data):
   def visit(n, scope=(), bridge=None, test_mod=False):
     kind = n.type
     at = n.start_point.row + 1
+    if kind == "macro_invocation" and rust:
+      # include! splices source at the call site. CXX header includes and
+      # computed paths do not identify a literal Rust source file.
+      match = re.fullmatch(r'include!\s*\(\s*"([^"]+\.rs)"\s*,?\s*\)', text(n))
+      if match:
+        out["includes"].append([at, match[1]])
+      return
+    if kind == "use_declaration":
+      arg = field(n, "argument")
+      if not arg:
+        return
+      module = text(field(arg, "path"))
+      if arg.type == "scoped_use_list":
+        names = field(arg, "list").named_children
+      elif arg.type == "scoped_identifier":
+        names = [field(arg, "name")]
+      else:
+        return
+      for item in names:
+        if item and item.type == "identifier":
+          out["imports"].append([list(scope), module, text(item)])
+      return
     if kind in (
       "comment",
       "attribute_item",
@@ -127,7 +152,6 @@ def analyze(path, data):
       "macro_invocation",
       "preproc_def",
       "preproc_function_def",
-      "use_declaration",
     ):
       return
     if kind == "mod_item":
@@ -156,6 +180,8 @@ def analyze(path, data):
       d = field(n, "declarator")
       if d and d.type == "field_identifier":
         out["fields"].append(text(d))
+        if scope:
+          out["field_owners"][text(d)] = scope[-1]
       return
     elif kind == "foreign_mod_item" and bridge is not None:
       body = field(n, "body")
@@ -184,7 +210,12 @@ def analyze(path, data):
       body = field(n, "body")
       if not body:
         return
+      trait = ""
       if rust:
+        # Keep parity IDs stable. Duplicate checks also need the impl trait.
+        parent = n.parent.parent
+        if parent and parent.type == "impl_item":
+          trait = compact(text(field(parent, "trait")))
         attrs = attr(n)
         name = text(field(n, "name"))
         test = bool(re.search(r"#\s*\[\s*(?:\w+::)*test(?:\s*\]|\()", attrs))
@@ -229,6 +260,11 @@ def analyze(path, data):
           "edges": tags,
           "hash": sha(raw),
           "inside_bridge": bridge is not None,
+          "trait": trait,
+          "visible": rust and any(
+            c.type == "visibility_modifier" and compact(text(c)) != "pub(self)"
+            for c in n.named_children
+          ),
         }
       )
       return
@@ -343,15 +379,18 @@ class Scanner:
     return {p for p in names if p}
 
 
+def module_options(path, roots, name, explicit, scope):
+  directory = posixpath.dirname(path)
+  if explicit:
+    return [posixpath.normpath(posixpath.join(directory, *scope, explicit))]
+  base = directory if path in roots or path.endswith("/mod.rs") else path[:-3]
+  prefix = posixpath.join(base, *scope, name)
+  return [prefix + ".rs", prefix + "/mod.rs"]
+
+
 def module_paths(path, row, roots):
   directory = posixpath.dirname(path)
-  base = directory if path in roots or path.endswith("/mod.rs") else path[:-3]
+  for line, filename in row["includes"]:
+    yield line, [posixpath.normpath(posixpath.join(directory, filename))]
   for line, name, explicit, scope in row["modules"]:
-    if explicit:
-      yield (
-        line,
-        [posixpath.normpath(posixpath.join(directory, *scope, explicit))],
-      )
-    else:
-      prefix = posixpath.join(base, *scope, name)
-      yield line, [prefix + ".rs", prefix + "/mod.rs"]
+    yield line, module_options(path, roots, name, explicit, scope)

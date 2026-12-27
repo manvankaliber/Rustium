@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 
 from .core import CODE, safe
 from .gn import Graph
-from .sources import Scanner, module_paths
+from .sources import Scanner, module_options, module_paths
 
 
 def canonical(types, receiver=""):
@@ -15,6 +15,62 @@ def canonical(types, receiver=""):
     .replace("Self", receiver)
     for t in types
   ]
+
+
+def imported_module(path, row, decl, rust, roots):
+  """Resolve direct child imports, leaving ambiguous uses for review."""
+  names = {
+    mod.removeprefix("self::")
+    for scope, mod, name in row["imports"]
+    if scope == decl["scope"] and name == decl["name"]
+  }
+  if len(names) != 1:
+    return None
+  locations = [
+    p
+    for _, mod, explicit, scope in row["modules"]
+    if scope == decl["scope"] and mod in names
+    for p in module_options(path, roots, mod, explicit, scope)
+    if p in rust
+  ]
+  return locations[0] if len(locations) == 1 else None
+
+
+# A sentence ending in a comment must not become the receiver of the
+# next line's assignment. Mask comments and literals without moving lines.
+CPP_TRIVIA = re.compile(
+  r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'""", re.S
+)
+
+
+def stale_fields(scan, path, text, pattern, removed):
+  if not pattern.search(text):
+    return
+  code = CPP_TRIVIA.sub(lambda m: "\n" * m[0].count("\n") or " ", text)
+  headers = set(re.findall(r'(?m)^\s*#\s*include\s+"(net/[^"]+\.h)"', text))
+  directory = path.rpartition("/")[0]
+  nearby = {p for p in headers if p.rpartition("/")[0] == directory}
+  other_fields = None
+  for match in pattern.finditer(code):
+    field = match[1]
+    for header, owner in removed[field]:
+      if header not in headers:
+        if directory != header.rpartition("/")[0]:
+          continue
+        # A directory match alone is weak evidence when a directly
+        # included type still declares this field. Retain the finding
+        # whenever the old header or its owner is referenced explicitly.
+        if owner and not re.search(r"\b" + re.escape(owner) + r"\b", code):
+          if other_fields is None:
+            other_fields = {
+              name
+              for row in scan.current(sorted(nearby & scan.blobs.keys())).values()
+              for name in row["fields"]
+            }
+          if field in other_fields:
+            continue
+      yield code.count("\n", 0, match.start(1)) + 1, field, header
+      break
 
 
 def run(repo, args):
@@ -85,7 +141,7 @@ def run(repo, args):
       )
     if row["bridges"] and path not in graph.bindings:
       note(path, 1, "gn-cxx", "Bridge absent from literal cxx_bindings")
-  roots = set(graph.roots.values())
+  roots = graph.roots
   rustfiles = {p for p in repo.paths if p.endswith(".rs")}
   rust = (
     scan.current(sorted(rustfiles))
@@ -105,9 +161,10 @@ def run(repo, args):
           "bridge-body",
           "Implementation belongs outside the bridge module",
         )
-      implementations[
-        tuple(s.removeprefix("ffi::") for s in f["scope"]), f["name"]
-      ].append(f)
+      scope = tuple(s.removeprefix("ffi::") for s in f["scope"])
+      if f["trait"]:
+        scope += (f["trait"],)
+      implementations[scope, f["name"]].append(f)
     for decl in row["bridges"]:
       if not decl["rust"]:
         continue
@@ -118,10 +175,18 @@ def run(repo, args):
         if (tuple(decl["scope"] + [name]), decl["name"]) in implementations:
           receiver = name
       exports[receiver + "::" + decl["export"]].append((path, decl))
-      if path not in names:
-        continue
       scope = tuple(decl["scope"]) + ((receiver,) if receiver else ())
       candidates = implementations[scope, decl["name"]]
+      source = None
+      if not candidates and not receiver:
+        source = imported_module(path, row, decl, rust, roots)
+      if path not in names and source not in names:
+        continue
+      if source:
+        candidates = [
+          f for f in rust[source]["symbols"]
+          if not f["scope"] and f["visible"] and f["name"] == decl["name"]
+        ]
       if not candidates:
         body = repo.data(repo.root / path).decode("utf-8", "replace")
         if re.search(
@@ -208,7 +273,8 @@ def run(repo, args):
       for name in set(row["fields"]) - set(
         current.get(p, {}).get("fields", [])
       ):
-        removed.setdefault(name, []).append(p)
+        owner = row["field_owners"].get(name)
+        removed.setdefault(name, []).append((p, owner))
   if removed:
     pattern = re.compile(
       r"(?:\.|->)\s*(" + "|".join(map(re.escape, removed)) + r")\b"
@@ -222,20 +288,14 @@ def run(repo, args):
       if not src.is_file():
         continue
       text = repo.data(src).decode("utf-8", "replace")
-      for m in pattern.finditer(text):
-        plausible = [
-          h
-          for h in removed[m[1]]
-          if h in text or p.rpartition("/")[0] == h.rpartition("/")[0]
-        ]
-        if plausible:
-          note(
-            p,
-            text.count("\n", 0, m.start()) + 1,
-            "stale-field",
-            f"Check {m[1]} removed from {plausible[0]}",
-            "review",
-          )
+      for line, name, header in stale_fields(scan, p, text, pattern, removed):
+        note(
+          p,
+          line,
+          "stale-field",
+          f"Check {name} removed from {header}",
+          "review",
+        )
   for p in sorted(graph.by_file):
     if (
       p.startswith("net/")
