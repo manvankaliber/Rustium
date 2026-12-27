@@ -1,133 +1,133 @@
 {
   "counting_rules_version": 1,
-  "lines_of_code": 9231048,
-  "lines_without_comment_only_lines": 7630582,
-  "comment_lines": 1763128,
-  "actual_loc": 7630582,
-  "source_bytes": 410659647,
+  "lines_of_code": 9231149,
+  "lines_without_comment_only_lines": 7630672,
+  "comment_lines": 1763139,
+  "actual_loc": 7630672,
+  "source_bytes": 410664044,
   "google_mentions": 10854,
   "files": 62046,
   "languages": [
     {
       "name": "C++",
       "lines": 4931306,
-      "share": 0.646255554294548
+      "share": 0.6462479320301017
     },
     {
       "name": "C/C++",
       "lines": 1651120,
-      "share": 0.21638192211288731
+      "share": 0.21637936999519833
     },
     {
       "name": "TypeScript",
       "lines": 299054,
-      "share": 0.03919150596900734
+      "share": 0.0391910437245894
     },
     {
       "name": "Python",
-      "lines": 288023,
-      "share": 0.03774587574053984
+      "lines": 288113,
+      "share": 0.03775722505173856
     },
     {
       "name": "Objective-C++",
       "lines": 128875,
-      "share": 0.01688927528725856
+      "share": 0.016889076086614652
     },
     {
       "name": "HTML",
       "lines": 74266,
-      "share": 0.009732678319949907
+      "share": 0.009732563527825597
     },
     {
       "name": "CSS",
       "lines": 69076,
-      "share": 0.009052520502367972
+      "share": 0.009052413732368526
     },
     {
       "name": "JavaScript",
       "lines": 50147,
-      "share": 0.0065718447164318525
+      "share": 0.006571767204775674
     },
     {
       "name": "Mojo IDL",
       "lines": 38997,
-      "share": 0.005110619347252936
+      "share": 0.00511055907002686
     },
     {
       "name": "Rust",
       "lines": 35721,
-      "share": 0.004681294297079829
+      "share": 0.004681239083530258
     },
     {
       "name": "Protocol Buffers",
       "lines": 32151,
-      "share": 0.004213440075737342
+      "share": 0.004213390380296781
     },
     {
       "name": "Web IDL",
       "lines": 8172,
-      "share": 0.0010709536965856602
+      "share": 0.0010709410652167987
     },
     {
       "name": "SQL",
       "lines": 7066,
-      "share": 0.0009260106240913209
+      "share": 0.0009259997022542706
     },
     {
       "name": "Java",
       "lines": 5332,
-      "share": 0.0006987671451535414
+      "share": 0.0006987589035408677
     },
     {
       "name": "Shell",
       "lines": 5301,
-      "share": 0.0006947045454724161
+      "share": 0.0006946963517760952
     },
     {
       "name": "IDL",
       "lines": 1823,
-      "share": 0.00023890707157068754
+      "share": 0.00023890425378000785
     },
     {
       "name": "SVG",
       "lines": 1415,
-      "share": 0.00018543801770297467
+      "share": 0.00018543583055332478
     },
     {
       "name": "C",
       "lines": 966,
-      "share": 0.00012659584812796718
+      "share": 0.00012659435499258782
     },
     {
       "name": "Objective-C",
       "lines": 910,
-      "share": 0.00011925695838141835
+      "share": 0.0001192555518046117
     },
     {
       "name": "Batch",
       "lines": 321,
-      "share": 4.206756444003878e-05
+      "share": 4.206706827393446e-05
     },
     {
       "name": "FlatBuffers",
       "lines": 286,
-      "share": 3.748075834844577e-05
+      "share": 3.7480316281449395e-05
     },
     {
       "name": "Svelte",
       "lines": 240,
-      "share": 3.145238462806638e-05
+      "share": 3.1452013662754735e-05
     },
     {
       "name": "Ruby",
       "lines": 14,
-      "share": 1.8347224366372054e-06
+      "share": 1.8347007969940263e-06
     }
   ],
   "obsolete_functions": 3440,
-  "source_gb": 0.410659647,
-  "commit": "0b55a0e356c2917d9cdb273da98b218b5bdb62d6",
-  "updated": "2026-12-27T13:41:42.114454+00:00",
+  "source_gb": 0.410664044,
+  "commit": "cfa8d1b2c172b5e19dbfb2a5b44f421a16187acd",
+  "updated": "2026-12-27T13:54:19.160048+00:00",
   "configuration_files": 14363,
   "root_folder_count": 41,
   "root_folders": [
@@ -277,245 +277,245 @@
   ],
   "categories": {
     "maintained": {
-      "lines_of_code": 9231048,
-      "lines_without_comment_only_lines": 7630582,
-      "comment_lines": 1763128,
-      "actual_loc": 7630582,
-      "source_bytes": 410659647,
+      "lines_of_code": 9231149,
+      "lines_without_comment_only_lines": 7630672,
+      "comment_lines": 1763139,
+      "actual_loc": 7630672,
+      "source_bytes": 410664044,
       "google_mentions": 10854,
       "files": 62046,
       "languages": [
         {
           "name": "C++",
           "lines": 4931306,
-          "share": 0.646255554294548
+          "share": 0.6462479320301017
         },
         {
           "name": "C/C++",
           "lines": 1651120,
-          "share": 0.21638192211288731
+          "share": 0.21637936999519833
         },
         {
           "name": "TypeScript",
           "lines": 299054,
-          "share": 0.03919150596900734
+          "share": 0.0391910437245894
         },
         {
           "name": "Python",
-          "lines": 288023,
-          "share": 0.03774587574053984
+          "lines": 288113,
+          "share": 0.03775722505173856
         },
         {
           "name": "Objective-C++",
           "lines": 128875,
-          "share": 0.01688927528725856
+          "share": 0.016889076086614652
         },
         {
           "name": "HTML",
           "lines": 74266,
-          "share": 0.009732678319949907
+          "share": 0.009732563527825597
         },
         {
           "name": "CSS",
           "lines": 69076,
-          "share": 0.009052520502367972
+          "share": 0.009052413732368526
         },
         {
           "name": "JavaScript",
           "lines": 50147,
-          "share": 0.0065718447164318525
+          "share": 0.006571767204775674
         },
         {
           "name": "Mojo IDL",
           "lines": 38997,
-          "share": 0.005110619347252936
+          "share": 0.00511055907002686
         },
         {
           "name": "Rust",
           "lines": 35721,
-          "share": 0.004681294297079829
+          "share": 0.004681239083530258
         },
         {
           "name": "Protocol Buffers",
           "lines": 32151,
-          "share": 0.004213440075737342
+          "share": 0.004213390380296781
         },
         {
           "name": "Web IDL",
           "lines": 8172,
-          "share": 0.0010709536965856602
+          "share": 0.0010709410652167987
         },
         {
           "name": "SQL",
           "lines": 7066,
-          "share": 0.0009260106240913209
+          "share": 0.0009259997022542706
         },
         {
           "name": "Java",
           "lines": 5332,
-          "share": 0.0006987671451535414
+          "share": 0.0006987589035408677
         },
         {
           "name": "Shell",
           "lines": 5301,
-          "share": 0.0006947045454724161
+          "share": 0.0006946963517760952
         },
         {
           "name": "IDL",
           "lines": 1823,
-          "share": 0.00023890707157068754
+          "share": 0.00023890425378000785
         },
         {
           "name": "SVG",
           "lines": 1415,
-          "share": 0.00018543801770297467
+          "share": 0.00018543583055332478
         },
         {
           "name": "C",
           "lines": 966,
-          "share": 0.00012659584812796718
+          "share": 0.00012659435499258782
         },
         {
           "name": "Objective-C",
           "lines": 910,
-          "share": 0.00011925695838141835
+          "share": 0.0001192555518046117
         },
         {
           "name": "Batch",
           "lines": 321,
-          "share": 4.206756444003878e-05
+          "share": 4.206706827393446e-05
         },
         {
           "name": "FlatBuffers",
           "lines": 286,
-          "share": 3.748075834844577e-05
+          "share": 3.7480316281449395e-05
         },
         {
           "name": "Svelte",
           "lines": 240,
-          "share": 3.145238462806638e-05
+          "share": 3.1452013662754735e-05
         },
         {
           "name": "Ruby",
           "lines": 14,
-          "share": 1.8347224366372054e-06
+          "share": 1.8347007969940263e-06
         }
       ],
       "obsolete_functions": 3440,
-      "source_gb": 0.410659647
+      "source_gb": 0.410664044
     },
     "tests": {
-      "lines_of_code": 7104230,
-      "lines_without_comment_only_lines": 6326908,
+      "lines_of_code": 7104328,
+      "lines_without_comment_only_lines": 6327006,
       "comment_lines": 950647,
-      "actual_loc": 6326908,
-      "source_bytes": 330432057,
+      "actual_loc": 6327006,
+      "source_bytes": 330435842,
       "google_mentions": 25002,
       "files": 20448,
       "languages": [
         {
           "name": "C++",
           "lines": 5837878,
-          "share": 0.9227063203700765
+          "share": 0.9226920284254512
         },
         {
           "name": "Python",
-          "lines": 212357,
-          "share": 0.033564104298655834
+          "lines": 212455,
+          "share": 0.033579073577613174
         },
         {
           "name": "C/C++",
           "lines": 137772,
-          "share": 0.02177556556852099
+          "share": 0.02177522828333022
         },
         {
           "name": "Objective-C++",
           "lines": 70800,
-          "share": 0.011190300222478342
+          "share": 0.011190126894142349
         },
         {
           "name": "Swift",
           "lines": 18439,
-          "share": 0.0029143777655689005
+          "share": 0.0029143326243091915
         },
         {
           "name": "Rust",
           "lines": 16159,
-          "share": 0.0025540121651840045
+          "share": 0.002553972605684268
         },
         {
           "name": "IDL",
           "lines": 9781,
-          "share": 0.0015459368146336252
+          "share": 0.0015459128693729705
         },
         {
           "name": "Web IDL",
           "lines": 9414,
-          "share": 0.001487930597378688
+          "share": 0.0014879075505855376
         },
         {
           "name": "JavaScript",
           "lines": 3981,
-          "share": 0.0006292173048825745
+          "share": 0.0006292075588358855
         },
         {
           "name": "TypeScript",
           "lines": 2979,
-          "share": 0.00047084610681868614
+          "share": 0.0004708388138086166
         },
         {
           "name": "Protocol Buffers",
           "lines": 2833,
-          "share": 0.0004477700639870218
+          "share": 0.00044776312840544166
         },
         {
           "name": "HTML",
           "lines": 2274,
-          "share": 0.00035941726985756707
+          "share": 0.00035941170278643643
         },
         {
           "name": "Mojo IDL",
           "lines": 677,
-          "share": 0.00010700329450025194
+          "share": 0.00010700163710924251
         },
         {
           "name": "Java",
           "lines": 507,
-          "share": 8.013392955927287e-05
+          "share": 8.013268835212106e-05
         },
         {
           "name": "Shell",
           "lines": 392,
-          "share": 6.195759445213997e-05
+          "share": 6.195663478112712e-05
         },
         {
           "name": "CSS",
           "lines": 265,
-          "share": 4.1884598290349725e-05
+          "share": 4.1883949533159916e-05
         },
         {
           "name": "Perl",
           "lines": 161,
-          "share": 2.544686914998606e-05
+          "share": 2.5446474999391498e-05
         },
         {
           "name": "Objective-C",
           "lines": 99,
-          "share": 1.5647453700923105e-05
+          "share": 1.5647211335029556e-05
         },
         {
           "name": "C",
           "lines": 82,
-          "share": 1.2960517206825199e-05
+          "share": 1.296031645931741e-05
         },
         {
           "name": "Batch",
           "lines": 58,
-          "share": 9.167195097510506e-06
+          "share": 9.16705310537085e-06
         }
       ],
       "obsolete_functions": 1117,
-      "source_gb": 0.330432057
+      "source_gb": 0.330435842
     },
     "vendored": {
       "lines_of_code": 16450405,
@@ -688,9 +688,9 @@
   "scan": {
     "tracked_files": 401711,
     "selected_files": 246722,
-    "cached_paths": 246719,
-    "read_blobs": 3,
-    "elapsed_seconds": 10.118
+    "cached_paths": 246718,
+    "read_blobs": 4,
+    "elapsed_seconds": 11.7
   },
   "definitions": {
     "scope": "Committed snapshot only; local edits and untracked files are not counted. Maintained production source is the headline; tests and vendored source are separate.",
