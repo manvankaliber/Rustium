@@ -8,9 +8,8 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <variant>
+#include <vector>
 
-#include "base/containers/queue.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/time/time.h"
@@ -25,11 +24,15 @@
 #include "net/proxy_resolution/proxy_resolver.h"
 #include "net/proxy_resolution/resolve_host_request.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
-#include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 #include "url/gurl.h"
 #include "url/scheme_host_port.h"
 
 namespace net {
+
+namespace proxy_override {
+struct Request;
+}
 
 class ProxyInfo;
 class ConfiguredProxyResolutionService;
@@ -60,10 +63,7 @@ class ConfiguredProxyResolutionRequest final : public ProxyResolutionRequest {
   // Starts the resolve proxy request.
   int Start();
 
-  bool is_started() const {
-    // Note that !! casts to bool. (VS gives a warning otherwise).
-    return !!resolve_job_.get() || !applicable_override_rules_.empty();
-  }
+  bool is_started() const;
 
   // Resumes a pending proxy resolution request once the service becomes ready
   // (e.g. after PAC initialization or dynamic route updates).
@@ -84,14 +84,14 @@ class ConfiguredProxyResolutionRequest final : public ProxyResolutionRequest {
 
   // Cancels an in-flight per-request PAC evaluation (`GetProxyForURL` /
   // `resolve_job_`), if any, while marking `ProxyOverrideRules` (POR) as
-  // already evaluated (`override_rules_evaluated_ = true`) and leaving any
+  // already evaluated and leaving any
   // in-flight POR DNS probes untouched. Returns true if an active
   // `resolve_job_` was cancelled.
   bool CancelResolveJob();
 
   // Resets cached `ProxyOverrideRules` (POR) evaluation state when the
   // underlying ProxyConfig is reset while the request is paused.
-  void ResetOverrideRulesEvaluated() { override_rules_evaluated_ = false; }
+  void ResetOverrideRulesEvaluated();
 
   // Returns true if the request has been completed.
   bool was_completed() const { return user_callback_.is_null(); }
@@ -110,7 +110,7 @@ class ConfiguredProxyResolutionRequest final : public ProxyResolutionRequest {
   int FinalizeRequestResult(int result_code);
 
   // Called to notify that an asynchronous DNS resolution request was completed
-  // for `host` with `result`. This will add an entry in the `dns_results_` map.
+  // for the given host. Repeated notifications keep the first answer.
   void OnDnsHostResolved(const url::SchemeHostPort& host,
                          const ResolveHostResult& result);
 
@@ -163,23 +163,14 @@ class ConfiguredProxyResolutionRequest final : public ProxyResolutionRequest {
   // because the time in |results_| will be cleared.
   base::TimeTicks creation_time_;
 
-  // Queue of `ProxyOverrideRules` (POR) matching `url_` whose DNS conditions
-  // are still being evaluated.
-  base::queue<ProxyConfig::ProxyOverrideRule> applicable_override_rules_;
-  // True once `ProxyOverrideRules` (POR, including any POR DNS probes) have
-  // finished evaluating for this request without matching, so resuming after a
-  // dynamic routing update can skip re-evaluating POR.
-  bool override_rules_evaluated_ = false;
+  // Rust owns the ordered conditions, DNS answers and resume state. Keep
+  // copies of the native payloads for NetLog and ProxyInfo across async IO.
+  rust::Box<proxy_override::Request> overrides_;
+  std::vector<ProxyConfig::ProxyOverrideRule> rule_payloads_;
   // Currently open NetLog wait event (`WAITING_FOR_INIT_PAC` or
   // `WAITING_FOR_DYNAMIC_PROXY_CONFIGS`), if the request is paused waiting for
   // service readiness.
   std::optional<NetLogEventType> current_wait_event_;
-
-  // Map containing DNS resolution results, issued for proxy override rules'
-  // conditions. The key is the host that is being resolved. The value is result
-  // struct. Map entries will either be added synchronously (if the DNS entry
-  // was cached) or via a call to `OnDnsHostResolved`.
-  absl::flat_hash_map<url::SchemeHostPort, ResolveHostResult> dns_results_;
 
   base::WeakPtrFactory<ConfiguredProxyResolutionRequest> weak_factory_{this};
 };

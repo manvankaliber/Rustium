@@ -19,8 +19,13 @@
 #include "net/dns/host_resolver.h"
 #include "net/dns/mdns_client.h"
 #include "net/dns/public/dns_query_type.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace dns_mdns_io {
+struct Batch;
+}
 
 class HostResolverInternalResult;
 class RecordParsed;
@@ -59,7 +64,6 @@ class HostResolverMdnsTask {
  private:
   class Transaction;
 
-  void CheckCompletion(bool post_needed);
   void Complete(bool post_needed);
 
   const raw_ptr<MDnsClient> mdns_client_;
@@ -68,6 +72,7 @@ class HostResolverMdnsTask {
 
   const RequestPriority priority_;
 
+  rust::Box<dns_mdns_io::Batch> batch_;
   std::vector<Transaction> transactions_;
 
   base::OnceClosure completion_closure_;

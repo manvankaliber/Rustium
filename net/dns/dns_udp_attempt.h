@@ -26,8 +26,13 @@
 #include "net/log/net_log_with_source.h"
 #include "net/socket/datagram_client_socket.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace dns_udp_flow {
+struct Flow;
+}
 
 // An implementation of DnsAttempt over a UDP transport.
 class DnsUDPAttempt : public DnsAttempt {
@@ -51,27 +56,11 @@ class DnsUDPAttempt : public DnsAttempt {
   bool IsPending() const override;
 
  private:
-  enum State {
-    STATE_CONNECT_COMPLETE,
-    STATE_SEND_QUERY,
-    STATE_SEND_QUERY_COMPLETE,
-    STATE_READ_RESPONSE,
-    STATE_READ_RESPONSE_COMPLETE,
-    STATE_NONE,
-  };
-
   int DoLoop(int result);
-
-  int DoConnectComplete(int rv);
-  int DoSendQuery(int rv);
-  int DoSendQueryComplete(int rv);
-  int DoReadResponse();
-  int DoReadResponseComplete(int rv);
+  int ParseResponse(int result);
   void OnIOComplete(int rv);
 
-  State next_state_ = STATE_NONE;
-  base::TimeTicks start_time_;
-
+  rust::Box<dns_udp_flow::Flow> flow_;
   std::unique_ptr<DatagramClientSocket> socket_;
   IPEndPoint server_;
   std::unique_ptr<DnsQuery> query_;
@@ -81,7 +70,6 @@ class DnsUDPAttempt : public DnsAttempt {
   const raw_ptr<DnsUdpTracker> udp_tracker_;
 
   std::unique_ptr<DnsResponse> response_;
-  int read_size_ = 0;
 
   CompletionOnceCallback callback_;
 };

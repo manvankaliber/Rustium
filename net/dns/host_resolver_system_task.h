@@ -27,8 +27,13 @@
 #include "net/dns/host_resolver_proc.h"
 #include "net/dns/public/dns_query_type.h"
 #include "net/log/net_log_with_source.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace dns_lookup_state {
+struct SystemLookup;
+}
 
 class HostResolverCache;
 
@@ -220,7 +225,6 @@ class NET_EXPORT HostResolverSystemTask {
   // Keeps track of the number of attempts we have made so far to resolve the
   // host. Whenever we start an attempt to resolve the host, we increase this
   // number.
-  uint32_t attempt_number_ = 0;
 
   NetLogWithSource net_log_;
 
@@ -231,6 +235,7 @@ class NET_EXPORT HostResolverSystemTask {
 
   // The priority of the task.
   const RequestPriority priority_;
+  rust::Box<dns_lookup_state::SystemLookup> lookup_;
 
   SEQUENCE_CHECKER(sequence_checker_);
 

@@ -22,8 +22,13 @@
 #include "net/quic/quic_session_pool_job.h"
 #include "net/spdy/multiplexed_session_creation_initiator.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_versions.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace quic_pool_state {
+struct Job;
+}
 
 // A DirectJob is a QuicSessionPool::Job that handles direct connections to the
 // destination.
@@ -61,6 +66,7 @@ class QuicSessionPool::DirectJob : public QuicSessionPool::Job {
   std::vector<IPEndPoint> GetResolvedIpEndpoints() const override;
 
  private:
+  rust::Box<quic_pool_state::Job> job_state_;
   int DoLoop(int rv);
   int DoResolveHost();
   int DoResolveHostComplete(int rv);
@@ -83,7 +89,6 @@ class QuicSessionPool::DirectJob : public QuicSessionPool::Job {
   bool IsSvcbOptional(
       base::span<const HostResolverEndpointResult> results) const;
 
-  IoState io_state_ = STATE_RESOLVE_HOST;
   // TODO(bashi): Rename to `alt_svc_quic_version_` or `known_quic_version_`?
   const quic::ParsedQuicVersion quic_version_;
   const raw_ptr<HostResolver> host_resolver_;

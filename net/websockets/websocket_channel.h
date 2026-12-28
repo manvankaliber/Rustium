@@ -16,7 +16,6 @@
 #include "base/containers/queue.h"
 #include "base/containers/span.h"
 #include "base/functional/callback.h"
-#include "base/i18n/streaming_utf8_validator.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/time/time.h"
@@ -201,6 +200,9 @@ class NET_EXPORT WebSocketChannel {
                   // has been closed; or the connection is failed.
   };
 
+  struct Impl;
+  State state() const;
+
   // Returns the name of the given state for NetLog reporting.
   [[nodiscard]] static const char* StateToString(State state);
 
@@ -366,6 +368,10 @@ class NET_EXPORT WebSocketChannel {
   // Called if the closing handshake times out. Closes the connection and
   // informs the |event_interface_| if appropriate.
   void CloseTimeout();
+  void DropAfterClose(bool clean_transport);
+
+  // Rust-owned protocol state, borrowed only between external callbacks.
+  std::unique_ptr<Impl> impl_;
 
   // The URL of the remote server.
   GURL socket_url_;
@@ -413,18 +419,6 @@ class NET_EXPORT WebSocketChannel {
   uint16_t received_close_code_ = 0;
   std::string received_close_reason_;
 
-  // The current state of the channel. Mainly used for sanity checking, but also
-  // used to track the close state.
-  State state_ = FRESHLY_CONSTRUCTED;
-
-  // UTF-8 validator for outgoing Text messages.
-  base::StreamingUtf8Validator outgoing_utf8_validator_;
-  bool sending_text_message_ = false;
-
-  // UTF-8 validator for incoming Text messages.
-  base::StreamingUtf8Validator incoming_utf8_validator_;
-  bool receiving_text_message_ = false;
-
   // Timestamp when this channel was created (for NetLog tracking).
   // This is captured at WebSocketChannel construction time, which occurs after
   // any throttling delay (see WebSocket::AddChannel()). Thus, it represents
@@ -437,13 +431,6 @@ class NET_EXPORT WebSocketChannel {
   // during state transitions. Synthetic WEBSOCKET_ALIVE events are also
   // replayed for pre-existing connections when NetLog capture starts.
   NetLogWithSource net_log_;
-
-  // True if we are in the middle of receiving a message.
-  bool expecting_to_handle_continuation_ = false;
-
-  // True if we have already sent the type (Text or Binary) of the current
-  // message to the renderer. This can be false if the message is empty so far.
-  bool initial_frame_forwarded_ = false;
 
   // True if we're waiting for OnReadDone() callback.
   bool is_reading_ = false;

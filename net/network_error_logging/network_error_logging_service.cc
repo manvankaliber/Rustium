@@ -31,6 +31,7 @@
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "net/base/url_util.h"
 #include "net/log/net_log.h"
+#include "net/network_error_logging/nel_report.rs.h"
 #include "net/reporting/reporting_service.h"
 #include "net/reporting/reporting_target_type.h"
 #include "url/gurl.h"
@@ -49,112 +50,6 @@ const char kIncludeSubdomainsKey[] = "include_subdomains";
 const char kSuccessFractionKey[] = "success_fraction";
 const char kFailureFractionKey[] = "failure_fraction";
 
-const char kApplicationPhase[] = "application";
-const char kConnectionPhase[] = "connection";
-const char kDnsPhase[] = "dns";
-
-const char kDnsAddressChangedType[] = "dns.address_changed";
-const char kHttpErrorType[] = "http.error";
-
-const struct {
-  Error error;
-  const char* phase = nullptr;
-  const char* type = nullptr;
-} kErrorTypes[] = {
-    {OK, kApplicationPhase, "ok"},
-
-    // dns.unreachable?
-    {ERR_NAME_NOT_RESOLVED, kDnsPhase, "dns.name_not_resolved"},
-    {ERR_NAME_RESOLUTION_FAILED, kDnsPhase, "dns.failed"},
-    {ERR_DNS_TIMED_OUT, kDnsPhase, "dns.timed_out"},
-    {ERR_DNS_MALFORMED_RESPONSE, kDnsPhase, "dns.protocol"},
-    // The following were all historically mapped to "dns.server".
-    {ERR_DNS_FORMAT_ERROR, kDnsPhase, "dns.server"},
-    {ERR_DNS_SERVER_FAILURE, kDnsPhase, "dns.server"},
-    {ERR_DNS_NOT_IMPLEMENTED, kDnsPhase, "dns.server"},
-    {ERR_DNS_REFUSED, kDnsPhase, "dns.server"},
-    {ERR_DNS_OTHER_FAILURE, kDnsPhase, "dns.server"},
-
-    {ERR_TIMED_OUT, kConnectionPhase, "tcp.timed_out"},
-    {ERR_CONNECTION_TIMED_OUT, kConnectionPhase, "tcp.timed_out"},
-    {ERR_CONNECTION_CLOSED, kConnectionPhase, "tcp.closed"},
-    {ERR_CONNECTION_RESET, kConnectionPhase, "tcp.reset"},
-    {ERR_CONNECTION_REFUSED, kConnectionPhase, "tcp.refused"},
-    {ERR_CONNECTION_ABORTED, kConnectionPhase, "tcp.aborted"},
-    {ERR_ADDRESS_INVALID, kConnectionPhase, "tcp.address_invalid"},
-    {ERR_ADDRESS_UNREACHABLE, kConnectionPhase, "tcp.address_unreachable"},
-    {ERR_CONNECTION_FAILED, kConnectionPhase, "tcp.failed"},
-
-    {ERR_SSL_VERSION_OR_CIPHER_MISMATCH, kConnectionPhase,
-     "tls.version_or_cipher_mismatch"},
-    {ERR_BAD_SSL_CLIENT_AUTH_CERT, kConnectionPhase,
-     "tls.bad_client_auth_cert"},
-    {ERR_CERT_INVALID, kConnectionPhase, "tls.cert.invalid"},
-    {ERR_CERT_COMMON_NAME_INVALID, kConnectionPhase, "tls.cert.name_invalid"},
-    {ERR_CERT_DATE_INVALID, kConnectionPhase, "tls.cert.date_invalid"},
-    {ERR_CERT_AUTHORITY_INVALID, kConnectionPhase,
-     "tls.cert.authority_invalid"},
-    {ERR_CERT_REVOKED, kConnectionPhase, "tls.cert.revoked"},
-    {ERR_SSL_PINNED_KEY_NOT_IN_CERT_CHAIN, kConnectionPhase,
-     "tls.cert.pinned_key_not_in_cert_chain"},
-    {ERR_SSL_PROTOCOL_ERROR, kConnectionPhase, "tls.protocol.error"},
-    {ERR_INSECURE_RESPONSE, kConnectionPhase, "tls.failed"},
-    {ERR_SSL_UNRECOGNIZED_NAME_ALERT, kConnectionPhase,
-     "tls.unrecognized_name_alert"},
-    // tls.failed?
-
-    {ERR_HTTP2_PING_FAILED, kApplicationPhase, "h2.ping_failed"},
-    {ERR_HTTP2_PROTOCOL_ERROR, kConnectionPhase, "h2.protocol.error"},
-
-    {ERR_QUIC_PROTOCOL_ERROR, kConnectionPhase, "h3.protocol.error"},
-
-    // http.protocol.error?
-    {ERR_TOO_MANY_REDIRECTS, kApplicationPhase, "http.response.redirect_loop"},
-    {ERR_INVALID_RESPONSE, kApplicationPhase, "http.response.invalid"},
-    {ERR_INVALID_HTTP_RESPONSE, kApplicationPhase, "http.response.invalid"},
-    {ERR_EMPTY_RESPONSE, kApplicationPhase, "http.response.invalid.empty"},
-    {ERR_CONTENT_LENGTH_MISMATCH, kApplicationPhase,
-     "http.response.invalid.content_length_mismatch"},
-    {ERR_INCOMPLETE_CHUNKED_ENCODING, kApplicationPhase,
-     "http.response.invalid.incomplete_chunked_encoding"},
-    {ERR_INVALID_CHUNKED_ENCODING, kApplicationPhase,
-     "http.response.invalid.invalid_chunked_encoding"},
-    {ERR_REQUEST_RANGE_NOT_SATISFIABLE, kApplicationPhase,
-     "http.request.range_not_satisfiable"},
-    {ERR_RESPONSE_HEADERS_TRUNCATED, kApplicationPhase,
-     "http.response.headers.truncated"},
-    {ERR_RESPONSE_HEADERS_MULTIPLE_CONTENT_DISPOSITION, kApplicationPhase,
-     "http.response.headers.multiple_content_disposition"},
-    {ERR_RESPONSE_HEADERS_MULTIPLE_CONTENT_LENGTH, kApplicationPhase,
-     "http.response.headers.multiple_content_length"},
-    // http.failed?
-
-    {ERR_ABORTED, kApplicationPhase, "abandoned"},
-    // unknown?
-
-    // TODO(juliatuttle): Surely there are more errors we want here.
-};
-
-void GetPhaseAndTypeFromNetError(Error error,
-                                 std::string* phase_out,
-                                 std::string* type_out) {
-  for (const auto& error_type : kErrorTypes) {
-    DCHECK(error_type.phase != nullptr);
-    DCHECK(error_type.type != nullptr);
-    if (error_type.error == error) {
-      *phase_out = error_type.phase;
-      *type_out = error_type.type;
-      return;
-    }
-  }
-  *phase_out = IsCertificateError(error) ? kConnectionPhase : kApplicationPhase;
-  *type_out = "unknown";
-}
-
-bool IsHttpError(const NetworkErrorLoggingService::RequestDetails& request) {
-  return request.status_code >= 400 && request.status_code < 600;
-}
-
 void RecordSignedExchangeRequestOutcome(
     NetworkErrorLoggingService::RequestOutcome outcome) {
   UMA_HISTOGRAM_ENUMERATION(
@@ -166,13 +61,15 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
  public:
   explicit NetworkErrorLoggingServiceImpl(PersistentNelStore* store)
       : store_(store) {
-    if (!PoliciesArePersisted())
+    if (!PoliciesArePersisted()) {
       initialized_ = true;
+    }
   }
 
   ~NetworkErrorLoggingServiceImpl() override {
-    if (PoliciesArePersisted() && initialized_)
+    if (PoliciesArePersisted() && initialized_) {
       store_->Flush();
+    }
   }
 
   // NetworkErrorLoggingService implementation:
@@ -183,8 +80,9 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
                 const std::string& value) override {
     // NEL is only available to secure origins, so don't permit insecure origins
     // to set policies.
-    if (!origin.GetURL().SchemeIsCryptographic())
+    if (!origin.GetURL().SchemeIsCryptographic()) {
       return;
+    }
 
     base::Time header_received_time = clock_->Now();
     // base::Unretained is safe because the callback gets stored in
@@ -200,11 +98,13 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
     // This method is only called on secure requests.
     DCHECK(details.uri.SchemeIsCryptographic());
 
-    if (!reporting_service_)
+    if (!reporting_service_) {
       return;
+    }
 
-    if (!respect_network_anonymization_key_)
+    if (!respect_network_anonymization_key_) {
       details.network_anonymization_key = NetworkAnonymizationKey();
+    }
 
     base::Time request_received_time = clock_->Now();
     // base::Unretained is safe because the callback gets stored in
@@ -226,8 +126,9 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
       return;
     }
 
-    if (!respect_network_anonymization_key_)
+    if (!respect_network_anonymization_key_) {
       details.network_anonymization_key = NetworkAnonymizationKey();
+    }
 
     base::Time request_received_time = clock_->Now();
     // base::Unretained is safe because the callback gets stored in
@@ -358,8 +259,9 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
   bool PoliciesArePersisted() const { return store_ != nullptr; }
 
   void DoOrBacklogTask(base::OnceClosure task) {
-    if (shut_down_)
+    if (shut_down_) {
       return;
+    }
 
     FetchAllPoliciesFromStoreIfNecessary();
 
@@ -381,8 +283,9 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
   void ExecuteBacklog() {
     DCHECK(initialized_);
 
-    if (shut_down_)
+    if (shut_down_) {
       return;
+    }
 
     for (base::OnceClosure& task : task_backlog_) {
       std::move(task).Run();
@@ -402,8 +305,9 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
     policy.received_ip_address = received_ip_address;
     policy.last_used = header_received_time;
 
-    if (!ParseHeader(value, clock_->Now(), &policy))
+    if (!ParseHeader(value, clock_->Now(), &policy)) {
       return;
+    }
 
     // Disallow eTLDs from setting include_subdomains policies.
     if (policy.include_subdomains) {
@@ -417,14 +321,16 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
 
     // If a policy for this NelPolicyKey already existed, remove the old policy.
     auto it = policies_.find(policy.key);
-    if (it != policies_.end())
+    if (it != policies_.end()) {
       RemovePolicy(it);
+    }
 
     // A policy's |expires| field is set to a null time if the max_age was 0.
     // Having a max_age of 0 means that the policy should be removed, so return
     // here instead of continuing on to inserting the policy.
-    if (policy.expires.is_null())
+    if (policy.expires.is_null()) {
       return;
+    }
 
     AddPolicy(std::move(policy));
 
@@ -441,75 +347,50 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
     DCHECK(reporting_service_);
     DCHECK(initialized_);
 
-    if (!respect_network_anonymization_key_)
+    if (!respect_network_anonymization_key_) {
       details.network_anonymization_key = NetworkAnonymizationKey();
+    }
 
     auto report_origin = url::Origin::Create(details.uri);
     const NelPolicy* policy =
         FindPolicyForReport(details.network_anonymization_key, report_origin);
-    if (!policy)
+    if (!policy) {
       return;
+    }
 
     MarkPolicyUsed(policy, request_received_time);
 
-    Error type = details.type;
-    // It is expected for Reporting uploads to terminate with ERR_ABORTED, since
-    // the ReportingUploader cancels them after receiving the response code and
-    // headers.
-    if (details.reporting_upload_depth > 0 && type == ERR_ABORTED) {
-      // TODO(juliatuttle): Modify ReportingUploader to drain successful uploads
-      // instead of aborting them, so NEL can properly report on aborted
-      // requests.
-      type = OK;
-    }
-
-    std::string phase_string;
-    std::string type_string;
-    GetPhaseAndTypeFromNetError(type, &phase_string, &type_string);
-
-    if (IsHttpError(details)) {
-      phase_string = kApplicationPhase;
-      type_string = kHttpErrorType;
-    }
-
-    // This check would go earlier, but the histogram bucket will be more
-    // meaningful if it only includes reports that otherwise could have been
-    // uploaded.
-    if (details.reporting_upload_depth > kMaxNestedReportDepth)
-      return;
-
-    // include_subdomains policies are only allowed to report on DNS resolution
-    // errors.
-    if (phase_string != kDnsPhase &&
-        IsMismatchingSubdomainReport(*policy, report_origin)) {
+    if (details.reporting_upload_depth > kMaxNestedReportDepth) {
       return;
     }
 
-    // If the server that handled the request is different than the server that
-    // delivered the NEL policy (as determined by their IP address), then we
-    // have to "downgrade" the NEL report, so that it only includes information
-    // about DNS resolution. This also applies if any other address contacted
-    // during the request differs from the policy's address, since the report
-    // would otherwise reflect the behaviour of those addresses too.
-    bool server_ip_changed =
+    // Any contacted address can affect the response, even if it wasn't
+    // selected as the final server.
+    const bool server_ip_changed =
         (details.server_ip.IsValid() &&
          details.server_ip != policy->received_ip_address) ||
         std::ranges::any_of(details.other_server_ips, [&](const auto& ip) {
           return ip != policy->received_ip_address;
         });
-    if (phase_string != kDnsPhase && server_ip_changed) {
-      phase_string = kDnsPhase;
-      type_string = kDnsAddressChangedType;
+    const auto plan = nel_report::plan_report(
+        details.type, details.status_code, details.reporting_upload_depth > 0,
+        IsMismatchingSubdomainReport(*policy, report_origin),
+        server_ip_changed);
+    if (plan.discard) {
+      return;
+    }
+    if (plan.clear_response) {
       details.elapsed_time = base::TimeDelta();
       details.status_code = 0;
     }
-
-    bool success = (type == OK) && !IsHttpError(details);
-    const std::optional<double> sampling_fraction =
-        SampleAndReturnFraction(*policy, success);
-    if (!sampling_fraction.has_value())
+    const auto sampling_fraction =
+        SampleAndReturnFraction(*policy, plan.success);
+    if (!sampling_fraction) {
       return;
+    }
 
+    const std::string_view phase_string(plan.phase);
+    const std::string_view type_string(plan.kind);
     DVLOG(1) << "Created NEL report (" << type_string
              << ", status=" << details.status_code
              << ", depth=" << details.reporting_upload_depth << ") for "
@@ -587,8 +468,9 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
         ++it;
       }
     }
-    if (PoliciesArePersisted())
+    if (PoliciesArePersisted()) {
       store_->Flush();
+    }
   }
 
   void DoRemoveAllBrowsingData() {
@@ -613,29 +495,34 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
     DCHECK(policy_out);
 
     // JSON is malformed (too large, syntax error, not a dictionary).
-    if (json_value.size() > kMaxJsonSize)
+    if (json_value.size() > kMaxJsonSize) {
       return false;
+    }
 
     std::optional<base::Value> value =
         base::JSONReader::Read(json_value, base::JSON_PARSE_RFC, kMaxJsonDepth);
-    if (!value)
+    if (!value) {
       return false;
+    }
 
     base::DictValue* dict = value->GetIfDict();
-    if (!dict)
+    if (!dict) {
       return false;
+    }
 
     // Max-Age property is missing or malformed.
     int max_age_sec = dict->FindInt(kMaxAgeKey).value_or(-1);
-    if (max_age_sec < 0)
+    if (max_age_sec < 0) {
       return false;
+    }
 
     // Report-To property is missing or malformed.
     std::string report_to;
     if (max_age_sec > 0) {
       std::string* maybe_report_to = dict->FindString(kReportToKey);
-      if (!maybe_report_to)
+      if (!maybe_report_to) {
         return false;
+      }
       report_to = *maybe_report_to;
     }
 
@@ -672,8 +559,9 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
 
     auto it =
         policies_.find(NelPolicyKey(network_anonymization_key, report_origin));
-    if (it != policies_.end() && clock_->Now() < it->second.expires)
+    if (it != policies_.end() && clock_->Now() < it->second.expires) {
       return &it->second;
+    }
 
     std::string domain = report_origin.host();
     const NelPolicy* wildcard_policy = nullptr;
@@ -692,14 +580,16 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
 
     auto it = wildcard_policies_.find(
         WildcardNelPolicyKey(network_anonymization_key, domain));
-    if (it == wildcard_policies_.end())
+    if (it == wildcard_policies_.end()) {
       return nullptr;
+    }
 
     DCHECK(!it->second.empty());
 
     for (const NelPolicy* policy : it->second) {
-      if (clock_->Now() < policy->expires)
+      if (clock_->Now() < policy->expires) {
         return policy;
+      }
     }
 
     return nullptr;
@@ -711,8 +601,9 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
     // If |initialized_| is false, then we are calling this from
     // OnPoliciesLoaded(), which means we don't want to add the given policy to
     // the store because we have just loaded it from there.
-    if (PoliciesArePersisted() && initialized_)
+    if (PoliciesArePersisted() && initialized_) {
       store_->AddNelPolicy(policy);
+    }
 
     auto iter_and_result = policies_.emplace(policy.key, std::move(policy));
     // TODO(crbug.com/40225752): Change this to a DCHECK when we're sure the bug
@@ -730,8 +621,9 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
     DCHECK(policy);
     DCHECK_EQ(policy, &policies_[origin_key]);
 
-    if (!policy->include_subdomains)
+    if (!policy->include_subdomains) {
       return;
+    }
 
     WildcardNelPolicyKey wildcard_key(origin_key);
     auto inserted = wildcard_policies_[wildcard_key].insert(policy);
@@ -745,8 +637,9 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
     NelPolicy* policy = &policy_it->second;
     MaybeRemoveWildcardPolicy(policy);
 
-    if (PoliciesArePersisted() && initialized_)
+    if (PoliciesArePersisted() && initialized_) {
       store_->DeleteNelPolicy(*policy);
+    }
 
     return policies_.erase(policy_it);
   }
@@ -754,8 +647,9 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
   void MaybeRemoveWildcardPolicy(const NelPolicy* policy) {
     DCHECK(policy);
 
-    if (!policy->include_subdomains)
+    if (!policy->include_subdomains) {
       return;
+    }
 
     const NelPolicyKey& origin_key = policy->key;
     DCHECK_EQ(policy, &policies_[origin_key]);
@@ -766,14 +660,16 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
 
     size_t erased = wildcard_it->second.erase(policy);
     DCHECK_EQ(1u, erased);
-    if (wildcard_it->second.empty())
+    if (wildcard_it->second.empty()) {
       wildcard_policies_.erase(wildcard_it);
+    }
   }
 
   void MarkPolicyUsed(const NelPolicy* policy, base::Time time_used) const {
     policy->last_used = time_used;
-    if (PoliciesArePersisted() && initialized_)
+    if (PoliciesArePersisted() && initialized_) {
       store_->UpdateNelPolicyAccessTime(*policy);
+    }
   }
 
   void RemoveAllExpiredPolicies() {
@@ -789,8 +685,9 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
   void EvictStalestPolicy() {
     PolicyMap::iterator stalest_it = policies_.begin();
     for (auto it = policies_.begin(); it != policies_.end(); ++it) {
-      if (it->second.last_used < stalest_it->second.last_used)
+      if (it->second.last_used < stalest_it->second.last_used) {
         stalest_it = it;
+      }
     }
 
     // This should only be called if we have hit the max policy limit, so there
@@ -800,8 +697,8 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
     RemovePolicy(stalest_it);
   }
 
-  static base::DictValue CreateReportBody(const std::string& phase,
-                                          const std::string& type,
+  static base::DictValue CreateReportBody(std::string_view phase,
+                                          std::string_view type,
                                           double sampling_fraction,
                                           const RequestDetails& details) {
     base::DictValue body;
@@ -866,19 +763,23 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
 
     // Sampling fractions are often either 0.0 or 1.0, so in those cases we
     // can avoid having to call RandDouble().
-    if (sampling_fraction <= 0.0)
+    if (sampling_fraction <= 0.0) {
       return std::nullopt;
-    if (sampling_fraction >= 1.0)
+    }
+    if (sampling_fraction >= 1.0) {
       return sampling_fraction;
+    }
 
-    if (base::RandDouble() >= sampling_fraction)
+    if (base::RandDouble() >= sampling_fraction) {
       return std::nullopt;
+    }
     return sampling_fraction;
   }
 
   void FetchAllPoliciesFromStoreIfNecessary() {
-    if (!PoliciesArePersisted() || started_loading_policies_)
+    if (!PoliciesArePersisted() || started_loading_policies_) {
       return;
+    }
 
     started_loading_policies_ = true;
     FetchAllPoliciesFromStore();

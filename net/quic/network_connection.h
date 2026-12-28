@@ -7,8 +7,13 @@
 
 #include "net/base/net_export.h"
 #include "net/base/network_change_notifier.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace quic_session_connectivity {
+struct NetworkDescription;
+}
 
 // This class stores information about the current network type and
 // provides a textual description of it.
@@ -24,9 +29,7 @@ class NET_EXPORT NetworkConnection
   ~NetworkConnection() override;
 
   // Returns the underlying connection type.
-  NetworkChangeNotifier::ConnectionType connection_type() {
-    return connection_type_;
-  }
+  NetworkChangeNotifier::ConnectionType connection_type();
 
   // Return a string equivalent of current connection type. Callers don't need
   // to make a copy of the returned C-string value. If the connection type is
@@ -50,8 +53,7 @@ class NET_EXPORT NetworkConnection
  private:
   // Cache the connection type to avoid calling the potentially expensive
   // NetworkChangeNotifier::GetConnectionType() function.
-  NetworkChangeNotifier::ConnectionType connection_type_ =
-      NetworkChangeNotifier::CONNECTION_UNKNOWN;
+  rust::Box<quic_session_connectivity::NetworkDescription> state_;
   // Cache the connection description string.
   const char* connection_description_ = nullptr;
 };

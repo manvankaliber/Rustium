@@ -18,8 +18,13 @@
 #include "net/spdy/multiplexed_session_creation_initiator.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_versions.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace quic_pool_state {
+struct Job;
+}
 
 // A ProxyJob is a QuicSessionPool::Job that handles connections to the
 // destination over a (QUIC) proxy.
@@ -50,6 +55,7 @@ class QuicSessionPool::ProxyJob : public QuicSessionPool::Job {
   std::vector<IPEndPoint> GetResolvedIpEndpoints() const override;
 
  private:
+  rust::Box<quic_pool_state::Job> job_state_;
   int DoLoop(int rv);
   int DoCreateProxySession();
   int DoCreateProxySessionComplete(int rv);
@@ -72,7 +78,6 @@ class QuicSessionPool::ProxyJob : public QuicSessionPool::Job {
   };
 
   CompletionRepeatingCallback io_callback_;
-  IoState io_state_ = STATE_CREATE_PROXY_SESSION;
 
   std::unique_ptr<QuicSessionRequest> proxy_session_request_;
   std::unique_ptr<QuicChromiumClientSession::Handle> proxy_session_;

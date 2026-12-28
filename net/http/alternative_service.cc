@@ -10,7 +10,7 @@
 #include "base/notreached.h"
 #include "base/strings/stringprintf.h"
 #include "net/base/port_util.h"
-#include "net/third_party/quiche/src/quiche/quic/core/http/spdy_utils.h"
+#include "net/http/alternative_service_policy.rs.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_versions.h"
 
 namespace net {
@@ -173,23 +173,35 @@ AlternativeServiceInfoVector ProcessAlternativeServices(
       continue;
     }
 
-    NextProto protocol =
-        NextProtoFromString(alternative_service_entry.protocol_id);
+    const auto& protocol_id = alternative_service_entry.protocol_id;
+    const auto policy = alternative_service_policy::classify_advertisement(
+        protocol_id, is_http2_enabled, is_quic_enabled);
+    NextProto protocol = NextProto::kProtoHTTP2;
     quic::ParsedQuicVersionVector advertised_versions;
-    if (protocol == NextProto::kProtoQUIC) {
-      continue;  // Ignore legacy QUIC alt-svc advertisements.
-    } else if (!IsAlternateProtocolValid(protocol)) {
-      quic::ParsedQuicVersion version =
-          quic::SpdyUtils::ExtractQuicVersionFromAltSvcEntry(
-              alternative_service_entry, supported_quic_versions);
-      if (version == quic::ParsedQuicVersion::Unsupported()) {
+    if (policy.resolve_quic_version) {
+      // Resolve ALPNs lazily in supported-version order. QUICHE owns the
+      // mapping from native versions to wire identifiers.
+      using Decision = alternative_service_policy::QuicAdvertisementDecision;
+      for (const auto& version : supported_quic_versions) {
+        if (version.AlpnDeferToRFCv1()) {
+          continue;
+        }
+        const auto decision = alternative_service_policy::select_quic_version(
+            protocol_id, quic::AlpnForVersion(version),
+            version != quic::ParsedQuicVersion::Unsupported(), policy.enabled);
+        if (decision == Decision::TryNextVersion) {
+          continue;
+        }
+        if (decision == Decision::Accept) {
+          advertised_versions.push_back(version);
+        }
+        break;
+      }
+      if (advertised_versions.empty()) {
         continue;
       }
       protocol = NextProto::kProtoQUIC;
-      advertised_versions = {version};
-    }
-    if (!IsAlternateProtocolValid(protocol) ||
-        !IsProtocolEnabled(protocol, is_http2_enabled, is_quic_enabled)) {
+    } else if (!policy.enabled) {
       continue;
     }
 

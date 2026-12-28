@@ -16,6 +16,7 @@
 #include "net/base/net_error_details.h"
 #include "net/base/net_errors.h"
 #include "net/log/net_log_event_type.h"
+#include "net/quic/quic_pool_state.rs.h"
 #include "net/quic/quic_session_pool_async_dns_job.h"
 
 namespace net {
@@ -24,14 +25,25 @@ QuicSessionPool::EndpointConnector::EndpointConnector(
     AsyncDnsJob* job,
     const char* name,
     bool created_by_slow_timer)
-    : job_(job), name_(name), created_by_slow_timer_(created_by_slow_timer) {}
+    : state_(quic_pool_state::new_connector()),
+      job_(job),
+      name_(name),
+      created_by_slow_timer_(created_by_slow_timer) {}
+
+bool QuicSessionPool::EndpointConnector::has_attempt_in_flight() const {
+  return state_->in_flight();
+}
+
+size_t QuicSessionPool::EndpointConnector::attempts_started() const {
+  return state_->attempts_started();
+}
 
 bool QuicSessionPool::EndpointConnector::is_stale() const {
   return job_->IsStaleConnector(*this);
 }
 
 QuicSessionPool::EndpointConnector::~EndpointConnector() {
-  if (attempt_in_flight_) {
+  if (state_->in_flight()) {
     RecordAttemptTime("Canceled");
     attempt_->Cancel();
   }
@@ -41,11 +53,11 @@ std::optional<int> QuicSessionPool::EndpointConnector::TryAdvance() {
   if (attempt_) {
     return ERR_IO_PENDING;
   }
-  CHECK(!attempt_in_flight_);
+  CHECK(!state_->in_flight());
 
   // Another job may have created a usable session while the previous
   // attempt ran. Pool to it instead of attempting again.
-  if (last_attempt_error_.has_value() && job_->MaybePoolToExistingSession()) {
+  if (state_->last_error().present && job_->MaybePoolToExistingSession()) {
     return OK;
   }
 
@@ -58,7 +70,7 @@ std::optional<int> QuicSessionPool::EndpointConnector::TryAdvance() {
 
     AsyncDnsJob::AttemptParams params = job_->GetAttemptParams();
     attempt_start_time_ = base::TimeTicks::Now();
-    ++attempts_started_;
+    state_->start_attempt();
     attempt_id_ =
         job_->WillStartAttempt(*this, *candidate, attempt_start_time_);
     // Passing a null `crypto_client_config_handle` is safe because the owning
@@ -77,7 +89,7 @@ std::optional<int> QuicSessionPool::EndpointConnector::TryAdvance() {
     int rv = attempt_->Start(base::BindOnce(
         &EndpointConnector::OnAttemptComplete, weak_factory_.GetWeakPtr()));
     if (rv == ERR_IO_PENDING) {
-      attempt_in_flight_ = true;
+      state_->mark_pending();
       job_->OnAttemptInFlight(*this);
       return ERR_IO_PENDING;
     }
@@ -113,11 +125,11 @@ void QuicSessionPool::EndpointConnector::PopulateNetErrorDetails(
 }
 
 void QuicSessionPool::EndpointConnector::OnSuperseded() {
-  if (!attempt_in_flight_) {
+  if (!state_->in_flight()) {
     return;
   }
   RecordAttemptTime("Superseded");
-  attempt_in_flight_ = false;
+  state_->finish_attempt();
   attempt_->Cancel();
 }
 
@@ -172,7 +184,7 @@ void QuicSessionPool::EndpointConnector::RecordAttemptFailure(int rv) {
   CHECK(attempt_);
   CHECK(attempt_id_.has_value());
   RecordAttemptTime("Failure");
-  last_attempt_error_ = rv;
+  state_->set_last_error(rv);
   NetErrorDetails details;
   attempt_->PopulateNetErrorDetails(&details);
 
@@ -192,7 +204,7 @@ void QuicSessionPool::EndpointConnector::RecordAttemptFailure(int rv) {
 
 void QuicSessionPool::EndpointConnector::OnAttemptComplete(int rv) {
   CHECK_NE(rv, ERR_IO_PENDING);
-  attempt_in_flight_ = false;
+  state_->finish_attempt();
   if (rv != OK) {
     RecordAttemptFailure(rv);
     if (rv != ERR_ABORTED) {
@@ -202,7 +214,7 @@ void QuicSessionPool::EndpointConnector::OnAttemptComplete(int rv) {
       }
       // Nothing else could be attempted. Report the most recent failure so
       // the job can fail or keep waiting for more DNS results.
-      rv = result.value_or(*last_attempt_error_);
+      rv = result.value_or(state_->last_error().value);
     }
   } else {
     RecordAttemptTime("Success");

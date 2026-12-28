@@ -13,11 +13,19 @@
 #include "base/check_op.h"
 #include "base/containers/circular_deque.h"
 #include "net/base/io_buffer.h"
+#include "net/websockets/websocket_deflate_state.rs.h"
 #include "third_party/zlib/zlib.h"
 
 namespace net {
 
-WebSocketDeflater::WebSocketDeflater(ContextTakeOverMode mode) : mode_(mode) {}
+struct WebSocketDeflater::RustState {
+  explicit RustState(bool take_over)
+      : core(websocket_deflate::new_deflater_state(take_over)) {}
+  rust::Box<websocket_deflate::DeflaterState> core;
+};
+
+WebSocketDeflater::WebSocketDeflater(ContextTakeOverMode mode)
+    : state_(std::make_unique<RustState>(mode != DO_NOT_TAKE_OVER_CONTEXT)) {}
 
 WebSocketDeflater::~WebSocketDeflater() {
   if (stream_) {
@@ -76,7 +84,7 @@ bool WebSocketDeflater::AddBytes(base::span<const uint8_t> data) {
     return true;
   }
 
-  are_bytes_added_ = true;
+  state_->core->added();
   stream_->next_in =
       reinterpret_cast<Bytef*>(const_cast<uint8_t*>(data.data()));
   stream_->avail_in = data.size();
@@ -87,7 +95,7 @@ bool WebSocketDeflater::AddBytes(base::span<const uint8_t> data) {
 }
 
 bool WebSocketDeflater::Finish() {
-  if (!are_bytes_added_) {
+  if (!state_->core->has_input()) {
     // Since consecutive calls of deflate with Z_SYNC_FLUSH and no input
     // lead to an error, we create and return the output for the empty input
     // manually.
@@ -116,7 +124,7 @@ bool WebSocketDeflater::Finish() {
 }
 
 void WebSocketDeflater::PushSyncMark() {
-  DCHECK(!are_bytes_added_);
+  DCHECK(!state_->core->has_input());
   auto span = base::byte_span_from_cstring("\x00\x00\xff\xff");
   buffer_.insert(buffer_.end(), span.begin(), span.end());
 }
@@ -133,9 +141,9 @@ scoped_refptr<IOBufferWithSize> WebSocketDeflater::GetOutput(size_t size) {
 }
 
 void WebSocketDeflater::ResetContext() {
-  if (mode_ == DO_NOT_TAKE_OVER_CONTEXT)
+  if (state_->core->finish()) {
     deflateReset(stream_.get());
-  are_bytes_added_ = false;
+  }
 }
 
 int WebSocketDeflater::Deflate(int flush) {

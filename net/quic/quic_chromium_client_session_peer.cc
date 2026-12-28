@@ -53,14 +53,14 @@ void QuicChromiumClientSessionPeer::SetNumTotalStreamsForTesting(
 // static
 bool QuicChromiumClientSessionPeer::GetSessionGoingAway(
     QuicChromiumClientSession* session) {
-  return session->going_away_;
+  return session->GoingAwayForTesting();
 }
 
 // static
 QuicMigrationAttemptCause
 QuicChromiumClientSessionPeer::GetCurrentMigrationCause(
     QuicChromiumClientSession* session) {
-  return session->current_migration_cause_;
+  return session->MigrationCauseForTesting();
 }
 
 // static
@@ -73,7 +73,7 @@ void QuicChromiumClientSessionPeer::DisableConnectionMigration(
 void QuicChromiumClientSessionPeer::SetDefaultNetwork(
     QuicChromiumClientSession* session,
     handles::NetworkHandle network) {
-  session->default_network_ = network;
+  session->SetDefaultNetworkForTesting(network);
 }
 
 // static

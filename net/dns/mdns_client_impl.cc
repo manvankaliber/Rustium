@@ -25,6 +25,7 @@
 #include "net/base/net_errors.h"
 #include "net/base/rand_callback.h"
 #include "net/dns/dns_names_util.h"
+#include "net/dns/dns_network_mdns_io.rs.h"
 #include "net/dns/public/dns_protocol.h"
 #include "net/dns/public/util.h"
 #include "net/dns/record_rdata.h"
@@ -44,8 +45,6 @@ namespace {
 // (one that had |SetActiveRefresh(true)| called) will send a query to refresh
 // its cache. This happens both at 85% of the original TTL and again at 95% of
 // the original TTL.
-const double kListenerRefreshRatio1 = 0.85;
-const double kListenerRefreshRatio2 = 0.95;
 
 // These values are persisted to logs. Entries should not be renumbered and
 // numeric values should never be reused.
@@ -104,7 +103,8 @@ MDnsConnection::SocketHandler::SocketHandler(
     MDnsConnection* connection)
     : socket_(std::move(socket)),
       connection_(connection),
-      response_(dns_protocol::kMaxMulticastSize) {}
+      response_(dns_protocol::kMaxMulticastSize),
+      sends_(dns_mdns_io::new_sends()) {}
 
 MDnsConnection::SocketHandler::~SocketHandler() = default;
 
@@ -146,31 +146,31 @@ void MDnsConnection::SocketHandler::OnDatagramReceived(int rv) {
 
 void MDnsConnection::SocketHandler::Send(const scoped_refptr<IOBuffer>& buffer,
                                          unsigned size) {
-  if (send_in_progress_) {
-    send_queue_.emplace(buffer, size);
-    return;
-  }
-  int rv =
-      socket_->SendTo(buffer.get(), size, multicast_addr_,
-                      base::BindOnce(&MDnsConnection::SocketHandler::SendDone,
-                                     base::Unretained(this)));
-  if (rv == ERR_IO_PENDING) {
-    send_in_progress_ = true;
-  } else if (rv < OK) {
-    connection_->PostOnError(this, rv);
+  const size_t id = sends_->push();
+  send_buffers_.emplace(id, std::pair(buffer, size));
+  DrainSends();
+}
+
+void MDnsConnection::SocketHandler::DrainSends() {
+  while (const size_t id = sends_->take()) {
+    auto entry = send_buffers_.extract(id);
+    CHECK(!entry.empty());
+    const auto& [buffer, size] = entry.mapped();
+    const int rv =
+        socket_->SendTo(buffer.get(), size, multicast_addr_,
+                        base::BindOnce(&MDnsConnection::SocketHandler::SendDone,
+                                       base::Unretained(this)));
+    if (sends_->submitted(rv)) {
+      connection_->PostOnError(this, rv);
+    }
   }
 }
 
 void MDnsConnection::SocketHandler::SendDone(int rv) {
-  DCHECK(send_in_progress_);
-  send_in_progress_ = false;
-  if (rv != OK)
+  if (sends_->complete(rv)) {
     connection_->PostOnError(this, rv);
-  while (!send_in_progress_ && !send_queue_.empty()) {
-    std::pair<scoped_refptr<IOBuffer>, unsigned> buffer = send_queue_.front();
-    send_queue_.pop();
-    Send(buffer.first, buffer.second);
   }
+  DrainSends();
 }
 
 MDnsConnection::MDnsConnection(MDnsConnection::Delegate* delegate)
@@ -539,7 +539,8 @@ MDnsListenerImpl::MDnsListenerImpl(uint16_t rrtype,
       name_(name),
       clock_(clock),
       client_(client),
-      delegate_(delegate) {}
+      delegate_(delegate),
+      refresh_(dns_mdns_io::new_refresh()) {}
 
 MDnsListenerImpl::~MDnsListenerImpl() {
   if (started_) {
@@ -560,15 +561,7 @@ bool MDnsListenerImpl::Start() {
 }
 
 void MDnsListenerImpl::SetActiveRefresh(bool active_refresh) {
-  active_refresh_ = active_refresh;
-
-  if (started_) {
-    if (!active_refresh_) {
-      next_refresh_.Cancel();
-    } else if (last_update_ != base::Time()) {
-      ScheduleNextRefresh();
-    }
-  }
+  ApplyRefresh(refresh_->set_refresh(active_refresh, started_));
 }
 
 const std::string& MDnsListenerImpl::GetName() const {
@@ -584,10 +577,8 @@ void MDnsListenerImpl::HandleRecordUpdate(MDnsCache::UpdateType update_type,
   DCHECK(started_);
 
   if (update_type != MDnsCache::RecordRemoved) {
-    ttl_ = record->ttl();
-    last_update_ = record->time_created();
-
-    ScheduleNextRefresh();
+    ApplyRefresh(refresh_->record(record->ttl(),
+                                  record->time_created().ToInternalValue()));
   }
 
   if (update_type != MDnsCache::NoChange) {
@@ -617,37 +608,23 @@ void MDnsListenerImpl::AlertNsecRecord() {
   delegate_->OnNsecRecord(name_, rrtype_);
 }
 
-void MDnsListenerImpl::ScheduleNextRefresh() {
-  DCHECK(last_update_ != base::Time());
-
-  if (!active_refresh_)
-    return;
-
-  // A zero TTL is a goodbye packet and should not be refreshed.
-  if (ttl_ == 0) {
-    next_refresh_.Cancel();
-    return;
+void MDnsListenerImpl::ApplyRefresh(const dns_mdns_io::RefreshPlan& plan) {
+  switch (plan.action) {
+    case dns_mdns_io::RefreshAction::None:
+      return;
+    case dns_mdns_io::RefreshAction::Cancel:
+      next_refresh_.Cancel();
+      return;
+    case dns_mdns_io::RefreshAction::Schedule:
+      break;
   }
-
   next_refresh_.Reset(base::BindRepeating(&MDnsListenerImpl::DoRefresh,
                                           weak_ptr_factory_.GetWeakPtr()));
-
-  // Schedule refreshes at both 85% and 95% of the original TTL. These will both
-  // be canceled and rescheduled if the record's TTL is updated due to a
-  // response being received.
-  base::Time next_refresh1 =
-      last_update_ + base::Milliseconds(base::Time::kMillisecondsPerSecond *
-                                        kListenerRefreshRatio1 * ttl_);
-
-  base::Time next_refresh2 =
-      last_update_ + base::Milliseconds(base::Time::kMillisecondsPerSecond *
-                                        kListenerRefreshRatio2 * ttl_);
-
-  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
-      FROM_HERE, next_refresh_.callback(), next_refresh1 - clock_->Now());
-
-  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
-      FROM_HERE, next_refresh_.callback(), next_refresh2 - clock_->Now());
+  for (int64_t deadline : {plan.first_at, plan.second_at}) {
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
+        FROM_HERE, next_refresh_.callback(),
+        base::Time::FromInternalValue(deadline) - clock_->Now());
+  }
 }
 
 void MDnsListenerImpl::DoRefresh() {

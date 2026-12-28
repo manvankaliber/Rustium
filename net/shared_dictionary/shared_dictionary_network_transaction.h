@@ -20,6 +20,7 @@
 #include "net/http/http_transaction.h"
 #include "net/shared_dictionary/shared_dictionary_getter.h"
 #include "net/socket/next_proto.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 class GURL;
 
@@ -28,6 +29,10 @@ class SharedDictionary;
 class SourceStream;
 struct LoadTimingInternalInfo;
 struct TransportInfo;
+
+namespace shared_dictionary_transaction_policy {
+struct TransactionPolicy;
+}
 
 // A `HttpTransaction` that decodes shared dictionary compression.
 // If the `LOAD_CAN_USE_SHARED_DICTIONARY` flag is not set in the `request`'s
@@ -96,13 +101,6 @@ class NET_EXPORT SharedDictionaryNetworkTransaction : public HttpTransaction {
   void CloseConnectionOnDestruction() override;
 
  private:
-  enum class DictionaryStatus {
-    kNoDictionary,
-    kReading,
-    kFinished,
-    kFailed,
-  };
-
   // These values are persisted to logs. Entries should not be renumbered and
   // numeric values should never be reused.
   enum class SharedDictionaryEncodingType {
@@ -128,9 +126,6 @@ class NET_EXPORT SharedDictionaryNetworkTransaction : public HttpTransaction {
     CompletionOnceCallback callback;
   };
 
-  SharedDictionaryEncodingType ParseSharedDictionaryEncodingType(
-      const HttpResponseHeaders& headers);
-
   void OnStartCompleted(CompletionOnceCallback callback, int result);
 
   void ModifyRequestHeaders(const GURL& request_url,
@@ -140,14 +135,12 @@ class NET_EXPORT SharedDictionaryNetworkTransaction : public HttpTransaction {
 
   int OnConnected(const TransportInfo& info, CompletionOnceCallback callback);
 
-  const bool enable_shared_zstd_;
+  rust::Box<shared_dictionary_transaction_policy::TransactionPolicy> policy_;
 
   scoped_refptr<SharedDictionary> shared_dictionary_;
   // The Structured Field sf-binary hash of sha256 of dictionary calculated when
   // sending a HTTP request.
   std::string dictionary_hash_base64_;
-
-  DictionaryStatus dictionary_status_ = DictionaryStatus::kNoDictionary;
 
   SharedDictionaryEncodingType shared_dictionary_encoding_type_ =
       SharedDictionaryEncodingType::kNotUsed;

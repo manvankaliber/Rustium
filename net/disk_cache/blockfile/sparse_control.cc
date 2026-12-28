@@ -13,17 +13,16 @@
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/logging.h"
-#include "base/numerics/checked_math.h"
 #include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
-#include "net/base/interval.h"
 #include "net/base/io_buffer.h"
 #include "net/base/net_errors.h"
 #include "net/disk_cache/blockfile/backend_impl.h"
 #include "net/disk_cache/blockfile/entry_impl.h"
 #include "net/disk_cache/blockfile/file.h"
+#include "net/disk_cache/cache_backend_sparse.rs.h"
 #include "net/disk_cache/net_log_parameters.h"
 #include "net/log/net_log.h"
 #include "net/log/net_log_event_type.h"
@@ -202,7 +201,10 @@ void LogChildOperationEnd(const net::NetLogWithSource& net_log,
 namespace disk_cache {
 
 SparseControl::SparseControl(EntryImpl* entry)
-    : entry_(entry),
+    : state_(sparse_state::new_sparse_state(kMaxEndOffset,
+                                            kMaxEntrySize,
+                                            kBlockSize)),
+      entry_(entry),
       child_map_(ToUint32Span(base::as_writable_byte_span(child_data_.bitmap)),
                  kNumSparseBits) {
   static_assert(sizeof(child_data_.bitmap) == kNumSparseBits / 8);
@@ -252,76 +254,30 @@ int SparseControl::StartIO(SparseOperation op,
                            int buf_len,
                            CompletionOnceCallback callback) {
   DCHECK(init_);
-  // We don't support simultaneous IO for sparse data.
-  if (operation_ != kNoOperation)
-    return net::ERR_CACHE_OPERATION_NOT_SUPPORTED;
-
-  if (offset < 0 || buf_len < 0)
-    return net::ERR_INVALID_ARGUMENT;
-
-  int64_t end_offset = 0;  // non-inclusive.
-  if (!base::CheckAdd(offset, buf_len).AssignIfValid(&end_offset)) {
-    // Writes aren't permitted to try to cross the end of address space;
-    // read/GetAvailableRange clip.
-    if (op == kWriteOperation)
-      return net::ERR_INVALID_ARGUMENT;
-    else
-      end_offset = std::numeric_limits<int64_t>::max();
+  static_assert(kNoOperation == 0 && kReadOperation == 1 &&
+                kWriteOperation == 2 && kGetRangeOperation == 3);
+  const auto admission = state_->start(op, offset, buf_len, !!buf);
+  if (!admission.started) {
+    return admission.result;
   }
-
-  if (offset >= kMaxEndOffset) {
-    // Interval is within valid offset space, but completely outside backend
-    // supported range. Permit GetAvailableRange to say "nothing here", actual
-    // I/O fails.
-    if (op == kGetRangeOperation)
-      return 0;
-    else
-      return net::ERR_CACHE_OPERATION_NOT_SUPPORTED;
-  }
-
-  if (end_offset > kMaxEndOffset) {
-    // Interval is partially what the backend can handle. Fail writes, clip
-    // reads.
-    if (op == kWriteOperation)
-      return net::ERR_CACHE_OPERATION_NOT_SUPPORTED;
-    else
-      end_offset = kMaxEndOffset;
-  }
-
-  DCHECK_GE(end_offset, offset);
-  buf_len = end_offset - offset;
-
   DCHECK(!user_buf_.get());
   DCHECK(user_callback_.is_null());
-
-  if (!buf && (op == kReadOperation || op == kWriteOperation))
-    return 0;
-
-  // Copy the operation parameters.
-  operation_ = op;
-  offset_ = offset;
-  user_buf_ = buf ? base::MakeRefCounted<net::DrainableIOBuffer>(buf, buf_len)
-                  : nullptr;
-  buf_len_ = buf_len;
+  user_buf_ =
+      buf ? base::MakeRefCounted<net::DrainableIOBuffer>(buf, admission.len)
+          : nullptr;
   user_callback_ = std::move(callback);
 
-  result_ = 0;
-  pending_ = false;
-  finished_ = false;
-  abort_ = false;
-
   if (entry_->net_log().IsCapturing()) {
-    NetLogSparseOperation(entry_->net_log(), GetSparseEventType(operation_),
-                          net::NetLogEventPhase::BEGIN, offset_, buf_len_);
+    NetLogSparseOperation(entry_->net_log(), GetSparseEventType(op),
+                          net::NetLogEventPhase::BEGIN, offset, admission.len);
   }
   DoChildrenIO();
 
-  if (!pending_) {
-    // Everything was done synchronously.
-    operation_ = kNoOperation;
+  if (!state_->cursor().pending) {
+    const int result = state_->finish();
     user_buf_ = nullptr;
     user_callback_.Reset();
-    return result_;
+    return result;
   }
 
   return net::ERR_IO_PENDING;
@@ -330,14 +286,18 @@ int SparseControl::StartIO(SparseOperation op,
 RangeResult SparseControl::GetAvailableRange(int64_t offset, int len) {
   DCHECK(init_);
   // We don't support simultaneous IO for sparse data.
-  if (operation_ != kNoOperation)
+  if (static_cast<SparseOperation>(state_->cursor().operation) !=
+      kNoOperation) {
     return RangeResult(net::ERR_CACHE_OPERATION_NOT_SUPPORTED);
+  }
 
-  range_found_ = false;
+  state_->clear_range();
   int result = StartIO(kGetRangeOperation, offset, nullptr, len,
                        CompletionOnceCallback());
-  if (range_found_)
-    return RangeResult(offset_, result);
+  const auto cursor = state_->cursor();
+  if (cursor.range_found) {
+    return RangeResult(cursor.offset, result);
+  }
 
   // This is a failure. We want to return a valid start value if it's just an
   // empty range, though.
@@ -347,14 +307,13 @@ RangeResult SparseControl::GetAvailableRange(int64_t offset, int len) {
 }
 
 void SparseControl::CancelIO() {
-  if (operation_ == kNoOperation)
-    return;
-  abort_ = true;
+  state_->cancel();
 }
 
 int SparseControl::ReadyToUse(CompletionOnceCallback callback) {
-  if (!abort_)
+  if (!state_->cursor().aborted) {
     return net::OK;
+  }
 
   // We'll grab another reference to keep this object alive because we just have
   // one extra reference due to the pending IO operation itself, but we'll
@@ -475,7 +434,7 @@ int SparseControl::OpenSparseEntry(int data_len) {
 }
 
 bool SparseControl::OpenChild() {
-  DCHECK_GE(result_, 0);
+  DCHECK_GE(state_->cursor().result, 0);
 
   std::string key = GenerateChildKey();
   if (child_) {
@@ -537,7 +496,7 @@ void SparseControl::CloseChild() {
 
 std::string SparseControl::GenerateChildKey() {
   return GenerateChildName(entry_->GetKey(), sparse_header_.signature,
-                           offset_ >> 20);
+                           state_->cursor().offset >> 20);
 }
 
 // We are deleting the child because something went wrong.
@@ -546,7 +505,7 @@ bool SparseControl::KillChildAndContinue(const std::string& key, bool fatal) {
   child_->DoomImpl();
   child_ = nullptr;
   if (fatal) {
-    result_ = net::ERR_CACHE_READ_FAILURE;
+    state_->advance(net::ERR_CACHE_READ_FAILURE);
     return false;
   }
   return ContinueWithoutChild(key);
@@ -554,10 +513,14 @@ bool SparseControl::KillChildAndContinue(const std::string& key, bool fatal) {
 
 // We were not able to open this child; see what we can do.
 bool SparseControl::ContinueWithoutChild(const std::string& key) {
-  if (kReadOperation == operation_)
+  if (kReadOperation ==
+      static_cast<SparseOperation>(state_->cursor().operation)) {
     return false;
-  if (kGetRangeOperation == operation_)
+  }
+  if (kGetRangeOperation ==
+      static_cast<SparseOperation>(state_->cursor().operation)) {
     return true;
+  }
 
   if (!entry_->backend_.get())
     return false;
@@ -565,7 +528,7 @@ bool SparseControl::ContinueWithoutChild(const std::string& key) {
   child_ = entry_->backend_->CreateEntryImpl(key);
   if (!child_) {
     child_ = nullptr;
-    result_ = net::ERR_CACHE_READ_FAILURE;
+    state_->advance(net::ERR_CACHE_READ_FAILURE);
     return false;
   }
   // Write signature.
@@ -574,7 +537,7 @@ bool SparseControl::ContinueWithoutChild(const std::string& key) {
 }
 
 bool SparseControl::ChildPresent() {
-  int child_bit = static_cast<int>(offset_ >> 20);
+  int child_bit = static_cast<int>(state_->cursor().offset >> 20);
   if (children_map_.Size() <= child_bit)
     return false;
 
@@ -582,7 +545,7 @@ bool SparseControl::ChildPresent() {
 }
 
 void SparseControl::SetChildBit(bool value) {
-  int child_bit = static_cast<int>(offset_ >> 20);
+  int child_bit = static_cast<int>(state_->cursor().offset >> 20);
 
   // We may have to increase the bitmap of child entries.
   if (children_map_.Size() <= child_bit)
@@ -603,84 +566,28 @@ void SparseControl::WriteSparseData() {
 }
 
 bool SparseControl::VerifyRange() {
-  DCHECK_GE(result_, 0);
-
-  child_offset_ = static_cast<int>(offset_) & (kMaxEntrySize - 1);
-  child_len_ = std::min(buf_len_, kMaxEntrySize - child_offset_);
-
-  // We can write to (or get info from) anywhere in this child.
-  if (operation_ != kReadOperation)
-    return true;
-
-  // Check that there are no holes in this range.
-  int last_bit = (child_offset_ + child_len_ + 1023) >> 10;
-  int start = child_offset_ >> 10;
-  if (child_map_.FindNextBit(&start, last_bit, false)) {
-    // Something is not here.
-    DCHECK_GE(child_data_.header.last_block_len, 0);
-    DCHECK_LT(child_data_.header.last_block_len, kBlockSize);
-    int partial_block_len = PartialBlockLength(start);
-    if (start == child_offset_ >> 10) {
-      // It looks like we don't have anything.
-      if (partial_block_len <= (child_offset_ & (kBlockSize - 1)))
-        return false;
-    }
-
-    // We have the first part.
-    child_len_ = (start << 10) - child_offset_;
-    if (partial_block_len) {
-      // We may have a few extra bytes.
-      child_len_ = std::min(child_len_ + partial_block_len, buf_len_);
-    }
-    // There is no need to read more after this one.
-    buf_len_ = child_len_;
+  if (state_->cursor().operation != kReadOperation) {
+    return state_->verify_child(rust::Slice<const uint32_t>(), -1, 0);
   }
-  return true;
+  const auto map = child_map_.GetSpan();
+  return state_->verify_child(
+      rust::Slice<const uint32_t>(map.data(), map.size()),
+      child_data_.header.last_block, child_data_.header.last_block_len);
 }
 
 void SparseControl::UpdateRange(int result) {
-  if (result <= 0 || operation_ != kWriteOperation)
+  if (result <= 0 || state_->cursor().operation != kWriteOperation) {
     return;
-
-  DCHECK_GE(child_data_.header.last_block_len, 0);
-  DCHECK_LT(child_data_.header.last_block_len, kBlockSize);
-
-  // Write the bitmap.
-  int first_bit = child_offset_ >> 10;
-  int block_offset = child_offset_ & (kBlockSize - 1);
-  if (block_offset && (child_data_.header.last_block != first_bit ||
-                       child_data_.header.last_block_len < block_offset)) {
-    // The first block is not completely filled; ignore it.
-    first_bit++;
   }
-
-  int last_bit = (child_offset_ + result) >> 10;
-  block_offset = (child_offset_ + result) & (kBlockSize - 1);
-
-  // This condition will hit with the following criteria:
-  // 1. The first byte doesn't follow the last write.
-  // 2. The first byte is in the middle of a block.
-  // 3. The first byte and the last byte are in the same block.
-  if (first_bit > last_bit)
-    return;
-
-  if (block_offset && !child_map_.Get(last_bit)) {
-    // The last block is not completely filled; save it for later.
-    child_data_.header.last_block = last_bit;
-    child_data_.header.last_block_len = block_offset;
-  } else {
-    child_data_.header.last_block = -1;
+  const auto map = child_map_.GetSpan();
+  const auto alloc = state_->allocation(
+      result, rust::Slice<const uint32_t>(map.data(), map.size()),
+      child_data_.header.last_block, child_data_.header.last_block_len);
+  if (alloc.update) {
+    child_data_.header.last_block = alloc.partial_block;
+    child_data_.header.last_block_len = alloc.partial_len;
+    child_map_.SetRange(alloc.first, alloc.last, true);
   }
-
-  child_map_.SetRange(first_bit, last_bit, true);
-}
-
-int SparseControl::PartialBlockLength(int block_index) const {
-  if (block_index == child_data_.header.last_block)
-    return child_data_.header.last_block_len;
-
-  // This is really empty.
-  return 0;
 }
 
 void SparseControl::InitChildData() {
@@ -702,27 +609,28 @@ void SparseControl::InitChildData() {
 void SparseControl::DoChildrenIO() {
   while (DoChildIO()) continue;
 
-  // Range operations are finished synchronously, often without setting
-  // |finished_| to true.
-  if (kGetRangeOperation == operation_ && entry_->net_log().IsCapturing()) {
+  const auto cursor = state_->cursor();
+  const auto operation = static_cast<SparseOperation>(cursor.operation);
+  if (operation == kGetRangeOperation && entry_->net_log().IsCapturing()) {
     entry_->net_log().EndEvent(net::NetLogEventType::SPARSE_GET_RANGE, [&] {
       return CreateNetLogGetAvailableRangeResultParams(
-          RangeResult(offset_, result_));
+          RangeResult(cursor.offset, cursor.result));
     });
   }
-  if (finished_) {
-    if (kGetRangeOperation != operation_ && entry_->net_log().IsCapturing()) {
-      entry_->net_log().EndEvent(GetSparseEventType(operation_));
+  if (cursor.finished) {
+    if (operation != kGetRangeOperation && entry_->net_log().IsCapturing()) {
+      entry_->net_log().EndEvent(GetSparseEventType(operation));
     }
-    if (pending_)
+    if (cursor.pending) {
       DoUserCallback();  // Don't touch this object after this point.
+    }
   }
 }
 
 bool SparseControl::DoChildIO() {
-  finished_ = true;
-  if (!buf_len_ || result_ < 0)
+  if (!state_->begin_child()) {
     return false;
+  }
 
   if (!OpenChild())
     return false;
@@ -731,7 +639,8 @@ bool SparseControl::DoChildIO() {
     return false;
 
   // We have more work to do. Let's not trigger a callback to the caller.
-  finished_ = false;
+  state_->submitted_child();
+  const auto cursor = state_->cursor();
   CompletionOnceCallback callback;
   if (!user_callback_.is_null()) {
     callback = base::BindOnce(&SparseControl::OnChildIOCompleted,
@@ -739,26 +648,28 @@ bool SparseControl::DoChildIO() {
   }
 
   int rv = 0;
-  switch (operation_) {
+  switch (static_cast<SparseOperation>(cursor.operation)) {
     case kReadOperation:
       if (entry_->net_log().IsCapturing()) {
         NetLogSparseReadWrite(entry_->net_log(),
                               net::NetLogEventType::SPARSE_READ_CHILD_DATA,
                               net::NetLogEventPhase::BEGIN,
-                              child_->net_log().source(), child_len_);
+                              child_->net_log().source(), cursor.child_len);
       }
-      rv = child_->ReadDataImpl(kSparseData, child_offset_, user_buf_.get(),
-                                child_len_, std::move(callback));
+      rv = child_->ReadDataImpl(kSparseData, cursor.child_offset,
+                                user_buf_.get(), cursor.child_len,
+                                std::move(callback));
       break;
     case kWriteOperation:
       if (entry_->net_log().IsCapturing()) {
         NetLogSparseReadWrite(entry_->net_log(),
                               net::NetLogEventType::SPARSE_WRITE_CHILD_DATA,
                               net::NetLogEventPhase::BEGIN,
-                              child_->net_log().source(), child_len_);
+                              child_->net_log().source(), cursor.child_len);
       }
-      rv = child_->WriteDataImpl(kSparseData, child_offset_, user_buf_.get(),
-                                 child_len_, std::move(callback), false);
+      rv = child_->WriteDataImpl(kSparseData, cursor.child_offset,
+                                 user_buf_.get(), cursor.child_len,
+                                 std::move(callback), false);
       break;
     case kGetRangeOperation:
       rv = DoGetAvailableRange();
@@ -768,8 +679,7 @@ bool SparseControl::DoChildIO() {
   }
 
   if (rv == net::ERR_IO_PENDING) {
-    if (!pending_) {
-      pending_ = true;
+    if (state_->pend_child()) {
       // The child will protect himself against closing the entry while IO is in
       // progress. However, this entry can still be closed, and that would not
       // be a good thing for us, so we increase the refcount until we're
@@ -786,118 +696,36 @@ bool SparseControl::DoChildIO() {
 }
 
 int SparseControl::DoGetAvailableRange() {
-  if (!child_)
-    return child_len_;  // Move on to the next child.
-
-  // Blockfile splits sparse files into multiple child entries, each responsible
-  // for managing 1MiB of address space. This method is responsible for
-  // implementing GetAvailableRange within a single child.
-  //
-  // Input:
-  //   |child_offset_|, |child_len_|:
-  //     describe range in current child's address space the client requested.
-  //   |offset_| is equivalent to |child_offset_| but in global address space.
-  //
-  //   For example if this were child [2] and the original call was for
-  //   [0x200005, 0x200007) then |offset_| would be 0x200005, |child_offset_|
-  //   would be 5, and |child_len| would be 2.
-  //
-  // Output:
-  //   If nothing found:
-  //     return |child_len_|
-  //
-  //   If something found:
-  //     |result_| gets the length of the available range.
-  //     |offset_| gets the global address of beginning of the available range.
-  //     |range_found_| get true to signal SparseControl::GetAvailableRange().
-  //     return 0 to exit loop.
-  net::Interval<int> to_find(child_offset_, child_offset_ + child_len_);
-
-  // Within each child, valid portions are mostly tracked via the |child_map_|
-  // bitmap which marks which 1KiB 'blocks' have valid data. Scan the bitmap
-  // for the first contiguous range of set bits that's relevant to the range
-  // [child_offset_, child_offset_ + len)
-  int first_bit = child_offset_ >> 10;
-  int last_bit = (child_offset_ + child_len_ + kBlockSize - 1) >> 10;
-  int found = first_bit;
-  int bits_found = child_map_.FindBits(&found, last_bit, true);
-  net::Interval<int> bitmap_range(found * kBlockSize,
-                                  found * kBlockSize + bits_found * kBlockSize);
-
-  // Bits on the bitmap should only be set when the corresponding block was
-  // fully written (it's really being used). If a block is partially used, it
-  // has to start with valid data, the length of the valid data is saved in
-  // |header.last_block_len| and the block number saved in |header.last_block|.
-  // This is updated after every write; with |header.last_block| set to -1
-  // if no sub-KiB range is being tracked.
-  net::Interval<int> last_write_range;
-  if (child_data_.header.last_block >= 0) {
-    last_write_range =
-        net::Interval<int>(child_data_.header.last_block * kBlockSize,
-                           child_data_.header.last_block * kBlockSize +
-                               child_data_.header.last_block_len);
+  if (!child_) {
+    return state_->cursor().child_len;
   }
 
-  // Often |last_write_range| is contiguously after |bitmap_range|, but not
-  // always. See if they can be combined.
-  if (!last_write_range.Empty() && !bitmap_range.Empty() &&
-      bitmap_range.max() == last_write_range.min()) {
-    bitmap_range.SetMax(last_write_range.max());
-    last_write_range.Clear();
-  }
-
-  // Do any of them have anything relevant?
-  bitmap_range.IntersectWith(to_find);
-  last_write_range.IntersectWith(to_find);
-
-  // Now return the earliest non-empty interval, if any.
-  net::Interval<int> result_range = bitmap_range;
-  if (bitmap_range.Empty() || (!last_write_range.Empty() &&
-                               last_write_range.min() < bitmap_range.min()))
-    result_range = last_write_range;
-
-  if (result_range.Empty()) {
-    // Nothing found, so we just skip over this child.
-    return child_len_;
-  }
-
-  // Package up our results.
-  range_found_ = true;
-  offset_ += result_range.min() - child_offset_;
-  result_ = result_range.max() - result_range.min();
-  return 0;
+  const auto map = child_map_.GetSpan();
+  return state_->available_range(
+      rust::Slice<const uint32_t>(map.data(), map.size()),
+      child_data_.header.last_block, child_data_.header.last_block_len);
 }
 
 void SparseControl::DoChildIOCompleted(int result) {
-  LogChildOperationEnd(entry_->net_log(), operation_, result);
-  if (result < 0) {
-    // We fail the whole operation if we encounter an error.
-    result_ = result;
-    return;
-  }
-
+  const auto operation =
+      static_cast<SparseOperation>(state_->cursor().operation);
+  LogChildOperationEnd(entry_->net_log(), operation, result);
   UpdateRange(result);
-
-  result_ += result;
-  offset_ += result;
-  buf_len_ -= result;
-
-  // We'll be reusing the user provided buffer for the next chunk.
-  if (buf_len_ && user_buf_.get())
+  if (state_->advance(result) && user_buf_) {
     user_buf_->DidConsume(result);
+  }
 }
 
 void SparseControl::OnChildIOCompleted(int result) {
   DCHECK_NE(net::ERR_IO_PENDING, result);
   DoChildIOCompleted(result);
 
-  if (abort_) {
-    // We'll return the current result of the operation, which may be less than
-    // the bytes to read or write, but the user cancelled the operation.
-    abort_ = false;
+  if (state_->take_abort()) {
+    // Cancellation reports the prefix already completed.
     if (entry_->net_log().IsCapturing()) {
       entry_->net_log().AddEvent(net::NetLogEventType::CANCELLED);
-      entry_->net_log().EndEvent(GetSparseEventType(operation_));
+      entry_->net_log().EndEvent(GetSparseEventType(
+          static_cast<SparseOperation>(state_->cursor().operation)));
     }
     // We have an indirect reference to this object for every callback so if
     // there is only one callback, we may delete this object before reaching
@@ -918,9 +746,7 @@ void SparseControl::DoUserCallback() {
   DCHECK(!user_callback_.is_null());
   CompletionOnceCallback cb = std::move(user_callback_);
   user_buf_ = nullptr;
-  pending_ = false;
-  operation_ = kNoOperation;
-  int rv = result_;
+  const int rv = state_->finish();
   entry_->Release();  // Don't touch object after this line.
   std::move(cb).Run(rv);
 }

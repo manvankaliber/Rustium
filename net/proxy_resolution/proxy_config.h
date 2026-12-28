@@ -147,18 +147,6 @@ class NET_EXPORT ProxyConfig {
     // Used when a fallback has been defined and the url to be proxied doesn't
     // match any of the standard schemes.
     ProxyList fallback_proxies;
-
-   private:
-    // Returns one of {&proxies_for_http, &proxies_for_https, &proxies_for_ftp}
-    // or NULL if it is a scheme that we don't have a mapping for. Should only
-    // call this if the type is Type::PROXY_LIST_PER_SCHEME. Intentionally
-    // returns NULL for "ws" and "wss" as those are handled specially by
-    // GetProxyListForWebSocketScheme().
-    ProxyList* MapUrlSchemeToProxyListNoFallback(std::string_view scheme);
-
-    // Returns the first of {&fallback_proxies, &proxies_for_https,
-    // &proxies_for_http} that is non-empty, or NULL.
-    const ProxyList* GetProxyListForWebSocketScheme() const;
   };
 
   // `ProxyOverrideRule` represents an entry in the "ProxyOverrideRules" policy.

@@ -30,8 +30,12 @@
 #include "net/socket/next_proto.h"
 #include "net/ssl/ssl_config.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_versions.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+namespace stream_pool {
+struct JobRace;
+}  // namespace stream_pool
 
 class NetLogWithSource;
 class SSLCertRequestInfo;
@@ -183,16 +187,13 @@ class HttpStreamPool::JobController : public HttpStreamPool::Job::Delegate,
   // Resets `job` and invokes the preconnect callback.
   void ResetJobAndInvokePreconnectCallback(Job* job, int status);
 
-  // Sets the result of `job`.
-  void SetJobResult(Job* job, int status);
+  // Record this job's result and decide whether to post a notification.
+  bool ReportResult(Job* job, int status);
 
   // Cancels jobs other than `job` to handle a failure that require user
   // interaction such as certificate errors and a client authentication is
   // requested.
   void CancelOtherJob(Job* job);
-
-  // Returns true when all jobs complete.
-  bool AllJobsFinished();
 
   // Called when all jobs complete. Record brokenness of the alternative
   // service if the origin job has no error and the alternative job has an
@@ -231,12 +232,11 @@ class HttpStreamPool::JobController : public HttpStreamPool::Job::Delegate,
   // Field specific to preconnect.
   CompletionOnceCallback preconnect_callback_;
 
+  // Results must outlive the native jobs: OnRequestComplete cancels both
+  // before considering whether to mark an alternative service broken.
+  rust::Box<stream_pool::JobRace> race_;
   std::unique_ptr<Job> origin_job_;
-  std::optional<int> origin_job_result_;
-
   std::unique_ptr<Job> alternative_job_;
-  // Set to `OK` when the alternative job is not needed.
-  std::optional<int> alternative_job_result_;
 
   // Populated when a stream is successfully created. Stored as a field rather
   // than bound to a callback so that on destruction, the stream is destroyed

@@ -132,7 +132,11 @@ class NET_EXPORT_PRIVATE OptRecordRdata : public RecordRdata {
     }
 
    private:
-    EdeOpt();
+    EdeOpt(base::span<const uint8_t> data,
+           uint16_t info_code,
+           size_t extra_text_size);
+
+    friend class OptRecordRdata;
 
     uint16_t info_code_;
     std::string extra_text_;

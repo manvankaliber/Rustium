@@ -6,16 +6,13 @@
 
 #include <string>
 
-#include "base/base64.h"
-#include "base/strings/strcat.h"
-#include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "net/base/net_errors.h"
-#include "net/base/net_string_util.h"
 #include "net/dns/host_resolver.h"
 #include "net/http/http_auth.h"
 #include "net/http/http_auth_challenge_tokenizer.h"
 #include "net/http/http_auth_preferences.h"
+#include "net/http/http_auth_rust_adapter.h"
 #include "net/http/http_auth_scheme.h"
 #include "url/scheme_host_port.h"
 #include "url/url_constants.h"
@@ -24,37 +21,12 @@ namespace net {
 
 namespace {
 
-// Parses a realm from an auth challenge, and converts to UTF8-encoding.
-// Returns whether the realm is invalid or the parameters are invalid.
-//
-// Note that if a realm was not specified, we will default it to "";
-// so specifying 'Basic realm=""' is equivalent to 'Basic'.
-//
-// This is more generous than RFC 2617, which is pretty clear in the
-// production of challenge that realm is required.
-//
-// We allow it to be compatibility with certain embedded webservers that don't
-// include a realm (see http://crbug.com/20984.)
-//
-// The over-the-wire realm is encoded as ISO-8859-1 (aka Latin-1).
-//
-// TODO(cbentzel): Realm may need to be decoded using RFC 2047 rules as
-// well, see http://crbug.com/25790.
 bool ParseRealm(const HttpAuthChallengeTokenizer& tokenizer,
                 std::string* realm) {
-  CHECK(realm);
-  realm->clear();
-  HttpUtil::NameValuePairsIterator parameters = tokenizer.param_pairs();
-  while (parameters.GetNext()) {
-    if (!base::EqualsCaseInsensitiveASCII(parameters.name(), "realm")) {
-      continue;
-    }
-
-    if (!ConvertToUtf8AndNormalize(parameters.value(), kCharsetLatin1, realm)) {
-      return false;
-    }
-  }
-  return parameters.valid();
+  const auto parsed = http_auth_params::parse_basic(
+      http_auth_params::Bytes(tokenizer.params()));
+  return parsed.valid &&
+         http_auth_params::NormalizeRealms(parsed.realms, realm);
 }
 
 }  // namespace
@@ -88,13 +60,11 @@ int HttpAuthHandlerBasic::GenerateAuthTokenImpl(
     CompletionOnceCallback callback,
     std::string* auth_token) {
   DCHECK(credentials);
-  // Firefox, Safari and Chromium all use UTF-8 encoding; IE uses iso-8859-1.
-  // RFC7617 does not specify a default encoding, but UTF-8 is the only allowed
-  // value for the optional charset parameter on the challenge.
-  std::string base64_username_password = base::Base64Encode(
-      base::StrCat({base::UTF16ToUTF8(credentials->username()), ":",
-                    base::UTF16ToUTF8(credentials->password())}));
-  *auth_token = "Basic " + base64_username_password;
+  // Match Chromium's conversion of unpaired UTF-16 surrogates.
+  const std::string username = base::UTF16ToUTF8(credentials->username());
+  const std::string password = base::UTF16ToUTF8(credentials->password());
+  *auth_token = std::string(http_auth_params::basic_credentials(
+      http_auth_params::Bytes(username), http_auth_params::Bytes(password)));
   return OK;
 }
 

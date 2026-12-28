@@ -9,11 +9,14 @@
 
 #include "net/base/net_export.h"
 #include "net/quic/web_transport_client.h"
-#include "net/third_party/quiche/src/quiche/quic/core/quic_interval_set.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_types.h"
-#include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace quic_stream_state {
+struct SendStats;
+}
 
 // Tracks application bytes consumed and acknowledged for WebTransport streams.
 // Stream state is retained from registration until the owner unregisters the
@@ -39,21 +42,7 @@ class NET_EXPORT_PRIVATE WebTransportSendStatsTracker {
       quic::QuicStreamId stream_id) const;
 
  private:
-  struct StreamState {
-    explicit StreamState(quic::QuicStreamOffset application_data_offset);
-    StreamState(const StreamState&) = delete;
-    StreamState& operator=(const StreamState&) = delete;
-    StreamState(StreamState&&);
-    StreamState& operator=(StreamState&&);
-    ~StreamState();
-
-    quic::QuicStreamOffset application_data_offset = 0;
-    quic::QuicStreamOffset sent_end_offset = 0;
-    quic::QuicStreamOffset acknowledged_prefix_end = 0;
-    quic::QuicIntervalSet<quic::QuicStreamOffset> out_of_order_acknowledged;
-  };
-
-  absl::flat_hash_map<quic::QuicStreamId, StreamState> streams_;
+  rust::Box<quic_stream_state::SendStats> state_;
 };
 
 }  // namespace net

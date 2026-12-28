@@ -81,5 +81,18 @@ TEST(HttpBasicStateTest, GenerateRequestLineWithProxy) {
             state.GenerateRequestLine());
 }
 
+TEST(HttpBasicStateTest, ReuseTimingIncludesUnusedIdle) {
+  auto handle = std::make_unique<ClientSocketHandle>();
+  auto* handle_ptr = handle.get();
+  HttpBasicState state(std::move(handle), false);
+  using Reuse = StreamSocketHandle::SocketReuseType;
+  handle_ptr->set_reuse_type(Reuse::kUnused);
+  EXPECT_FALSE(state.IsConnectionReused());
+  handle_ptr->set_reuse_type(Reuse::kUnusedIdle);
+  EXPECT_TRUE(state.IsConnectionReused());
+  handle_ptr->set_reuse_type(Reuse::kReusedIdle);
+  EXPECT_TRUE(state.IsConnectionReused());
+}
+
 }  // namespace
 }  // namespace net

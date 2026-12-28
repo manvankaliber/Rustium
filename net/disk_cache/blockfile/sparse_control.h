@@ -22,7 +22,13 @@ class IOBuffer;
 class DrainableIOBuffer;
 }
 
+#include "third_party/rust/cxx/v1/cxx.h"
+
 namespace disk_cache {
+
+namespace sparse_state {
+struct SparseState;
+}  // namespace sparse_state
 
 class EntryImpl;
 
@@ -129,7 +135,6 @@ class SparseControl {
 
   // Returns the number of bytes stored at |block_index|, if its allocation-bit
   // is off (because it is not completely filled).
-  int PartialBlockLength(int block_index) const;
 
   // Initializes the sparse info for the current child.
   void InitChildData();
@@ -155,14 +160,11 @@ class SparseControl {
   void DoUserCallback();
   void DoAbortCallbacks();
 
+  rust::Box<sparse_state::SparseState> state_;
+
   raw_ptr<EntryImpl> entry_;        // The sparse entry.
   scoped_refptr<EntryImpl> child_;  // The current child entry.
-  SparseOperation operation_ = kNoOperation;
-  bool pending_ = false;  // True if any child IO operation returned pending.
-  bool finished_ = false;
   bool init_ = false;
-  bool range_found_ = false;  // True if GetAvailableRange found something.
-  bool abort_ = false;  // True if we should abort the current operation ASAP.
 
   SparseHeader sparse_header_;  // Data about the children of entry_.
   Bitmap children_map_;  // The actual bitmap of children.
@@ -171,12 +173,7 @@ class SparseControl {
 
   CompletionOnceCallback user_callback_;
   std::vector<CompletionOnceCallback> abort_callbacks_;
-  int64_t offset_ = 0;  // Current sparse offset.
   scoped_refptr<net::DrainableIOBuffer> user_buf_;
-  int buf_len_ = 0;       // Bytes to read or write.
-  int child_offset_ = 0;  // Offset to use for the current child.
-  int child_len_ = 0;     // Bytes to read or write for this child.
-  int result_ = 0;
 };
 
 }  // namespace disk_cache

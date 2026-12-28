@@ -5,6 +5,7 @@
 #include "net/quic/quic_proxy_datagram_client_socket.h"
 
 #include "base/compiler_specific.h"
+#include "base/containers/span_rust.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
@@ -25,6 +26,7 @@
 #include "net/http/http_response_headers.h"
 #include "net/log/net_log_source.h"
 #include "net/log/net_log_source_type.h"
+#include "net/quic/quic_packet_state.rs.h"
 #include "net/spdy/spdy_http_utils.h"
 
 namespace net {
@@ -35,7 +37,8 @@ QuicProxyDatagramClientSocket::QuicProxyDatagramClientSocket(
     const std::string& user_agent,
     const NetLogWithSource& source_net_log,
     ProxyDelegate* proxy_delegate)
-    : url_(url),
+    : socket_state_(quic_packet_state::new_datagram_socket()),
+      url_(url),
       proxy_chain_(proxy_chain),
       proxy_delegate_(proxy_delegate),
       user_agent_(user_agent),
@@ -61,7 +64,7 @@ const HttpResponseInfo* QuicProxyDatagramClientSocket::GetConnectResponseInfo()
 }
 
 bool QuicProxyDatagramClientSocket::IsConnectedForTesting() const {
-  return next_state_ == STATE_CONNECT_COMPLETE && stream_handle_->IsOpen();
+  return next_state() == STATE_CONNECT_COMPLETE && stream_handle_->IsOpen();
 }
 
 int QuicProxyDatagramClientSocket::ConnectViaStream(
@@ -82,8 +85,8 @@ int QuicProxyDatagramClientSocket::ConnectViaStream(
   // Register stream to receive HTTP/3 datagrams.
   stream_handle_->RegisterHttp3DatagramVisitor(this);
 
-  DCHECK_EQ(STATE_DISCONNECTED, next_state_);
-  next_state_ = STATE_CALCULATE_HEADERS;
+  DCHECK_EQ(STATE_DISCONNECTED, next_state());
+  SetNextState(STATE_CALCULATE_HEADERS);
 
   int rv = DoLoop(OK);
   if (rv == ERR_IO_PENDING) {
@@ -127,15 +130,13 @@ int QuicProxyDatagramClientSocket::ConnectUsingNetworkAsync(
 }
 
 void QuicProxyDatagramClientSocket::Close() {
+  weak_factory_.InvalidateWeakPtrs();
   connect_callback_.Reset();
   read_callback_.Reset();
   read_buf_len_ = 0;
   read_buf_ = nullptr;
 
-  next_state_ = STATE_DISCONNECTED;
-
-  connect_request_sent_ = false;
-  awaiting_connect_response_ = false;
+  socket_state_->close();
 
   stream_handle_->Reset(quic::QUIC_STREAM_CANCELLED);
 }
@@ -187,15 +188,17 @@ void QuicProxyDatagramClientSocket::OnHttp3Datagram(
     std::move(read_callback_).Run(result);
 
   } else {
-    base::UmaHistogramBoolean(kMaxQueueSizeHistogram,
-                              datagrams_.size() >= kMaxDatagramQueueSize);
-    if (datagrams_.size() >= kMaxDatagramQueueSize) {
+    const bool queued = socket_state_->queue_payload(
+        base::SpanToRustSlice(base::as_byte_span(http_payload)),
+        kMaxDatagramQueueSize);
+    base::UmaHistogramBoolean(kMaxQueueSizeHistogram, !queued);
+    if (!queued) {
       DLOG(WARNING) << "Dropping datagram because queue is full";
       return;
     }
-
-    // If no read callback, store the payload in the queue.
-    datagrams_.emplace(http_payload.data(), http_payload.size());
+    if (test_datagrams_) {
+      test_datagrams_->emplace(http_payload);
+    }
   }
 }
 
@@ -267,7 +270,7 @@ int QuicProxyDatagramClientSocket::Read(IOBuffer* buf,
   CHECK(!read_buf_);
   CHECK(read_buf_len_ == 0);
 
-  if (next_state_ == STATE_DISCONNECTED) {
+  if (next_state() == STATE_DISCONNECTED) {
     return ERR_SOCKET_NOT_CONNECTED;
   }
 
@@ -276,21 +279,13 @@ int QuicProxyDatagramClientSocket::Read(IOBuffer* buf,
     return 0;
   }
 
-  // If there are datagrams available, attempt to read the first one into the
-  // buffer.
-  if (!datagrams_.empty()) {
-    auto& datagram = datagrams_.front();
-    int result;
-    int bytes_read = datagram.size();
-
-    if (datagram.size() > static_cast<std::size_t>(buf_len)) {
-      result = ERR_MSG_TOO_BIG;
-    } else {
-      buf->span().copy_prefix_from(base::as_byte_span(datagram));
-      result = bytes_read;
+  const auto read = socket_state_->read_payload(
+      rust::Slice<uint8_t>(buf->span()), static_cast<size_t>(buf_len));
+  if (read.present) {
+    if (test_datagrams_) {
+      test_datagrams_->pop();
     }
-    datagrams_.pop();
-    return result;
+    return read.result;
   }
 
   // Save read callback so we can call it next time we receive a datagram.
@@ -321,7 +316,7 @@ int QuicProxyDatagramClientSocket::Write(
     const NetworkTrafficAnnotationTag& traffic_annotation) {
   DCHECK(connect_callback_.is_null());
 
-  if (!connect_request_sent_) {
+  if (!socket_state_->request_sent()) {
     return ERR_SOCKET_NOT_CONNECTED;
   }
 
@@ -336,16 +331,41 @@ int QuicProxyDatagramClientSocket::Write(
   return rv;
 }
 
+QuicProxyDatagramClientSocket::State QuicProxyDatagramClientSocket::next_state()
+    const {
+  return static_cast<State>(socket_state_->phase());
+}
+
+void QuicProxyDatagramClientSocket::SetNextState(State state) {
+  static_assert(STATE_DISCONNECTED == 0 && STATE_READ_REPLY == 5 &&
+                STATE_PROCESS_RESPONSE_HEADERS == 7 &&
+                STATE_PROCESS_RESPONSE_CODE == 9 &&
+                STATE_CONNECT_COMPLETE == 10);
+  socket_state_->set_phase(state);
+}
+
+const std::queue<std::string>&
+QuicProxyDatagramClientSocket::GetDatagramsForTesting() {
+  if (!test_datagrams_) {
+    test_datagrams_.emplace();
+    for (const auto& packet : socket_state_->queued_payloads()) {
+      if (packet.bytes.empty()) {
+        test_datagrams_->emplace();
+      } else {
+        test_datagrams_->emplace(packet.bytes.begin(), packet.bytes.end());
+      }
+    }
+  }
+  return *test_datagrams_;
+}
+
 void QuicProxyDatagramClientSocket::OnIOComplete(int result) {
-  DCHECK_NE(STATE_DISCONNECTED, next_state_);
+  DCHECK_NE(STATE_DISCONNECTED, next_state());
 
   // If the client didn't wait for a connect response so that it could
   // immediately start writing, get it ready to resume the full process of
   // tunnel establishment.
-  if (awaiting_connect_response_) {
-    next_state_ = STATE_READ_REPLY;
-    awaiting_connect_response_ = false;
-  }
+  socket_state_->resume_response();
 
   int rv = DoLoop(result);
   if (rv != ERR_IO_PENDING) {
@@ -359,11 +379,10 @@ void QuicProxyDatagramClientSocket::OnIOComplete(int result) {
 }
 
 int QuicProxyDatagramClientSocket::DoLoop(int last_io_result) {
-  DCHECK_NE(next_state_, STATE_DISCONNECTED);
+  DCHECK_NE(next_state(), STATE_DISCONNECTED);
   int rv = last_io_result;
   do {
-    State state = next_state_;
-    next_state_ = STATE_DISCONNECTED;
+    const auto state = static_cast<State>(socket_state_->take_phase());
     // TODO(crbug.com/326437102): Add support for generate auth token request
     // and complete states.
     switch (state) {
@@ -407,13 +426,12 @@ int QuicProxyDatagramClientSocket::DoLoop(int last_io_result) {
       default:
         NOTREACHED() << "bad state";
     }
-  } while (rv != ERR_IO_PENDING && next_state_ != STATE_DISCONNECTED &&
-           next_state_ != STATE_CONNECT_COMPLETE);
+  } while (socket_state_->continue_connect(rv));
   return rv;
 }
 
 int QuicProxyDatagramClientSocket::DoCalculateHeaders() {
-  next_state_ = STATE_CALCULATE_HEADERS_COMPLETE;
+  SetNextState(STATE_CALCULATE_HEADERS_COMPLETE);
 
   proxy_delegate_headers_.Clear();
 
@@ -440,7 +458,7 @@ int QuicProxyDatagramClientSocket::DoCalculateHeadersComplete(int result) {
   if (result != OK) {
     return result;
   }
-  next_state_ = STATE_SEND_REQUEST;
+  SetNextState(STATE_SEND_REQUEST);
 
   // TODO(crbug.com/326437102):  Add Proxy-Authentication headers.
 
@@ -450,7 +468,7 @@ int QuicProxyDatagramClientSocket::DoCalculateHeadersComplete(int result) {
 }
 
 int QuicProxyDatagramClientSocket::DoSendRequest() {
-  next_state_ = STATE_SEND_REQUEST_COMPLETE;
+  SetNextState(STATE_SEND_REQUEST_COMPLETE);
 
   if (!url_.has_host()) {
     return ERR_ADDRESS_INVALID;
@@ -485,16 +503,12 @@ int QuicProxyDatagramClientSocket::DoSendRequest() {
 
   int result = stream_handle_->WriteHeaders(std::move(headers), /*fin=*/false,
                                             /*ack_notifier_delegate=*/nullptr);
-  connect_request_sent_ = true;
+  socket_state_->mark_sent();
   return result;
 }
 
 int QuicProxyDatagramClientSocket::DoSendRequestComplete(int result) {
-  if (result >= 0) {
-    // Wait for HEADERS frame from the server
-    next_state_ = STATE_READ_REPLY;  // STATE_READ_REPLY_COMPLETE;
-    result = OK;
-  }
+  result = socket_state_->send_result(result);
 
   if (result >= 0 || result == ERR_IO_PENDING) {
     // Emit extra event so can use the same events as HttpProxyClientSocket.
@@ -505,7 +519,7 @@ int QuicProxyDatagramClientSocket::DoSendRequestComplete(int result) {
 }
 
 int QuicProxyDatagramClientSocket::DoReadReply() {
-  next_state_ = STATE_READ_REPLY_COMPLETE;
+  SetNextState(STATE_READ_REPLY_COMPLETE);
 
   int rv = stream_handle_->ReadInitialHeaders(
       &response_header_block_,
@@ -521,8 +535,7 @@ int QuicProxyDatagramClientSocket::DoReadReply() {
     if (base::FeatureList::IsEnabled(
             net::features::kUseQuicProxiesWithoutWaitingForConnectResponse) &&
         stream_handle_->SupportsH3Datagram()) {
-      next_state_ = STATE_CONNECT_COMPLETE;
-      awaiting_connect_response_ = true;
+      socket_state_->defer_response();
       return OK;
     }
 
@@ -536,11 +549,10 @@ int QuicProxyDatagramClientSocket::DoReadReply() {
 }
 
 int QuicProxyDatagramClientSocket::DoReadReplyComplete(int result) {
-  if (result < 0) {
-    return result;
+  const int rv = socket_state_->read_result(result);
+  if (rv != OK) {
+    return rv;
   }
-
-  next_state_ = STATE_PROCESS_RESPONSE_HEADERS;
 
   NetLogResponseHeaders(
       net_log_, NetLogEventType::HTTP_TRANSACTION_READ_TUNNEL_RESPONSE_HEADERS,
@@ -550,7 +562,7 @@ int QuicProxyDatagramClientSocket::DoReadReplyComplete(int result) {
 }
 
 int QuicProxyDatagramClientSocket::DoProcessResponseHeaders() {
-  next_state_ = STATE_PROCESS_RESPONSE_HEADERS_COMPLETE;
+  SetNextState(STATE_PROCESS_RESPONSE_HEADERS_COMPLETE);
 
   // TODO(crbug.com/326437102): Add case for Proxy Authentication.
   if (proxy_delegate_) {
@@ -566,25 +578,11 @@ int QuicProxyDatagramClientSocket::DoProcessResponseHeaders() {
 int QuicProxyDatagramClientSocket::DoProcessResponseHeadersComplete(
     int result) {
   DCHECK_NE(ERR_IO_PENDING, result);
-  if (result != OK) {
-    return result;
-  }
-
-  next_state_ = STATE_PROCESS_RESPONSE_CODE;
-  return OK;
+  return socket_state_->header_result(result);
 }
 
 int QuicProxyDatagramClientSocket::DoProcessResponseCode() {
-  switch (response_.headers->response_code()) {
-    case 200:  // OK
-      next_state_ = STATE_CONNECT_COMPLETE;
-      return OK;
-
-    default:
-      // Ignore response to avoid letting the proxy impersonate the target
-      // server.  (See http://crbug.com/137891.)
-      return ERR_TUNNEL_CONNECTION_FAILED;
-  }
+  return socket_state_->response_code(response_.headers->response_code());
 }
 
 void QuicProxyDatagramClientSocket::OnReadResponseHeadersComplete(int result) {

@@ -64,5 +64,15 @@ TEST_F(QuicClockSkewDetectorTest, LargeOffsetThenSmallOffset) {
       start_ticks_time_ + small_delta, start_wall_time_ + delta + small_delta));
 }
 
+TEST_F(QuicClockSkewDetectorTest, ExactThresholdAndIndependentCopy) {
+  QuicClockSkewDetector copy = detector_;
+  EXPECT_TRUE(detector_.ClockSkewDetected(start_ticks_time_,
+                                          start_wall_time_ + base::Seconds(1)));
+  EXPECT_FALSE(detector_.ClockSkewDetected(
+      start_ticks_time_, start_wall_time_ + base::Seconds(1)));
+  EXPECT_TRUE(copy.ClockSkewDetected(start_ticks_time_,
+                                     start_wall_time_ + base::Seconds(1)));
+}
+
 }  // namespace
 }  // namespace net::test

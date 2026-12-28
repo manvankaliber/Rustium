@@ -15,6 +15,7 @@
 #include "net/base/net_errors.h"
 #include "net/dns/host_resolver.h"
 #include "net/http/http_auth_challenge_tokenizer.h"
+#include "net/http/http_auth_flow.rs.h"
 #include "net/http/http_auth_handler.h"
 #include "net/http/http_auth_handler_factory.h"
 #include "net/http/http_auth_scheme.h"
@@ -56,6 +57,7 @@ void HttpAuth::ChooseBestChallenge(
 
   // Choose the challenge whose authentication handler gives the maximum score.
   std::unique_ptr<HttpAuthHandler> best;
+  http_auth_flow::Rank rank{.have_best = false, .best_score = 0};
   const auto header_name = GetChallengeHeaderName(target);
   std::optional<std::string_view> cur_challenge;
   size_t iter = 0;
@@ -70,9 +72,18 @@ void HttpAuth::ChooseBestChallenge(
               << " Challenge: " << *cur_challenge;
       continue;
     }
-    if (cur.get() && (!best.get() || best->score() < cur->score()) &&
-        !disabled_schemes.contains(cur->auth_scheme())) {
-      best.swap(cur);
+    if (cur) {
+      // A factory may retain an observer of an already-created handler.
+      // Re-read its current score after each factory call.
+      rank.have_best = best != nullptr;
+      if (best) {
+        rank.best_score = best->score();
+      }
+      if (http_auth_flow::rank_candidate(
+              rank, cur->score(),
+              disabled_schemes.contains(cur->auth_scheme()))) {
+        best.swap(cur);
+      }
     }
   }
   handler->swap(best);
@@ -99,12 +110,16 @@ HttpAuth::AuthorizationResult HttpAuth::HandleChallengeResponse(
   std::optional<std::string_view> challenge;
   HttpAuth::AuthorizationResult authorization_result =
       HttpAuth::AUTHORIZATION_RESULT_INVALID;
+  auto scan = http_auth_flow::new_scan();
   while ((challenge = response_headers.EnumerateHeader(&iter, header_name))) {
     HttpAuthChallengeTokenizer challenge_tokens(*challenge);
-    if (challenge_tokens.auth_scheme() != current_scheme_name)
+    if (!http_auth_flow::scan_offer(
+            scan, challenge_tokens.auth_scheme() == current_scheme_name)) {
       continue;
+    }
     authorization_result = handler->HandleAnotherChallenge(&challenge_tokens);
-    if (authorization_result != HttpAuth::AUTHORIZATION_RESULT_INVALID) {
+    if (http_auth_flow::scan_result(scan, authorization_result,
+                                    HttpAuth::AUTHORIZATION_RESULT_INVALID)) {
       *challenge_used = *challenge;
       return authorization_result;
     }

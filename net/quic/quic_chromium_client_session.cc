@@ -65,6 +65,7 @@
 #include "net/quic/quic_server_info.h"
 #include "net/quic/quic_session_attempt_manager.h"
 #include "net/quic/quic_session_pool.h"
+#include "net/quic/quic_session_state.rs.h"
 #include "net/socket/datagram_client_socket.h"
 #include "net/spdy/multiplexed_session_creation_initiator.h"
 #include "net/spdy/spdy_http_utils.h"
@@ -661,7 +662,7 @@ int QuicChromiumClientSession::Handle::RequestStream(
     const NetworkTrafficAnnotationTag& traffic_annotation) {
   DCHECK(!stream_request_);
 
-  if (!session_ || session_->going_away_) {
+  if (!session_ || session_->session_state_->going_away()) {
     return ERR_CONNECTION_CLOSED;
   }
 
@@ -764,6 +765,7 @@ QuicChromiumClientSession::StreamRequest::StreamRequest(
     const NetworkTrafficAnnotationTag& traffic_annotation)
     : session_(session),
       requires_confirmation_(requires_confirmation),
+      request_state_(quic_session_state::new_stream_request()),
       traffic_annotation_(traffic_annotation) {}
 
 QuicChromiumClientSession::StreamRequest::~StreamRequest() {
@@ -782,7 +784,7 @@ int QuicChromiumClientSession::StreamRequest::StartRequest(
     return ERR_CONNECTION_CLOSED;
   }
 
-  next_state_ = STATE_WAIT_FOR_CONFIRMATION;
+  request_state_->start();
   int rv = DoLoop(OK);
   if (rv == ERR_IO_PENDING) {
     callback_ = std::move(callback);
@@ -799,7 +801,8 @@ QuicChromiumClientSession::StreamRequest::ReleaseStream() {
 
 void QuicChromiumClientSession::StreamRequest::OnRequestCompleteSuccess(
     std::unique_ptr<QuicChromiumClientStream::Handle> stream) {
-  DCHECK_EQ(STATE_REQUEST_STREAM_COMPLETE, next_state_);
+  DCHECK_EQ(quic_session_state::StreamPhase::OpenComplete,
+            request_state_->phase());
 
   stream_ = std::move(stream);
   // This method is called even when the request completes synchronously.
@@ -810,7 +813,8 @@ void QuicChromiumClientSession::StreamRequest::OnRequestCompleteSuccess(
 
 void QuicChromiumClientSession::StreamRequest::OnRequestCompleteFailure(
     int rv) {
-  DCHECK_EQ(STATE_REQUEST_STREAM_COMPLETE, next_state_);
+  DCHECK_EQ(quic_session_state::StreamPhase::OpenComplete,
+            request_state_->phase());
   // This method is called even when the request completes synchronously.
   if (callback_) {
     // Avoid re-entrancy if the callback calls into the session.
@@ -839,64 +843,45 @@ void QuicChromiumClientSession::StreamRequest::DoCallback(int rv) {
 }
 
 int QuicChromiumClientSession::StreamRequest::DoLoop(int rv) {
+  using quic_session_state::StreamPhase;
   do {
-    State state = next_state_;
-    next_state_ = STATE_NONE;
-    switch (state) {
-      case STATE_WAIT_FOR_CONFIRMATION:
+    switch (request_state_->step(rv)) {
+      case StreamPhase::Wait:
         CHECK_EQ(OK, rv);
         rv = DoWaitForConfirmation();
         break;
-      case STATE_WAIT_FOR_CONFIRMATION_COMPLETE:
-        rv = DoWaitForConfirmationComplete(rv);
+      case StreamPhase::WaitComplete:
+        DCHECK_NE(ERR_IO_PENDING, rv);
+        if (rv >= 0) {
+          rv = OK;
+        }
         break;
-      case STATE_REQUEST_STREAM:
+      case StreamPhase::Open:
         CHECK_EQ(OK, rv);
         rv = DoRequestStream();
         break;
-      case STATE_REQUEST_STREAM_COMPLETE:
-        rv = DoRequestStreamComplete(rv);
+      case StreamPhase::OpenComplete:
+        DCHECK(rv == OK || !stream_);
         break;
-      default:
-        NOTREACHED() << "next_state_: " << next_state_;
+      case StreamPhase::Idle:
+        NOTREACHED();
+        break;
     }
-  } while (next_state_ != STATE_NONE && next_state_ && rv != ERR_IO_PENDING);
-
+  } while (request_state_->continue_request(rv));
   return rv;
 }
 
 int QuicChromiumClientSession::StreamRequest::DoWaitForConfirmation() {
-  next_state_ = STATE_WAIT_FOR_CONFIRMATION_COMPLETE;
-  if (requires_confirmation_) {
-    return session_->WaitForHandshakeConfirmation(
-        base::BindOnce(&QuicChromiumClientSession::StreamRequest::OnIOComplete,
-                       weak_factory_.GetWeakPtr()));
+  if (!requires_confirmation_) {
+    return OK;
   }
-
-  return OK;
-}
-
-int QuicChromiumClientSession::StreamRequest::DoWaitForConfirmationComplete(
-    int rv) {
-  DCHECK_NE(ERR_IO_PENDING, rv);
-  if (rv < 0) {
-    return rv;
-  }
-
-  next_state_ = STATE_REQUEST_STREAM;
-  return OK;
+  return session_->WaitForHandshakeConfirmation(
+      base::BindOnce(&QuicChromiumClientSession::StreamRequest::OnIOComplete,
+                     weak_factory_.GetWeakPtr()));
 }
 
 int QuicChromiumClientSession::StreamRequest::DoRequestStream() {
-  next_state_ = STATE_REQUEST_STREAM_COMPLETE;
-
   return session_->TryCreateStream(this);
-}
-
-int QuicChromiumClientSession::StreamRequest::DoRequestStreamComplete(int rv) {
-  DCHECK(rv == OK || !stream_);
-
-  return rv;
 }
 
 QuicChromiumClientSession::QuicChromiumPathValidationContext::
@@ -1132,6 +1117,7 @@ QuicChromiumClientSession::QuicChromiumClientSession(
       ssl_config_service_(ssl_config_service),
       server_info_(std::move(server_info)),
       enable_origin_frame_(enable_origin_frame),
+      session_state_(quic_session_state::new_session(default_network)),
       task_runner_(task_runner),
       net_log_(NetLogWithSource::Make(net_log.net_log(),
                                       NetLogSourceType::QUIC_SESSION)),
@@ -1149,7 +1135,6 @@ QuicChromiumClientSession::QuicChromiumClientSession(
       allow_server_preferred_address_(allow_server_preferred_address),
       session_creation_initiator_(session_creation_initiator),
       quic_connection_reuse_details_(quic_connection_reuse_details) {
-  default_network_ = default_network;
   auto* socket_raw = socket.get();
   packet_readers_.push_back(std::make_unique<QuicChromiumPacketReader>(
       std::move(socket), clock, this, yield_after_packets, yield_after_duration,
@@ -1203,7 +1188,7 @@ QuicChromiumClientSession::~QuicChromiumClientSession() {
   DCHECK(waiting_for_confirmation_callbacks_.empty());
   DCHECK(!HasActiveRequestStreams());
   DCHECK(handles_.empty());
-  if (!stream_requests_.empty()) {
+  if (session_state_->pending_count() != 0) {
     // The session must be closed before it is destroyed.
     CancelAllRequests(ERR_UNEXPECTED);
   }
@@ -1364,11 +1349,11 @@ void QuicChromiumClientSession::OnOriginFrame(const quic::OriginFrame& frame) {
 }
 
 void QuicChromiumClientSession::AddHandle(Handle* handle) {
-  if (going_away_) {
+  if (session_state_->going_away()) {
     handle->OnSessionClosed(
         connection()->version(), ERR_UNEXPECTED, error(), source_,
-        port_migration_detected_, quic_connection_migration_attempted_,
-        quic_connection_migration_successful_, GetConnectTiming(),
+        port_migration_detected_, session_state_->migration_attempted(),
+        session_state_->migration_succeeded(), GetConnectTiming(),
         WasConnectionEverUsed(), migration_info_);
     return;
   }
@@ -1433,7 +1418,7 @@ int QuicChromiumClientSession::TryCreateStream(StreamRequest* request) {
     return ERR_CONNECTION_CLOSED;
   }
 
-  if (going_away_) {
+  if (session_state_->going_away()) {
     return ERR_CONNECTION_CLOSED;
   }
 
@@ -1453,18 +1438,33 @@ int QuicChromiumClientSession::TryCreateStream(StreamRequest* request) {
   }
 
   request->pending_start_time_ = tick_clock_->NowTicks();
-  stream_requests_.push_back(request);
+  QueueStreamRequest(request);
   UMA_HISTOGRAM_COUNTS_1000("Net.QuicSession.NumPendingStreamRequests",
-                            stream_requests_.size());
+                            session_state_->pending_count());
   return ERR_IO_PENDING;
 }
 
+void QuicChromiumClientSession::QueueStreamRequest(StreamRequest* request) {
+  const uintptr_t id = reinterpret_cast<uintptr_t>(request);
+  CHECK(stream_request_handles_.emplace(id, request).second);
+  session_state_->queue_request(id);
+}
+
+QuicChromiumClientSession::StreamRequest*
+QuicChromiumClientSession::TakeStreamRequest() {
+  const uintptr_t id = session_state_->take_request();
+  if (id == 0) {
+    return nullptr;
+  }
+  auto entry = stream_request_handles_.extract(id);
+  CHECK(!entry.empty());
+  return entry.mapped().get();
+}
+
 void QuicChromiumClientSession::CancelRequest(StreamRequest* request) {
-  // Remove |request| from the queue while preserving the order of the
-  // other elements.
-  auto it = std::ranges::find(stream_requests_, request);
-  if (it != stream_requests_.end()) {
-    it = stream_requests_.erase(it);
+  const uintptr_t id = reinterpret_cast<uintptr_t>(request);
+  if (session_state_->cancel_request(id)) {
+    CHECK_EQ(stream_request_handles_.erase(id), 1u);
   }
 }
 
@@ -1483,7 +1483,7 @@ bool QuicChromiumClientSession::ShouldCreateOutgoingBidirectionalStream() {
              << "Already received goaway.";
     return false;
   }
-  if (going_away_) {
+  if (session_state_->going_away()) {
     return false;
   }
   return true;
@@ -1621,23 +1621,19 @@ int QuicChromiumClientSession::CryptoConnect(CompletionOnceCallback callback) {
       break;
   }
 
-  if (!crypto_stream_->CryptoConnect()) {
-    return ERR_QUIC_HANDSHAKE_FAILED;
-  }
-
-  if (OneRttKeysAvailable()) {
+  const bool started = crypto_stream_->CryptoConnect();
+  const bool confirmed = started && OneRttKeysAvailable();
+  const bool encryption = started && !confirmed && !require_confirmation_ &&
+                          IsEncryptionEstablished();
+  const int result = quic_session_state::handshake_result(
+      started, confirmed, require_confirmation_, encryption);
+  if (confirmed) {
     connect_timing_.connect_end = tick_clock_->NowTicks();
-    return OK;
   }
-
-  // Unless we require handshake confirmation, activate the session if
-  // we have established initial encryption.
-  if (!require_confirmation_ && IsEncryptionEstablished()) {
-    return OK;
+  if (result == ERR_IO_PENDING) {
+    callback_ = std::move(callback);
   }
-
-  callback_ = std::move(callback);
-  return ERR_IO_PENDING;
+  return result;
 }
 
 int QuicChromiumClientSession::GetNumSentClientHellos() const {
@@ -1672,7 +1668,7 @@ bool QuicChromiumClientSession::ShouldCreateIncomingStream(
              << "Already received goaway.";
     return false;
   }
-  if (going_away_) {
+  if (session_state_->going_away()) {
     return false;
   }
   if (quic::QuicUtils::IsClientInitiatedStreamId(
@@ -1745,7 +1741,7 @@ void QuicChromiumClientSession::OnStreamClosed(quic::QuicStreamId stream_id) {
 bool QuicChromiumClientSession::ShouldKeepConnectionAlive() const {
   // If the session is going away, we only keep it alive if there are
   // outstanding requests (handled by the base class).
-  if (going_away_) {
+  if (session_state_->going_away()) {
     return quic::QuicSpdyClientSessionBase::ShouldKeepConnectionAlive();
   }
   // `quic::QuicSpdyClientSessionBase::ShouldKeepConnectionAlive` returns true
@@ -1759,17 +1755,17 @@ bool QuicChromiumClientSession::ShouldKeepConnectionAlive() const {
 void QuicChromiumClientSession::OnCanCreateNewOutgoingStream(
     bool unidirectional) {
   while (CanOpenNextOutgoingBidirectionalStream() &&
-         !stream_requests_.empty() &&
-         crypto_stream_->encryption_established() && !goaway_received() &&
-         !going_away_ && connection()->connected()) {
-    StreamRequest* request = stream_requests_.front();
+         session_state_->pending_count() != 0 &&
+         session_state_->next_stream_allowed(
+             crypto_stream_->encryption_established(), goaway_received(),
+             connection()->connected())) {
+    StreamRequest* request = TakeStreamRequest();
     // TODO(ckrasic) - analyze data and then add logic to mark QUIC
     // broken if wait times are excessive.
     base::TimeDelta pending_wait_time =
         tick_clock_->NowTicks() - request->pending_start_time_;
     UMA_HISTOGRAM_TIMES("Net.QuicSession.PendingStreamsWaitTime",
                         pending_wait_time);
-    stream_requests_.pop_front();
 
 #if BUILDFLAG(ENABLE_WEBSOCKETS)
     if (request->for_websockets_) {
@@ -2351,7 +2347,8 @@ void QuicChromiumClientSession::OnSuccessfulVersionNegotiation(
 int QuicChromiumClientSession::HandleWriteError(
     int error_code,
     scoped_refptr<QuicChromiumPacketWriter::ReusableIOBuffer> packet) {
-  current_migration_cause_ = QuicMigrationAttemptCause::kOnWriteError;
+  session_state_->set_migration_cause(
+      static_cast<int>(QuicMigrationAttemptCause::kOnWriteError));
 
   base::UmaHistogramSparse("Net.QuicSession.WriteError", -error_code);
   if (OneRttKeysAvailable()) {
@@ -2402,9 +2399,9 @@ int QuicChromiumClientSession::HandleWriteError(
       FROM_HERE,
       base::BindOnce(&QuicChromiumClientSession::MigrateSessionOnWriteError,
                      weak_factory_.GetWeakPtr(), error_code,
-                     packet_writer_generation_));
+                     session_state_->writer_generation()));
 
-  ignore_read_error_ = true;
+  session_state_->mark_ignore_reads();
 
   // Cause the packet writer to return ERR_IO_PENDING and block so
   // that the actual migration happens from the message loop instead
@@ -2418,8 +2415,7 @@ void QuicChromiumClientSession::MigrateSessionOnWriteError(
   DCHECK(migrate_session_on_network_change_v2_);
   // If the writer is no longer actively in use, or a session migration has
   // started from MigrateNetworkImmediately, abort this migration attempt.
-  if (writer_generation != packet_writer_generation_ ||
-      pending_migrate_network_immediately_) {
+  if (!session_state_->allow_posted_write_migration(writer_generation)) {
     return;
   }
 
@@ -2435,7 +2431,8 @@ void QuicChromiumClientSession::MigrateSessionOnWriteError(
     return;
   }
 
-  current_migration_cause_ = QuicMigrationAttemptCause::kOnWriteError;
+  session_state_->set_migration_cause(
+      static_cast<int>(QuicMigrationAttemptCause::kOnWriteError));
 
   if (migrate_idle_session_ && CheckIdleTimeExceedsIdleMigrationPeriod()) {
     QuicMigrationAttemptContext::RecordIneligible(
@@ -2481,9 +2478,9 @@ void QuicChromiumClientSession::MigrateSessionOnWriteError(
     return;
   }
 
-  if (GetCurrentNetwork() == default_network_ &&
-      current_migrations_to_non_default_network_on_write_error_ >=
-          max_migrations_to_non_default_network_on_write_error_) {
+  if (session_state_->write_limit_reached(
+          GetCurrentNetwork(),
+          max_migrations_to_non_default_network_on_write_error_)) {
     QuicMigrationAttemptContext::RecordIneligible(
         QuicMigrationAttemptCause::kOnWriteError,
         QuicMigrationAttemptIneligibleReason::kTooManyMigrations);
@@ -2495,12 +2492,12 @@ void QuicChromiumClientSession::MigrateSessionOnWriteError(
         quic::ConnectionCloseBehavior::SILENT_CLOSE);
     return;
   }
-  current_migrations_to_non_default_network_on_write_error_++;
+  session_state_->count_write_migration();
 
   net_log_.BeginEventWithStringParams(
       NetLogEventType::QUIC_CONNECTION_MIGRATION_TRIGGERED, "trigger",
       "WriteError");
-  pending_migrate_session_on_write_error_ = true;
+  session_state_->set_pending_write_migration(true);
   MaybeMigrateWithoutProbing(
       QuicMigrationAttemptCause::kOnWriteError, new_network,
       connection()->peer_address(),
@@ -2514,7 +2511,7 @@ void QuicChromiumClientSession::MigrateSessionOnWriteError(
 void QuicChromiumClientSession::FinishMigrateSessionOnWriteError(
     handles::NetworkHandle new_network,
     MigrationResult result) {
-  pending_migrate_session_on_write_error_ = false;
+  session_state_->set_pending_write_migration(false);
   if (result == MigrationResult::FAILURE) {
     // Close the connection if migration failed. Do not cause a
     // connection close packet to be sent since socket may be borked.
@@ -2523,7 +2520,7 @@ void QuicChromiumClientSession::FinishMigrateSessionOnWriteError(
                                   quic::ConnectionCloseBehavior::SILENT_CLOSE);
     return;
   }
-  if (new_network != default_network_) {
+  if (new_network != session_state_->default_network()) {
     StartMigrateBackToDefaultNetworkTimer(
         QuicMigrationAttemptCause::kOnMigrateBackToDefaultNetwork,
         base::Seconds(kMinRetryTimeForDefaultNetworkSecs));
@@ -2547,10 +2544,12 @@ void QuicChromiumClientSession::OnNoNewNetwork(
   // If a previous migration attempt is already waiting for a new network, the
   // cause is updated to the most recent signal (matching historical behavior),
   // while keeping its start time and timer to measure the true total wait time.
-  wait_for_new_network_cause_ = migration_cause;
-  if (!wait_for_new_network_timer_.IsRunning()) {
-    CHECK(wait_for_new_network_start_time_.is_null());
-    wait_for_new_network_start_time_ = tick_clock_->NowTicks();
+  const bool start_timer = !wait_for_new_network_timer_.IsRunning();
+  session_state_->begin_wait(
+      static_cast<int>(migration_cause), start_timer,
+      start_timer ? tick_clock_->NowTicks().since_origin().InMicroseconds()
+                  : 0);
+  if (start_timer) {
     base::TimeDelta timeout =
         features::kQuicWaitForNewNetworkTimeoutParam.Get();
 
@@ -2565,19 +2564,19 @@ void QuicChromiumClientSession::OnNoNewNetwork(
 void QuicChromiumClientSession::ResetWaitForNewNetworkState(
     std::optional<QuicMigrationAttemptCause> superseded_by_cause) {
   wait_for_new_network_timer_.Stop();
-  if (wait_for_new_network_cause_.has_value() &&
-      superseded_by_cause.has_value()) {
-    QuicMigrationAttemptContext::RecordSuperseded(*wait_for_new_network_cause_,
-                                                  *superseded_by_cause);
+  const bool was_waiting = session_state_->waiting();
+  const auto previous = session_state_->clear_wait();
+  if (was_waiting && superseded_by_cause.has_value()) {
+    QuicMigrationAttemptContext::RecordSuperseded(
+        static_cast<QuicMigrationAttemptCause>(previous.cause),
+        *superseded_by_cause);
   }
-  wait_for_new_network_cause_.reset();
-  wait_for_new_network_start_time_ = base::TimeTicks();
 }
 
 void QuicChromiumClientSession::WriteToNewSocket() {
-  // Set |send_packet_after_migration_| to true so that a packet will be
-  // sent when the writer becomes unblocked.
-  send_packet_after_migration_ = true;
+  // Set |session_state_->send_after_migration()| to true so that a packet will
+  // be sent when the writer becomes unblocked.
+  session_state_->set_send_after_migration(true);
 
   DVLOG(1) << "Cancel force blocking the packet writer";
   // Notify writer that it is no longer forced blocked, which may call
@@ -2591,9 +2590,10 @@ void QuicChromiumClientSession::OnMigrationTimeout() {
   // sets `wait_for_new_network_cause_`) and is always stopped in
   // `ResetWaitForNewNetworkState()` whenever `wait_for_new_network_cause_` is
   // cleared.
-  CHECK(wait_for_new_network_cause_.has_value());
+  CHECK(session_state_->waiting());
 
-  QuicMigrationAttemptCause migration_cause = *wait_for_new_network_cause_;
+  const auto migration_cause = static_cast<QuicMigrationAttemptCause>(
+      session_state_->wait_state().cause);
   ResetWaitForNewNetworkState(/*superseded_by_cause=*/std::nullopt);
 
   net_log_.AddEvent(
@@ -2603,13 +2603,11 @@ void QuicChromiumClientSession::OnMigrationTimeout() {
       migration_cause,
       QuicMigrationAttemptIneligibleReason::kNoAlternateNetwork);
 
-  int net_error = migration_cause ==
-                          QuicMigrationAttemptCause::
-                              kWaitForNewNetworkPostNetworkDisconnected
-                      ? ERR_INTERNET_DISCONNECTED
-                      : ERR_NETWORK_CHANGED;
+  const int net_error =
+      quic_session_state::timeout_error(static_cast<int>(migration_cause));
 
-  current_migration_cause_ = QuicMigrationAttemptCause::kUnknown;
+  session_state_->set_migration_cause(
+      static_cast<int>(QuicMigrationAttemptCause::kUnknown));
 
   CloseSessionOnError(net_error, quic::QUIC_CONNECTION_MIGRATION_NO_NEW_NETWORK,
                       quic::ConnectionCloseBehavior::SILENT_CLOSE);
@@ -2732,19 +2730,19 @@ void QuicChromiumClientSession::OnConnectionMigrationProbeSucceeded(
       "migrate_to_network", network);
   num_migrations_++;
   LogMigrationSuccess(connection_id());
-  if (network == default_network_) {
+  if (network == session_state_->default_network()) {
     DVLOG(1) << "Client successfully migrated to default network: "
-             << default_network_;
+             << session_state_->default_network();
     CancelMigrateBackToDefaultNetworkTimer();
     return;
   }
 
   DVLOG(1) << "Client successfully got off default network after "
            << "successful probing network: " << network << ".";
-  current_migrations_to_non_default_network_on_path_degrading_++;
+  session_state_->count_path_migration();
   if (!migrate_back_to_default_timer_.IsRunning()) {
-    current_migration_cause_ =
-        QuicMigrationAttemptCause::kOnMigrateBackToDefaultNetwork;
+    session_state_->set_migration_cause(static_cast<int>(
+        QuicMigrationAttemptCause::kOnMigrateBackToDefaultNetwork));
     // Session gets off the |default_network|, stay on |network| for now but
     // try to migrate back to default network after 1 second.
     StartMigrateBackToDefaultNetworkTimer(
@@ -2798,8 +2796,8 @@ void QuicChromiumClientSession::LogProbeFailure(
     // Probing failure can be ignored.
     DVLOG(1) << "Connectivity probing failed on <network: " << network
              << ", peer_address: " << peer_address.ToString() << ">.";
-    DVLOG_IF(1, network == default_network_ &&
-                    GetCurrentNetwork() != default_network_)
+    DVLOG_IF(1, network == session_state_->default_network() &&
+                    GetCurrentNetwork() != session_state_->default_network())
         << "Client probing failed on the default network, still using "
            "non-default network.";
   }
@@ -2880,36 +2878,24 @@ void QuicChromiumClientSession::OnNetworkConnected(
     return;
   }
 
-  if (wait_for_new_network_cause_.has_value() ||
-      connection()->IsPathDegrading()) {
+  if (session_state_->waiting() || connection()->IsPathDegrading()) {
     net_log_.AddEventWithInt64Params(
         NetLogEventType::QUIC_CONNECTION_MIGRATION_ON_NETWORK_CONNECTED,
         "connected_network", network);
   }
-  if (wait_for_new_network_cause_.has_value()) {
-    if (network == GetCurrentNetwork()) {
-      // In theory, `OnNetworkConnected` should only be called for a newly
-      // connected network, which should never have a network_handle that
-      // matches a previously connected network. Having said that, in practice,
-      // histograms data (`kAlreadyOnTargetNetwork` in
-      // `Net.Quic.Migration.Attempt.Ineligible.ByTrigger.*`) show that this can
-      // happen, especially when waiting after a write error (where
-      // `GetCurrentNetwork()` never disconnected and a queued or duplicate
-      // `OnNetworkConnected` notification arrives for it).
-      //
-      // Proceeding here would call `ResetWaitForNewNetworkState()` (stopping
-      // the wait timer) and fail to migrate in `MigrateNetworkImmediately()`.
-      // To err on the safe side, and preserve pre-existing behavior, ignore
-      // notifications for the current network and keep waiting for an alternate
-      // one until the wait timer expires.
-      //
-      // Note: We should take a closer look into why this is really happening.
-      return;
-    }
-    QuicMigrationAttemptCause migration_cause = *wait_for_new_network_cause_;
-    CHECK(!wait_for_new_network_start_time_.is_null());
-    base::TimeDelta duration =
-        tick_clock_->NowTicks() - wait_for_new_network_start_time_;
+  // A queued or duplicate signal for the current network must leave the
+  // wait-for-alternate-network timer intact.
+  const auto signal = session_state_->network_connected(
+      session_state_->waiting() ? GetCurrentNetwork() : network, network,
+      !session_state_->waiting() && connection()->IsPathDegrading());
+  if (signal == quic_session_state::NetworkSignal::MigrateWaiting) {
+    const auto migration_cause = static_cast<QuicMigrationAttemptCause>(
+        session_state_->wait_state().cause);
+    const auto started =
+        base::TimeTicks() +
+        base::Microseconds(session_state_->wait_state().started);
+    CHECK(!started.is_null());
+    base::TimeDelta duration = tick_clock_->NowTicks() - started;
     // An alternate network connected while waiting; exit the waiting state
     // (stopping the timeout timer) without recording it as superseded, as the
     // waiting attempt itself is now proceeding via `MigrateNetworkImmediately`.
@@ -2921,13 +2907,13 @@ void QuicChromiumClientSession::OnNetworkConnected(
         "network", network);
     if (migration_cause ==
         QuicMigrationAttemptCause::kWaitForNewNetworkPostWriteError) {
-      current_migrations_to_non_default_network_on_write_error_++;
+      session_state_->count_write_migration();
     }
     // `wait_for_new_network_cause_` was set, there was no working network
     // previously. `network` is now the only possible candidate, migrate
     // immediately.
     MigrateNetworkImmediately(migration_cause, network);
-  } else if (connection()->IsPathDegrading()) {
+  } else if (signal == quic_session_state::NetworkSignal::Probe) {
     MaybeMigrateToAlternateNetworkOnPathDegrading(
         QuicMigrationAttemptCause::kNewNetworkConnectedPostPathDegrading);
   }
@@ -2954,10 +2940,11 @@ void QuicChromiumClientSession::OnNetworkDisconnectedV2(
       ProbingCancellationReason::kNetworkDisconnected,
       /*superseded_cause=*/std::nullopt);
 
-  if (disconnected_network == default_network_) {
-    DVLOG(1) << "Default network: " << default_network_ << " is disconnected.";
-    default_network_ = handles::kInvalidNetworkHandle;
-    current_migrations_to_non_default_network_on_write_error_ = 0;
+  if (disconnected_network == session_state_->default_network()) {
+    DVLOG(1) << "Default network: " << session_state_->default_network()
+             << " is disconnected.";
+    session_state_->set_default_network(handles::kInvalidNetworkHandle);
+    session_state_->reset_write_migrations();
   }
 
   // Ignore the signal if the current active network is not affected.
@@ -2969,14 +2956,14 @@ void QuicChromiumClientSession::OnNetworkDisconnectedV2(
 
   if (base::FeatureList::IsEnabled(
           features::kQuicMigrationIgnoreDisconnectSignalDuringProbing) &&
-      current_migration_cause_ ==
-          QuicMigrationAttemptCause::kOnNetworkMadeDefault) {
+      session_state_->migration_cause() ==
+          static_cast<int>(QuicMigrationAttemptCause::kOnNetworkMadeDefault)) {
     DVLOG(1) << "Ignoring a network disconnection signal because a "
                 "connection migration is happening on the default network.";
     return;
   }
 
-  current_migration_cause_ = QuicMigrationAttemptCause::kOnNetworkDisconnected;
+  session_state_->set_migration_cause(static_cast<int>(QuicMigrationAttemptCause::kOnNetworkDisconnected));
   if (!OneRttKeysAvailable()) {
     QuicMigrationAttemptContext::RecordIneligible(
         QuicMigrationAttemptCause::kOnNetworkDisconnected,
@@ -3013,7 +3000,7 @@ void QuicChromiumClientSession::OnNetworkMadeDefault(
     handles::NetworkHandle new_network) {
   if (base::FeatureList::IsEnabled(
           features::kQuicIgnoreRedundantOnNetworkMadeDefault) &&
-      default_network_ == new_network) {
+      session_state_->default_network() == new_network) {
     return;
   }
   migration_info_.event_count.default_network_changed_num++;
@@ -3033,13 +3020,13 @@ void QuicChromiumClientSession::OnNetworkMadeDefault(
   net_log_.AddEventWithInt64Params(
       NetLogEventType::QUIC_CONNECTION_MIGRATION_ON_NETWORK_MADE_DEFAULT,
       "new_default_network", new_network);
-  default_network_ = new_network;
+  session_state_->set_default_network(new_network);
 
-  DVLOG(1) << "Network: " << new_network
-           << " becomes default, old default: " << default_network_;
-  current_migration_cause_ = QuicMigrationAttemptCause::kOnNetworkMadeDefault;
-  current_migrations_to_non_default_network_on_write_error_ = 0;
-  current_migrations_to_non_default_network_on_path_degrading_ = 0;
+  DVLOG(1) << "Network: " << new_network << " becomes default, old default: "
+           << session_state_->default_network();
+  session_state_->set_migration_cause(
+      static_cast<int>(QuicMigrationAttemptCause::kOnNetworkMadeDefault));
+  session_state_->reset_migration_counts();
 
   // Simply cancel the timer to migrate back to the default network if session
   // is already on the default network.
@@ -3127,7 +3114,7 @@ void QuicChromiumClientSession::MigrateNetworkImmediately(
                                      ProbingCancellationReason::kSuperseded,
                                      migration_cause);
   }
-  pending_migrate_network_immediately_ = true;
+  session_state_->set_immediate_migration(true);
   MaybeMigrateWithoutProbing(
       migration_cause, network, connection()->peer_address(),
       /*close_session_on_error=*/true,
@@ -3139,19 +3126,20 @@ void QuicChromiumClientSession::MigrateNetworkImmediately(
 void QuicChromiumClientSession::FinishMigrateNetworkImmediately(
     handles::NetworkHandle network,
     MigrationResult result) {
-  pending_migrate_network_immediately_ = false;
+  session_state_->set_immediate_migration(false);
   if (result == MigrationResult::FAILURE) {
     return;
   }
 
-  if (network == default_network_) {
+  if (network == session_state_->default_network()) {
     CancelMigrateBackToDefaultNetworkTimer();
     return;
   }
 
   // TODO(zhongyi): reconsider this, maybe we just want to hear back
-  // We are forced to migrate to |network|, probably |default_network_| is
-  // not working, start to migrate back to default network after 1 secs.
+  // We are forced to migrate to |network|, probably
+  // |session_state_->default_network()| is not working, start to migrate back
+  // to default network after 1 secs.
   StartMigrateBackToDefaultNetworkTimer(
       QuicMigrationAttemptCause::kOnMigrateBackToDefaultNetwork,
       base::Seconds(kMinRetryTimeForDefaultNetworkSecs));
@@ -3168,13 +3156,12 @@ void QuicChromiumClientSession::OnWriteUnblocked() {
 
   // A new packet will be written after migration completes, unignore read
   // errors.
-  if (ignore_read_error_) {
-    ignore_read_error_ = false;
+  if (session_state_->take_ignored_reads()) {
   }
 
   if (packet_) {
-    DCHECK(send_packet_after_migration_);
-    send_packet_after_migration_ = false;
+    DCHECK(session_state_->send_after_migration());
+    session_state_->set_send_after_migration(false);
     static_cast<QuicChromiumPacketWriter*>(connection()->writer())
         ->WritePacketToSocket(std::move(packet_));
     return;
@@ -3182,8 +3169,8 @@ void QuicChromiumClientSession::OnWriteUnblocked() {
 
   // Unblock the connection, which may send queued packets.
   connection()->OnCanWrite();
-  if (send_packet_after_migration_) {
-    send_packet_after_migration_ = false;
+  if (session_state_->send_after_migration()) {
+    session_state_->set_send_after_migration(false);
     if (!connection()->writer()->IsWriteBlocked()) {
       connection()->SendPing();
     }
@@ -3376,38 +3363,36 @@ void QuicChromiumClientSession::CloseAllHandles(int net_error) {
     handles_.erase(handle);
     handle->OnSessionClosed(
         connection()->version(), net_error, error(), source_,
-        port_migration_detected_, quic_connection_migration_attempted_,
-        quic_connection_migration_successful_, GetConnectTiming(),
+        port_migration_detected_, session_state_->migration_attempted(),
+        session_state_->migration_succeeded(), GetConnectTiming(),
         WasConnectionEverUsed(), migration_info_);
   }
 }
 
 void QuicChromiumClientSession::CancelAllRequests(int net_error) {
   UMA_HISTOGRAM_COUNTS_1000("Net.QuicSession.AbortedPendingStreamRequests",
-                            stream_requests_.size());
+                            session_state_->pending_count());
 
-  while (!stream_requests_.empty()) {
-    StreamRequest* request = stream_requests_.front();
-    stream_requests_.pop_front();
+  while (StreamRequest* request = TakeStreamRequest()) {
     request->OnRequestCompleteFailure(net_error);
   }
 }
 
 void QuicChromiumClientSession::NotifyRequestsOfConfirmation(int net_error) {
   // Post tasks to avoid reentrancy.
-  for (auto& callback : waiting_for_confirmation_callbacks_) {
+  auto callbacks = std::move(waiting_for_confirmation_callbacks_);
+  waiting_for_confirmation_callbacks_.clear();
+  for (auto& callback : callbacks) {
     task_runner_->PostTask(FROM_HERE,
                            base::BindOnce(std::move(callback), net_error));
   }
-
-  waiting_for_confirmation_callbacks_.clear();
 }
 
 void QuicChromiumClientSession::MaybeMigrateToDifferentPortOnPathDegrading() {
   DCHECK(allow_port_migration_ && !migrate_session_early_v2_);
 
-  current_migration_cause_ =
-      QuicMigrationAttemptCause::kChangePortOnPathDegrading;
+  session_state_->set_migration_cause(
+      static_cast<int>(QuicMigrationAttemptCause::kChangePortOnPathDegrading));
 
   // Migration before handshake confirmed is not allowed.
   if (!connection()->IsHandshakeConfirmed()) {
@@ -3437,7 +3422,7 @@ void QuicChromiumClientSession::MaybeMigrateToDifferentPortOnPathDegrading() {
   // DoNothingAs is passed in for `probing_callback` as the return value of
   // StartProbing is not needed.
   StartProbing(QuicMigrationAttemptCause::kChangePortOnPathDegrading,
-               default_network_, peer_address(),
+               session_state_->default_network(), peer_address(),
                base::DoNothingAs<void(ProbingResult)>());
   net_log_.EndEvent(NetLogEventType::QUIC_PORT_MIGRATION_TRIGGERED);
 }
@@ -3447,8 +3432,8 @@ void QuicChromiumClientSession::MaybeMigrateToAlternateNetworkOnPathDegrading(
   net_log_.AddEvent(
       NetLogEventType::QUIC_CONNECTION_MIGRATION_ON_PATH_DEGRADING);
 
-  current_migration_cause_ =
-      QuicMigrationAttemptCause::kChangeNetworkOnPathDegrading;
+  session_state_->set_migration_cause(static_cast<int>(
+      QuicMigrationAttemptCause::kChangeNetworkOnPathDegrading));
 
   if (!migrate_session_early_v2_) {
     QuicMigrationAttemptContext::RecordIneligible(
@@ -3459,9 +3444,9 @@ void QuicChromiumClientSession::MaybeMigrateToAlternateNetworkOnPathDegrading(
     return;
   }
 
-  if (GetCurrentNetwork() == default_network_ &&
-      current_migrations_to_non_default_network_on_path_degrading_ >=
-          max_migrations_to_non_default_network_on_path_degrading_) {
+  if (session_state_->path_limit_reached(
+          GetCurrentNetwork(),
+          max_migrations_to_non_default_network_on_path_degrading_)) {
     QuicMigrationAttemptContext::RecordIneligible(
         migration_cause,
         QuicMigrationAttemptIneligibleReason::kTooManyMigrations);
@@ -3578,7 +3563,7 @@ void QuicChromiumClientSession::CreateContextForMultiPortPath(
   // Create and configure socket on default network
   // TODO(crbug.com/518753285): Once we no longer bindToNetwork via
   // `ConnectAndConfigureSocket`, bind the socket via this `CreateSocket` call,
-  // by passing in `default_network_` instead of
+  // by passing in `session_state_->default_network()` instead of
   // `handles::kInvalidNetworkHandle`.
   std::unique_ptr<DatagramClientSocket> probing_socket =
       session_pool_->CreateSocket(handles::kInvalidNetworkHandle,
@@ -3588,8 +3573,9 @@ void QuicChromiumClientSession::CreateContextForMultiPortPath(
   RecordUnusedConnectionIdsAtMigrationAttempt();
 
   auto attempt_context = std::make_unique<QuicMigrationAttemptContext>(
-      QuicMigrationAttemptCause::kMultiPortPath, default_network_,
-      default_network_, peer_address(),
+      QuicMigrationAttemptCause::kMultiPortPath,
+      session_state_->default_network(), session_state_->default_network(),
+      peer_address(),
       std::make_unique<QuicChromiumPacketReader>(
           std::move(probing_socket), clock_, this, yield_after_packets_,
           yield_after_duration_, net_log_),
@@ -3605,14 +3591,14 @@ void QuicChromiumClientSession::CreateContextForMultiPortPath(
             std::move(attempt_context));
     session_pool_->ConnectAndConfigureSocket(
         std::move(configure_callback), probing_socket_ptr,
-        ToIPEndPoint(peer_address()), default_network_,
+        ToIPEndPoint(peer_address()), session_state_->default_network(),
         session_key_.socket_tag());
     return;
   }
 
   if (session_pool_->ConfigureSocket(
-          probing_socket_ptr, ToIPEndPoint(peer_address()), default_network_,
-          session_key_.socket_tag()) != OK) {
+          probing_socket_ptr, ToIPEndPoint(peer_address()),
+          session_state_->default_network(), session_key_.socket_tag()) != OK) {
     // TODO(crbug.com/569884901): We should report this to
     // OnMultiPortPathContextAvailable, like we do for the async case.
     // Similarly, we should also report the failure to `attempt_context`.
@@ -3637,7 +3623,8 @@ void QuicChromiumClientSession::FinishCreateContextForMultiPortPath(
   }
 
   context->reader()->StartReading();
-  path_validation_writer_delegate_.set_network(default_network_);
+  path_validation_writer_delegate_.set_network(
+      session_state_->default_network());
   path_validation_writer_delegate_.set_peer_address(peer_address());
   context->writer()->set_delegate(&path_validation_writer_delegate_);
   IPEndPoint local_address;
@@ -3746,21 +3733,27 @@ void QuicChromiumClientSession::FinishStartProbing(
   auto path_validation_context =
       std::make_unique<QuicChromiumPathValidationContext>(
           ToQuicSocketAddress(local_address), std::move(context));
-  switch (cause) {
-    case QuicMigrationAttemptCause::kChangePortOnPathDegrading:
+  static_assert(
+      static_cast<int>(QuicMigrationAttemptCause::kChangePortOnPathDegrading) ==
+      6);
+  static_assert(
+      static_cast<int>(
+          QuicMigrationAttemptCause::kOnServerPreferredAddressAvailable) == 8);
+  switch (quic_session_state::probe_kind(static_cast<int>(cause))) {
+    case quic_session_state::ProbeKind::Port:
       ValidatePath(
           std::move(path_validation_context),
           std::make_unique<PortMigrationValidationResultDelegate>(this),
           quic::PathValidationReason::kPortMigration);
       break;
-    case QuicMigrationAttemptCause::kOnServerPreferredAddressAvailable:
+    case quic_session_state::ProbeKind::ServerPreferred:
       ValidatePath(
           std::move(path_validation_context),
           std::make_unique<ServerPreferredAddressValidationResultDelegate>(
               this),
           quic::PathValidationReason::kServerPreferredAddressMigration);
       break;
-    default:
+    case quic_session_state::ProbeKind::Network:
       ValidatePath(
           std::move(path_validation_context),
           std::make_unique<ConnectionMigrationValidationResultDelegate>(this),
@@ -3775,13 +3768,13 @@ void QuicChromiumClientSession::FinishStartProbing(
 void QuicChromiumClientSession::StartMigrateBackToDefaultNetworkTimer(
     QuicMigrationAttemptCause migration_cause,
     base::TimeDelta delay) {
-  if (current_migration_cause_ !=
-      QuicMigrationAttemptCause::kOnNetworkMadeDefault) {
-    current_migration_cause_ =
-        QuicMigrationAttemptCause::kOnMigrateBackToDefaultNetwork;
-  }
-
-  CancelMigrateBackToDefaultNetworkTimer();
+  static_assert(
+      static_cast<int>(QuicMigrationAttemptCause::kOnNetworkMadeDefault) == 3);
+  static_assert(
+      static_cast<int>(
+          QuicMigrationAttemptCause::kOnMigrateBackToDefaultNetwork) == 4);
+  session_state_->prepare_retry();
+  migrate_back_to_default_timer_.Stop();
   // Post a task to try migrate back to default network after |delay|.
   migrate_back_to_default_timer_.Start(
       FROM_HERE, delay,
@@ -3791,27 +3784,27 @@ void QuicChromiumClientSession::StartMigrateBackToDefaultNetworkTimer(
 }
 
 void QuicChromiumClientSession::CancelMigrateBackToDefaultNetworkTimer() {
-  retry_migrate_back_count_ = 0;
+  session_state_->reset_retry();
   migrate_back_to_default_timer_.Stop();
 }
 
 void QuicChromiumClientSession::TryMigrateBackToDefaultNetwork(
     QuicMigrationAttemptCause migration_cause,
     base::TimeDelta timeout) {
-  if (default_network_ == handles::kInvalidNetworkHandle) {
+  if (session_state_->default_network() == handles::kInvalidNetworkHandle) {
     DVLOG(1) << "Default network is not connected";
     return;
   }
 
   net_log_.AddEventWithInt64Params(
       NetLogEventType::QUIC_CONNECTION_MIGRATION_ON_MIGRATE_BACK, "retry_count",
-      retry_migrate_back_count_);
+      session_state_->retry_count());
   // Start probe default network immediately, if manager is probing
   // the same network, this will be a no-op. Otherwise, previous probe
-  // will be cancelled and manager starts to probe |default_network_|
-  // immediately.
+  // will be cancelled and manager starts to probe
+  // |session_state_->default_network()| immediately.
   MaybeStartProbing(
-      migration_cause, default_network_, peer_address(),
+      migration_cause, session_state_->default_network(), peer_address(),
       base::BindOnce(
           &QuicChromiumClientSession::FinishTryMigrateBackToDefaultNetwork,
           weak_factory_.GetWeakPtr(), migration_cause, timeout));
@@ -3829,7 +3822,7 @@ void QuicChromiumClientSession::FinishTryMigrateBackToDefaultNetwork(
     return;
   }
 
-  retry_migrate_back_count_++;
+  session_state_->increment_retry();
   migrate_back_to_default_timer_.Start(
       FROM_HERE, timeout,
       base::BindOnce(
@@ -3839,24 +3832,23 @@ void QuicChromiumClientSession::FinishTryMigrateBackToDefaultNetwork(
 
 void QuicChromiumClientSession::MaybeRetryMigrateBackToDefaultNetwork(
     QuicMigrationAttemptCause migration_cause) {
-  base::TimeDelta retry_migrate_back_timeout =
-      base::Seconds(UINT64_C(1) << retry_migrate_back_count_);
-  if (pending_migrate_session_on_write_error_) {
-    StartMigrateBackToDefaultNetworkTimer(migration_cause, base::TimeDelta());
-    return;
+  const auto plan = session_state_->retry_plan(
+      GetCurrentNetwork(), max_time_on_non_default_network_.InMicroseconds());
+  switch (plan.action) {
+    case quic_session_state::Retry::Restart:
+      StartMigrateBackToDefaultNetworkTimer(migration_cause, base::TimeDelta());
+      return;
+    case quic_session_state::Retry::Cancel:
+      CancelMigrateBackToDefaultNetworkTimer();
+      return;
+    case quic_session_state::Retry::GoAway:
+      NotifyFactoryOfSessionGoingAway();
+      return;
+    case quic_session_state::Retry::Probe:
+      TryMigrateBackToDefaultNetwork(migration_cause,
+                                     base::Microseconds(plan.timeout_micros));
+      return;
   }
-  if (default_network_ == GetCurrentNetwork()) {
-    // If session has been back on the default already by other direct
-    // migration attempt, cancel migrate back now.
-    CancelMigrateBackToDefaultNetworkTimer();
-    return;
-  }
-  if (retry_migrate_back_timeout > max_time_on_non_default_network_) {
-    // Mark session as going away to accept no more streams.
-    NotifyFactoryOfSessionGoingAway();
-    return;
-  }
-  TryMigrateBackToDefaultNetwork(migration_cause, retry_migrate_back_timeout);
 }
 
 bool QuicChromiumClientSession::CheckIdleTimeExceedsIdleMigrationPeriod() {
@@ -3948,11 +3940,12 @@ void QuicChromiumClientSession::LogMigrationFailure(
     const char* reason) {
   NetLogEventType event_type =
       NetLogEventType::QUIC_CONNECTION_MIGRATION_FAILURE;
-  if (current_migration_cause_ ==
-      QuicMigrationAttemptCause::kChangePortOnPathDegrading) {
+  if (session_state_->migration_cause() ==
+      static_cast<int>(QuicMigrationAttemptCause::kChangePortOnPathDegrading)) {
     event_type = NetLogEventType::QUIC_PORT_MIGRATION_FAILURE;
-  } else if (current_migration_cause_ ==
-             QuicMigrationAttemptCause::kOnServerPreferredAddressAvailable) {
+  } else if (session_state_->migration_cause() ==
+             static_cast<int>(QuicMigrationAttemptCause::
+                                  kOnServerPreferredAddressAvailable)) {
     event_type =
         NetLogEventType::QUIC_FAILED_TO_VALIDATE_SERVER_PREFERRED_ADDRESS;
   }
@@ -3961,18 +3954,19 @@ void QuicChromiumClientSession::LogMigrationFailure(
     return NetLogQuicMigrationFailureParams(connection_id, reason);
   });
 
-  current_migration_cause_ = QuicMigrationAttemptCause::kUnknown;
+  session_state_->set_migration_cause(static_cast<int>(QuicMigrationAttemptCause::kUnknown));
 }
 
 void QuicChromiumClientSession::LogMigrationSuccess(
     quic::QuicConnectionId connection_id) {
   NetLogEventType event_type =
       NetLogEventType::QUIC_CONNECTION_MIGRATION_SUCCESS;
-  if (current_migration_cause_ ==
-      QuicMigrationAttemptCause::kChangePortOnPathDegrading) {
+  if (session_state_->migration_cause() ==
+      static_cast<int>(QuicMigrationAttemptCause::kChangePortOnPathDegrading)) {
     event_type = NetLogEventType::QUIC_PORT_MIGRATION_SUCCESS;
-  } else if (current_migration_cause_ ==
-             QuicMigrationAttemptCause::kOnServerPreferredAddressAvailable) {
+  } else if (session_state_->migration_cause() ==
+             static_cast<int>(QuicMigrationAttemptCause::
+                                  kOnServerPreferredAddressAvailable)) {
     event_type =
         NetLogEventType::QUIC_SUCCESSFULLY_MIGRATED_TO_SERVER_PREFERRED_ADDRESS;
   }
@@ -3981,7 +3975,7 @@ void QuicChromiumClientSession::LogMigrationSuccess(
     return NetLogQuicMigrationSuccessParams(connection_id);
   });
 
-  current_migration_cause_ = QuicMigrationAttemptCause::kUnknown;
+  session_state_->set_migration_cause(static_cast<int>(QuicMigrationAttemptCause::kUnknown));
 }
 
 void QuicChromiumClientSession::LogPathValidationFailure(
@@ -4127,7 +4121,7 @@ bool QuicChromiumClientSession::OnReadError(
     return false;
   }
 
-  if (ignore_read_error_) {
+  if (session_state_->ignore_reads()) {
     DVLOG(1) << "Ignoring read error " << ErrorToString(result)
              << " during pending migration";
     // Ignore read errors during pending migration. Connection will be closed if
@@ -4162,8 +4156,27 @@ bool QuicChromiumClientSession::OnPacket(
   return true;
 }
 
+void QuicChromiumClientSession::SetGoingAwayForTesting(bool going_away) {
+  session_state_->set_going_away(going_away);
+}
+
+bool QuicChromiumClientSession::GoingAwayForTesting() const {
+  return session_state_->going_away();
+}
+
+QuicMigrationAttemptCause QuicChromiumClientSession::MigrationCauseForTesting()
+    const {
+  return static_cast<QuicMigrationAttemptCause>(
+      session_state_->migration_cause());
+}
+
+void QuicChromiumClientSession::SetDefaultNetworkForTesting(
+    handles::NetworkHandle network) {
+  session_state_->set_default_network(network);
+}
+
 void QuicChromiumClientSession::NotifyFactoryOfSessionGoingAway() {
-  going_away_ = true;
+  session_state_->set_going_away(true);
   if (session_pool_) {
     session_pool_->OnSessionGoingAway(this);
   }
@@ -4175,7 +4188,7 @@ void QuicChromiumClientSession::NotifyFactoryOfSessionClosedLater() {
   // `OnNetworkConnected` can act on a closed connection before the posted
   // `NotifyFactoryOfSessionClosed` task destroys the session.
   ResetWaitForNewNetworkState(/*superseded_by_cause=*/std::nullopt);
-  going_away_ = true;
+  session_state_->set_going_away(true);
   DCHECK_EQ(0u, GetNumActiveStreams());
   DCHECK(!connection()->connected());
   task_runner_->PostTask(
@@ -4185,7 +4198,7 @@ void QuicChromiumClientSession::NotifyFactoryOfSessionClosedLater() {
 }
 
 void QuicChromiumClientSession::NotifyFactoryOfSessionClosed() {
-  going_away_ = true;
+  session_state_->set_going_away(true);
   DCHECK_EQ(0u, GetNumActiveStreams());
   // Will delete |this|.
   if (session_pool_) {
@@ -4271,11 +4284,11 @@ void QuicChromiumClientSession::OnCryptoHandshakeComplete() {
   // Attempt to migrate back to the default network after handshake has been
   // confirmed if the session is not created on the default network.
   if (migrate_session_on_network_change_v2_ &&
-      default_network_ != handles::kInvalidNetworkHandle &&
+      session_state_->default_network() != handles::kInvalidNetworkHandle &&
       session_key_.proxy_chain().is_direct() &&
-      GetCurrentNetwork() != default_network_) {
-    current_migration_cause_ =
-        QuicMigrationAttemptCause::kOnMigrateBackToDefaultNetwork;
+      GetCurrentNetwork() != session_state_->default_network()) {
+    session_state_->set_migration_cause(static_cast<int>(
+        QuicMigrationAttemptCause::kOnMigrateBackToDefaultNetwork));
     StartMigrateBackToDefaultNetworkTimer(
         QuicMigrationAttemptCause::kOnMigrateBackToDefaultNetwork,
         base::Seconds(kMinRetryTimeForDefaultNetworkSecs));
@@ -4288,8 +4301,7 @@ void QuicChromiumClientSession::MaybeMigrateWithoutProbing(
     const quic::QuicSocketAddress& peer_address,
     bool close_session_on_error,
     MigrationCallback migration_callback) {
-  quic_connection_migration_attempted_ = true;
-  quic_connection_migration_successful_ = false;
+  session_state_->begin_migration();
   if (!session_pool_) {
     task_runner_->PostTask(
         FROM_HERE,
@@ -4439,7 +4451,7 @@ void QuicChromiumClientSession::FinishMigrateWithoutProbing(
     }
     return;
   }
-  quic_connection_migration_successful_ = true;
+  session_state_->finish_migration();
   LogMigrationSuccess(connection_id());
   task_runner_->PostTask(
       FROM_HERE, base::BindOnce(&QuicChromiumClientSession::DoMigrationCallback,
@@ -4506,7 +4518,7 @@ bool QuicChromiumClientSession::CommitMigration(
                        migration_context->ReleaseWriter().release(),
                        /*owns_writer=*/true);
   RegisterQuicConnectionClosePayload();
-  ++packet_writer_generation_;
+  session_state_->writer_replaced();
   if (!rv) {
     migration_context->SetFailure(
         QuicMigrationAttemptFailureReason::kNoUnusedConnectionId);
@@ -4543,9 +4555,9 @@ void QuicChromiumClientSession::PopulateNetErrorDetails(
   details->quic_connection_error = error();
   details->source = source_;
   details->quic_connection_migration_attempted =
-      quic_connection_migration_attempted_;
+      session_state_->migration_attempted();
   details->quic_connection_migration_successful =
-      quic_connection_migration_successful_;
+      session_state_->migration_succeeded();
 }
 
 const DatagramClientSocket* QuicChromiumClientSession::GetDefaultSocket()
@@ -4558,10 +4570,10 @@ const DatagramClientSocket* QuicChromiumClientSession::GetDefaultSocket()
 handles::NetworkHandle QuicChromiumClientSession::GetCurrentNetwork() const {
   // If connection migration is enabled, alternate network interface may be
   // used to send packet, it is identified as the bound network of the default
-  // socket. Otherwise, always use |default_network_|.
+  // socket. Otherwise, always use |session_state_->default_network()|.
   return migrate_session_on_network_change_v2_
              ? GetDefaultSocket()->GetBoundNetwork()
-             : default_network_;
+             : session_state_->default_network();
 }
 
 void QuicChromiumClientSession::OnServerPreferredAddressAvailable(
@@ -4597,8 +4609,8 @@ void QuicChromiumClientSession::OnServerPreferredAddressAvailable(
     return;
   }
 
-  current_migration_cause_ =
-      QuicMigrationAttemptCause::kOnServerPreferredAddressAvailable;
+  session_state_->set_migration_cause(static_cast<int>(
+      QuicMigrationAttemptCause::kOnServerPreferredAddressAvailable));
 
   net_log_.BeginEvent(
       NetLogEventType::QUIC_ON_SERVER_PREFERRED_ADDRESS_AVAILABLE);
@@ -4608,7 +4620,7 @@ void QuicChromiumClientSession::OnServerPreferredAddressAvailable(
   }
 
   StartProbing(QuicMigrationAttemptCause::kOnServerPreferredAddressAvailable,
-               default_network_, server_preferred_address,
+               session_state_->default_network(), server_preferred_address,
                base::DoNothingAs<void(ProbingResult)>());
   net_log_.EndEvent(
       NetLogEventType::QUIC_START_VALIDATING_SERVER_PREFERRED_ADDRESS);
@@ -4685,12 +4697,13 @@ QuicChromiumClientSession::CreateWebSocketQuicStreamAdapter(
   if (!CanOpenNextOutgoingBidirectionalStream()) {
     stream_request->pending_start_time_ = tick_clock_->NowTicks();
     stream_request->for_websockets_ = true;
+    stream_request->request_state_->queue_websocket();
     stream_request->websocket_adapter_delegate_ = delegate;
     stream_request->start_websocket_callback_ = std::move(callback);
 
-    stream_requests_.push_back(stream_request);
+    QueueStreamRequest(stream_request);
     UMA_HISTOGRAM_COUNTS_1000("Net.QuicSession.NumPendingStreamRequests",
-                              stream_requests_.size());
+                              session_state_->pending_count());
     return nullptr;
   }
 

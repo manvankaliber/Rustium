@@ -18,8 +18,13 @@
 #include "net/log/net_log_with_source.h"
 #include "net/quic/quic_session_attempt.h"
 #include "net/quic/quic_session_pool.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace quic_pool_state {
+struct Connector;
+}
 
 // Establishes one QUIC session out of the endpoints resolved by the owning
 // AsyncDnsJob, adopting the first attempt that succeeds. The connector holds
@@ -55,7 +60,7 @@ class QuicSessionPool::EndpointConnector : public QuicSessionAttempt::Delegate {
 
   bool has_attempt() const { return attempt_ != nullptr; }
 
-  bool has_attempt_in_flight() const { return attempt_in_flight_; }
+  bool has_attempt_in_flight() const;
 
   // A stable name that does not change when this connector moves between
   // slots. For logging.
@@ -69,7 +74,7 @@ class QuicSessionPool::EndpointConnector : public QuicSessionAttempt::Delegate {
   base::TimeTicks attempt_start_time() const { return attempt_start_time_; }
 
   // How many attempts this connector has started.
-  size_t attempts_started() const { return attempts_started_; }
+  size_t attempts_started() const;
 
   bool created_by_slow_timer() const { return created_by_slow_timer_; }
 
@@ -109,6 +114,7 @@ class QuicSessionPool::EndpointConnector : public QuicSessionAttempt::Delegate {
   void OnQuicSessionCreationComplete(int rv) override;
 
  private:
+  rust::Box<quic_pool_state::Connector> state_;
   void RecordAttemptTime(std::string_view result) const;
 
   // Hands the failed attempt's result and error details to the job, then
@@ -126,13 +132,10 @@ class QuicSessionPool::EndpointConnector : public QuicSessionAttempt::Delegate {
   std::optional<int> attempt_id_;
   // True from Start() returning ERR_IO_PENDING until OnAttemptComplete().
   // `attempt_` alone cannot tell; it is kept after a successful completion.
-  bool attempt_in_flight_ = false;
   base::TimeTicks attempt_start_time_;
-  size_t attempts_started_ = 0;
   // The result of the most recent failed attempt of this connector. A
   // connector that already failed once re-checks IP pooling before it starts
   // another attempt.
-  std::optional<int> last_attempt_error_;
   base::WeakPtrFactory<EndpointConnector> weak_factory_{this};
 };
 

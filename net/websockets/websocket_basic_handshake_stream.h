@@ -46,6 +46,11 @@ struct LoadTimingInfo;
 struct NetErrorDetails;
 struct WebSocketExtensionParams;
 
+namespace websocket_negotiation {
+enum class ResponseMode : uint8_t;
+enum class UpgradeOutcome : uint8_t;
+}  // namespace websocket_negotiation
+
 class NET_EXPORT_PRIVATE WebSocketBasicHandshakeStream final
     : public WebSocketHandshakeStreamBase {
  public:
@@ -115,6 +120,20 @@ class NET_EXPORT_PRIVATE WebSocketBasicHandshakeStream final
   void SetWebSocketKeyForTesting(const std::string& key);
 
  private:
+  friend class WebSocketHttp2HandshakeStream;
+  friend class WebSocketHttp3HandshakeStream;
+
+  // Borrows Chromium's parsed headers and applies the Rust negotiation result.
+  static websocket_negotiation::UpgradeOutcome ValidateUpgradeHeaders(
+      websocket_negotiation::ResponseMode mode,
+      const HttpResponseHeaders& headers,
+      std::string_view expected_accept,
+      const std::vector<std::string>& requested_protocols,
+      std::string& sub_protocol,
+      std::string& extensions,
+      WebSocketExtensionParams& extension_params,
+      std::string& failure_message);
+
   // A wrapper for the ReadResponseHeaders callback that checks whether or not
   // the connection has been accepted.
   void ReadResponseHeadersCallback(CompletionOnceCallback callback, int result);

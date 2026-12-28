@@ -37,12 +37,16 @@
 #include "net/traffic_annotation/network_traffic_annotation.h"
 #include "third_party/boringssl/src/include/openssl/base.h"
 #include "third_party/boringssl/src/include/openssl/ssl.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace crypto {
 class OpenSSLErrStackTracer;
 }
 
 namespace net {
+namespace socket_tls {
+struct Session;
+}
 
 class SSLCertRequestInfo;
 class SSLInfo;
@@ -133,13 +137,13 @@ class NET_EXPORT_PRIVATE SSLClientSocketImpl
   void DoWriteCallback(int result);
 
   int DoHandshake();
-  int DoHandshakeComplete(int result);
+  int DoHandshakeComplete();
   void DoConnectCallback(int result);
 
   void OnVerifyComplete(int result);
-  void OnHandshakeIOComplete(int result);
+  void OnHandshakeIOComplete();
 
-  int DoHandshakeLoop(int last_io_result);
+  int RunHandshake();
   int DoPayloadRead(base::span<uint8_t> buf);
   int DoPayloadWrite();
   void DoPeek();
@@ -232,32 +236,14 @@ class NET_EXPORT_PRIVATE SSLClientSocketImpl
   scoped_refptr<IOBuffer> user_write_buf_;
   int user_write_buf_len_;
 
-  // True if we've already handled the result of our attempt to use early data.
-  bool handled_early_data_result_ = false;
-
-  // Used by DoPayloadRead() when attempting to fill the caller's buffer with
-  // as much data as possible without blocking.
-  // If DoPayloadRead() encounters an error after having read some data, stores
-  // the result to return on the *next* call to DoPayloadRead().  A value > 0
-  // indicates there is no pending result, otherwise 0 indicates EOF and < 0
-  // indicates an error.
-  int pending_read_error_;
-
-  // If there is a pending read result, the OpenSSL result code (output of
-  // SSL_get_error) associated with it.
-  int pending_read_ssl_error_ = SSL_ERROR_NONE;
-
-  // If there is a pending read result, the OpenSSLErrorInfo associated with it.
+  // Rust retains deferred read status and the provider code. The provider's
+  // diagnostic context must be captured on the socket thread.
+  rust::Box<socket_tls::Session> session_;
   OpenSSLErrorInfo pending_read_error_info_;
 
   // Set when Connect finishes.
   scoped_refptr<X509Certificate> server_cert_;
   CertVerifyResult server_cert_verify_result_;
-  bool completed_connect_ = false;
-
-  // Set when Read() or Write() successfully reads or writes data to or from the
-  // network.
-  bool was_ever_used_ = false;
 
   const raw_ptr<SSLClientContext> context_;
 
@@ -277,22 +263,6 @@ class NET_EXPORT_PRIVATE SSLClientSocketImpl
   std::unique_ptr<SocketBIOAdapter> transport_adapter_;
   const HostPortPair host_and_port_;
   SSLConfig ssl_config_;
-
-  enum State {
-    STATE_NONE,
-    STATE_HANDSHAKE,
-    STATE_HANDSHAKE_COMPLETE,
-  };
-  State next_handshake_state_ = STATE_NONE;
-
-  // True if we are currently confirming the handshake.
-  bool in_confirm_handshake_ = false;
-
-  // True if the post-handshake SSL_peek has completed.
-  bool peek_complete_ = false;
-
-  // True if the socket has been disconnected.
-  bool disconnected_ = false;
 
   // True if certificate verification used an ECH name override.
   bool used_ech_name_override_ = false;

@@ -7,6 +7,7 @@
 #include <optional>
 #include <utility>
 
+#include "base/containers/span_rust.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "net/base/net_errors.h"
@@ -14,21 +15,15 @@
 #include "net/log/net_log_source_type.h"
 #include "net/proxy_resolution/configured_proxy_resolution_service.h"
 #include "net/proxy_resolution/proxy_info.h"
-#include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
+#include "net/proxy_resolution/proxy_override_request.rs.h"
 
 namespace net {
 
 namespace {
 
-bool CheckDnsCondition(
-    const ProxyConfig::ProxyOverrideRule::DnsProbeCondition& dns_condition,
-    const ResolveHostResult& dns_result) {
-  switch (dns_condition.result) {
-    case ProxyConfig::ProxyOverrideRule::DnsProbeCondition::Result::kNotFound:
-      return dns_result.is_address_list_empty;
-    case ProxyConfig::ProxyOverrideRule::DnsProbeCondition::Result::kResolved:
-      return !dns_result.is_address_list_empty;
-  }
+proxy_override::Host ProbeHost(const url::SchemeHostPort& host) {
+  return {base::SpanToRustSlice(base::as_byte_span(host.scheme())),
+          base::SpanToRustSlice(base::as_byte_span(host.host())), host.port()};
 }
 
 base::DictValue CreateEndHostResolutionNetLogParams(
@@ -63,7 +58,8 @@ ConfiguredProxyResolutionRequest::ConfiguredProxyResolutionRequest(
       target_network_(target_network),
       net_log_(net_log),
       priority_(priority),
-      creation_time_(base::TimeTicks::Now()) {
+      creation_time_(base::TimeTicks::Now()),
+      overrides_(proxy_override::new_request()) {
   CHECK(!user_callback_.is_null());
 }
 
@@ -76,6 +72,16 @@ ConfiguredProxyResolutionRequest::~ConfiguredProxyResolutionRequest() {
     // trigger.
     net_log_.EndEvent(NetLogEventType::PROXY_RESOLUTION_SERVICE);
   }
+}
+
+bool ConfiguredProxyResolutionRequest::is_started() const {
+  return resolve_job_ || overrides_->evaluating();
+}
+
+void ConfiguredProxyResolutionRequest::ResetOverrideRulesEvaluated() {
+  DCHECK(!is_started());
+  overrides_->reset();
+  rule_payloads_.clear();
 }
 
 // Starts the resolve proxy request.
@@ -92,7 +98,8 @@ int ConfiguredProxyResolutionRequest::Start() {
 
     for (const auto& rule : service_->config_->value().proxy_override_rules()) {
       if (rule.MatchesDestination(url_)) {
-        bool skip_rule = false;
+        overrides_->begin_rule(rule_payloads_.size());
+        bool keep = true;
         for (const auto& dns_condition : rule.dns_conditions) {
           // DNS resolution requests are keyed by the host and the network
           // anonymization key, but not by listeners. This means that a given
@@ -110,24 +117,23 @@ int ConfiguredProxyResolutionRequest::Start() {
                       dns_condition.host, result.value(),
                       /*was_resolved_sync=*/true);
                 });
-
-            if (!CheckDnsCondition(dns_condition, result.value())) {
-              // No need to trigger DNS resolutions for the remaining hosts
-              // in this rule, as it does not apply.
-              skip_rule = true;
-              break;
-            }
-
-            dns_results_.emplace(dns_condition.host, result.value());
+          }
+          using Condition = ProxyConfig::ProxyOverrideRule::DnsProbeCondition;
+          keep = overrides_->add_condition(
+              ProbeHost(dns_condition.host),
+              dns_condition.result == Condition::Result::kResolved,
+              result.has_value(), result && !result->is_address_list_empty);
+          if (!keep) {
+            break;
           }
         }
-        if (!skip_rule) {
-          applicable_override_rules_.push(rule);
+        if (keep) {
+          rule_payloads_.push_back(rule);
         }
       }
     }
 
-    if (applicable_override_rules_.empty()) {
+    if (!overrides_->evaluating()) {
       // No override rules applied.
       net_log_.EndEvent(NetLogEventType::PROXY_RESOLUTION_OVERRIDE_RULES);
     }
@@ -138,7 +144,7 @@ int ConfiguredProxyResolutionRequest::Start() {
 
 void ConfiguredProxyResolutionRequest::ResumeOrCompleteSynchronously() {
   int rv;
-  if (override_rules_evaluated_) {
+  if (overrides_->bypass_on_resume()) {
     rv = ContinueProxyResolution();
   } else {
     rv = service_->TryResolveSynchronously(
@@ -156,7 +162,7 @@ void ConfiguredProxyResolutionRequest::ResumeOrCompleteSynchronously() {
 void ConfiguredProxyResolutionRequest::CancelActiveJob() {
   net_log_.AddEvent(NetLogEventType::CANCELLED);
 
-  if (!applicable_override_rules_.empty()) {
+  if (overrides_->evaluating()) {
     net_log_.EndEvent(NetLogEventType::PROXY_RESOLUTION_OVERRIDE_RULES);
   }
 
@@ -171,7 +177,7 @@ bool ConfiguredProxyResolutionRequest::CancelResolveJob() {
 
   net_log_.AddEvent(NetLogEventType::CANCELLED);
   resolve_job_.reset();
-  override_rules_evaluated_ = true;
+  overrides_->cancel_resolver();
   CHECK(!is_started());
   return true;
 }
@@ -248,8 +254,10 @@ LoadState ConfiguredProxyResolutionRequest::GetLoadState() const {
   if (service_ && service_->GetLoadStateIfAvailable(&load_state))
     return load_state;
 
-  if (is_started())
+  // DNS probes start a request before there is a PAC job to query.
+  if (resolve_job_) {
     return resolve_job_->GetLoadState();
+  }
   return LOAD_STATE_RESOLVING_PROXY_FOR_URL;
 }
 
@@ -274,7 +282,7 @@ void ConfiguredProxyResolutionRequest::OnAsyncResolutionComplete(
 }
 
 int ConfiguredProxyResolutionRequest::ContinueProxyResolution() {
-  if (!applicable_override_rules_.empty()) {
+  if (overrides_->evaluating()) {
     int rv = EvaluateApplicableOverrideRules();
     if (rv == ERR_IO_PENDING || !results_->is_empty()) {
       return rv;
@@ -316,18 +324,7 @@ int ConfiguredProxyResolutionRequest::ContinueProxyResolution() {
 void ConfiguredProxyResolutionRequest::OnDnsHostResolved(
     const url::SchemeHostPort& host,
     const ResolveHostResult& result) {
-  if (applicable_override_rules_.empty()) {
-    // DNS resolution is only required for override rules. Ignore these function
-    // calls if the current request is not resolving override rules.
-    return;
-  }
-
-  // Using `try_emplace` as this line may be hit multiple times for the same
-  // host (see comment in `Start`).
-  auto [unused, inserted] = dns_results_.try_emplace(host, result);
-  // Entry already existed, likely with the same value as before. Same value or
-  // not, we keep the old result, so there's nothing else to do.
-  if (!inserted) {
+  if (!overrides_->receive(ProbeHost(host), !result.is_address_list_empty)) {
     return;
   }
 
@@ -350,38 +347,22 @@ void ConfiguredProxyResolutionRequest::OnDnsHostResolved(
 }
 
 int ConfiguredProxyResolutionRequest::EvaluateApplicableOverrideRules() {
-  while (!applicable_override_rules_.empty()) {
-    const auto& applicable_rule = applicable_override_rules_.front();
-
-    // Not having any conditions means they are all satisfied.
-    bool conditions_satisfied = true;
-    for (const auto& dns_condition : applicable_rule.dns_conditions) {
-      // If no results are found in the DNS results map, it means that the DNS
-      // resolution request owned by the service is still pending.
-      auto dns_result_it = dns_results_.find(dns_condition.host);
-      if (dns_result_it == dns_results_.end()) {
-        return ERR_IO_PENDING;
-      }
-
-      conditions_satisfied =
-          conditions_satisfied &&
-          CheckDnsCondition(dns_condition, dns_result_it->second);
-    }
-
-    if (conditions_satisfied) {
+  const auto selection = overrides_->select();
+  switch (selection.action) {
+    case proxy_override::Action::Pending:
+      return ERR_IO_PENDING;
+    case proxy_override::Action::Apply: {
+      CHECK_LT(selection.index, rule_payloads_.size());
+      const auto& rule = rule_payloads_[selection.index];
       net_log_.AddEvent(NetLogEventType::PROXY_RESOLUTION_OVERRIDE_RULE_APPLIED,
-                        [&] { return applicable_rule.ToDict(); });
-      results_->UseProxyList(applicable_rule.proxy_list);
+                        [&] { return rule.ToDict(); });
+      results_->UseProxyList(rule.proxy_list);
       break;
     }
-
-    // Conditions were evaluated successfully, but are not satisfied. This
-    // current rule is therefore no longer applicable.
-    applicable_override_rules_.pop();
+    case proxy_override::Action::Fallback:
+      break;
   }
-
-  override_rules_evaluated_ = results_->is_empty();
-  dns_results_.clear();
+  overrides_->finish_probes(results_->is_empty());
   net_log_.EndEvent(NetLogEventType::PROXY_RESOLUTION_OVERRIDE_RULES);
   return OK;
 }
@@ -389,9 +370,8 @@ int ConfiguredProxyResolutionRequest::EvaluateApplicableOverrideRules() {
 void ConfiguredProxyResolutionRequest::ResetActiveJobState() {
   // The request may already be running in the resolver.
   resolve_job_.reset();
-  applicable_override_rules_ = base::queue<ProxyConfig::ProxyOverrideRule>();
-  override_rules_evaluated_ = false;
-  dns_results_.clear();
+  overrides_->reset();
+  rule_payloads_.clear();
 }
 
 }  // namespace net

@@ -96,9 +96,6 @@ class NET_EXPORT_PRIVATE AddressSorterPosix
   mutable SourceAddressMap source_map_;
 
   raw_ptr<ClientSocketFactory> socket_factory_;
-  PolicyTable precedence_table_;
-  PolicyTable label_table_;
-  PolicyTable ipv4_scope_table_;
 
   // An instance of ConnectPredictor may make predictions about what a connect()
   // call would return without having to call it. SortContext objects contain

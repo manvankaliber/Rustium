@@ -5,6 +5,8 @@
 #ifndef NET_QUIC_QUIC_PROXY_CLIENT_SOCKET_H_
 #define NET_QUIC_QUIC_PROXY_CLIENT_SOCKET_H_
 
+#include <stdint.h>
+
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -21,6 +23,10 @@
 #include "net/traffic_annotation/network_traffic_annotation.h"
 
 namespace net {
+
+namespace proxy_tunnel {
+enum class MultiplexedStep : uint8_t;
+}
 
 class HttpAuthController;
 class ProxyDelegate;
@@ -82,22 +88,6 @@ class NET_EXPORT_PRIVATE QuicProxyClientSocket : public ProxyClientSocket {
   int GetLocalAddress(IPEndPoint* address) const override;
 
  private:
-  enum State {
-    STATE_DISCONNECTED,
-    STATE_GENERATE_AUTH_TOKEN,
-    STATE_GENERATE_AUTH_TOKEN_COMPLETE,
-    STATE_CALCULATE_HEADERS,
-    STATE_CALCULATE_HEADERS_COMPLETE,
-    STATE_SEND_REQUEST,
-    STATE_SEND_REQUEST_COMPLETE,
-    STATE_READ_REPLY,
-    STATE_READ_REPLY_COMPLETE,
-    STATE_PROCESS_RESPONSE_HEADERS,
-    STATE_PROCESS_RESPONSE_HEADERS_COMPLETE,
-    STATE_PROCESS_RESPONSE_CODE,
-    STATE_CONNECT_COMPLETE
-  };
-
   void OnIOComplete(int result);  // Callback used during connecting
   void OnReadComplete(int rv);
   void OnWriteComplete(int rv);
@@ -110,20 +100,15 @@ class NET_EXPORT_PRIVATE QuicProxyClientSocket : public ProxyClientSocket {
   void OnBeforeTunnelRequestComplete(
       base::expected<HttpRequestHeaders, Error> result);
 
-  int DoLoop(int last_io_result);
+  int DoLoop(int result);
+  int CompleteConnectStep(int result);
   int DoGenerateAuthToken();
-  int DoGenerateAuthTokenComplete(int result);
   int DoCalculateHeaders();
-  int DoCalculateHeadersComplete(int result);
   int DoSendRequest();
-  int DoSendRequestComplete(int result);
   int DoReadReply();
-  int DoReadReplyComplete(int result);
   int DoProcessResponseHeaders();
-  int DoProcessResponseHeadersComplete(int result);
-  int DoProcessResponseCode();
 
-  State next_state_ = STATE_DISCONNECTED;
+  proxy_tunnel::MultiplexedStep connect_step_;
 
   // Handle to the QUIC Stream that this sits on top of.
   std::unique_ptr<QuicChromiumClientStream::Handle> stream_;

@@ -5,16 +5,24 @@
 #ifndef NET_HTTP_HTTP_CACHE_WRITERS_H_
 #define NET_HTTP_HTTP_CACHE_WRITERS_H_
 
+#include <cstddef>
 #include <map>
 #include <memory>
 
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/time/time.h"
 #include "net/base/completion_once_callback.h"
 #include "net/http/http_cache.h"
 #include "net/http/http_response_info.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace http_cache_writers {
+struct IoResult;
+struct WritersState;
+}  // namespace http_cache_writers
 
 class CacheBodyCompressor;
 class HttpResponseInfo;
@@ -110,19 +118,17 @@ class NET_EXPORT_PRIVATE HttpCache::Writers {
   void UpdatePriority();
 
   // Returns true if this object is empty.
-  bool IsEmpty() const { return all_writers_.empty(); }
+  bool IsEmpty() const;
 
   // Returns true if |transaction| is part of writers.
-  bool HasTransaction(const Transaction* transaction) const {
-    return all_writers_.contains(const_cast<Transaction*>(transaction));
-  }
+  bool HasTransaction(const Transaction* transaction) const;
 
   // Returns true if more writers can be added for shared writing. Also fills in
   // the |reason| for why a transaction cannot be added.
   bool CanAddWriters(ParallelWritingPattern* reason);
 
   // Returns if only one transaction can be a member of writers.
-  bool IsExclusive() const { return is_exclusive_; }
+  bool IsExclusive() const;
 
   // Returns the network transaction which may be nullptr for range requests.
   const HttpTransaction* network_transaction() const {
@@ -147,12 +153,12 @@ class NET_EXPORT_PRIVATE HttpCache::Writers {
   void ResetNetworkTransaction();
 
   // Returns if response is only being read from the network.
-  bool network_read_only() const { return network_read_only_; }
+  bool network_read_only() const;
 
   // Returns true if the writer is compressing body data for cache storage.
   // When true, the active writer must read from network (not cache) because
   // disk bytes are compressed while read_offset_ tracks uncompressed bytes.
-  bool compressing_for_cache() const { return compressing_for_cache_; }
+  bool compressing_for_cache() const;
 
   // Returns true if a new transaction can join this Writers group. Returns
   // false if compression is active and data has already been processed,
@@ -160,7 +166,7 @@ class NET_EXPORT_PRIVATE HttpCache::Writers {
   // but interpret it as offset 0, causing silent data corruption.
   bool CanJoin() const;
 
-  int GetTransactionsCount() const { return all_writers_.size(); }
+  int GetTransactionsCount() const;
 
   // Returns the current priority of the request. It is always the maximum of
   // all the writer transactions.
@@ -169,194 +175,54 @@ class NET_EXPORT_PRIVATE HttpCache::Writers {
  private:
   friend class WritersTest;
 
-  enum class State {
-    UNSET,
-    NONE,
-    NETWORK_READ,
-    NETWORK_READ_COMPLETE,
-    CACHE_WRITE_DATA,
-    CACHE_WRITE_DATA_COMPLETE,
-    CACHE_WRITE_COMPRESSED_FINALIZE,
-    CACHE_WRITE_COMPRESSED_FINALIZE_COMPLETE,
-    CACHE_WRITE_COMPRESSED_METADATA,
-    CACHE_WRITE_COMPRESSED_METADATA_COMPLETE,
-  };
-
-  // These transactions are waiting on Read. After the active transaction
-  // completes writing the data to the cache, their buffer would be filled with
-  // the data and their callback will be invoked.
+  // The Rust controller uses transaction identities. These maps retain the
+  // native pointer associations and the resources for pending reads.
   struct WaitingForRead {
-    scoped_refptr<IOBuffer> read_buf;
-    int read_buf_len;
-    int write_len = 0;
+    scoped_refptr<IOBuffer> buffer;
     CompletionOnceCallback callback;
-    WaitingForRead(scoped_refptr<IOBuffer> read_buf,
-                   int len,
-                   CompletionOnceCallback consumer_callback);
-    ~WaitingForRead();
-    WaitingForRead(WaitingForRead&&);
   };
-  using WaitingForReadMap = std::map<Transaction*, WaitingForRead>;
+  using TransactionMap = std::map<Transaction*, raw_ptr<PartialData>>;
 
-  using TransactionMap = std::map<Transaction*, TransactionInfo>;
-
-  PartialData* GetPartial() const;
-
-  // Runs the state transition loop. Resets and calls |callback_| on exit,
-  // unless the return value is ERR_IO_PENDING.
+  static size_t WriterId(const Transaction* transaction);
   int DoLoop(int result);
-
-  // State machine functions.
-  int DoNetworkRead();
-  int DoNetworkReadComplete(int result);
-  int DoCacheWriteData(int num_bytes);
-  int DoCacheWriteDataComplete(int result);
-  int DoCacheWriteCompressedFinalize(int result);
-  int DoCacheWriteCompressedFinalizeComplete(int result);
-  int DoCacheWriteCompressedMetadata();
-  int DoCacheWriteCompressedMetadataComplete(int result);
-
-  // Returns true if the current response should be zstd-compressed on disk.
-  bool ShouldCompressForCache() const;
-
-  // Creates and initializes compressor_. On failure, compressing_for_cache_
-  // remains false and the caller falls through to uncompressed write.
-  void InitCompression();
-
-  // Compresses `num_bytes` from `read_buf_` and writes the result to the
-  // cache entry at `current_size`. Returns ERR_IO_PENDING for async disk
-  // writes, 0 if zstd buffered internally (no disk write), the number of
-  // compressed bytes on synchronous success, or a negative error code on
-  // compression or disk write failure.
-  int CompressAndWriteBlock(int num_bytes,
-                            int current_size,
-                            CompletionOnceCallback io_callback);
-
-  // Persists zstd_uncompressed_body_size in the cached response metadata.
-  // Prepares the pickle into metadata_buf_ but does not write to disk;
-  // the CACHE_WRITE_COMPRESSED_METADATA state performs the actual write.
-  void UpdateResponseInfoForCompression();
-
-  // Shared EOF cleanup: erases transactions, notifies waiting readers, and
-  // triggers the cache callback. Used by both the normal and compressed EOF
-  // paths to avoid duplication.
-  void CompleteWritingAndNotifyTransactions();
-
-  // Helper functions for callback.
-  void OnNetworkReadFailure(int result);
-  void OnCacheWriteFailure();
-  void OnDataReceived(int result);
-
-  // Completes any pending IO_PENDING read operations by copying any received
-  // bytes from read_buf_ to the given buffer and posts a task to run the
-  // callback with |result|.
-  void CompleteWaitingForReadTransactions(int result);
-
-  // Removes idle writers, passing |result| which is to be used for any
-  // subsequent read transaction.
-  void RemoveIdleWriters(int result);
-
-  // Invoked when |active_transaction_| fails to read from network or write to
-  // cache. |error| indicates network read error code or cache write error.
-  void ProcessFailure(int error);
-
-  // Returns true if |this| only contains idle writers. Idle writers are those
-  // that are waiting for Read to be invoked by the consumer.
-  bool ContainsOnlyIdleWriters() const;
-
-  // Returns true if its worth marking the entry as truncated.
-  // TODO(shivanisha): Refactor this so that it could be const.
-  bool ShouldTruncate();
-
-  // Enqueues a truncation operation to the entry. Ignores the response.
-  void TruncateEntry();
-
-  // Updates the cached response info with the original encoded body size
-  // from the network transaction. This ensures that future reads from cache
-  // can report the correct encodedBodySize for Resource Timing.
-  void UpdateEncodedBodySizeInCacheEntry();
-
-  // Remove the transaction.
-  void EraseTransaction(Transaction* transaction, int result);
-  TransactionMap::iterator EraseTransaction(TransactionMap::iterator it,
-                                            int result);
-  void SetCacheCallback(bool success, const TransactionSet& make_readers);
-
-  // IO Completion callback function.
+  CompletionOnceCallback MakeIOCallback();
   void OnIOComplete(int result);
 
-  State next_state_ = State::NONE;
+  http_cache_writers::IoResult WriteBody(int num_bytes, bool try_compression);
+  http_cache_writers::IoResult FinalizeCompression();
+  http_cache_writers::IoResult WriteCompressedMetadata();
+  bool ShouldCompressForCache() const;
+  void InitCompression();
 
-  // True if only reading from network and not writing to cache.
-  bool network_read_only_ = false;
+  void NotifyWaiter(Transaction* transaction, int result);
+  bool EraseTransaction(Transaction* transaction, int result);
+  void PromoteReaders();
+  void SetCacheCallback(bool success, TransactionSet make_readers);
+  bool ShouldTruncate();
+  bool SetEncodedBodySize();
+  scoped_refptr<IOBuffer> PickleResponseInfo(bool truncated);
+  void WriteResponseInfo(bool truncated);
 
-  raw_ptr<HttpCache> const cache_ = nullptr;
-
-  // Owner of |this|.
+  rust::Box<http_cache_writers::WritersState> state_;
+  raw_ptr<HttpCache> const cache_;
   scoped_refptr<HttpCache::ActiveEntry> entry_;
-
   std::unique_ptr<HttpTransaction> network_transaction_;
 
   scoped_refptr<IOBuffer> read_buf_;
-
-  int io_buf_len_ = 0;
-  int write_len_ = 0;
-
-  // Compression state for zstd cache write path.
   std::unique_ptr<CacheBodyCompressor> compressor_;
-  bool compressing_for_cache_ = false;
-  int compressed_write_len_ = 0;
-  int finalize_remaining_ = 0;
-  int finalize_rounds_ = 0;
   scoped_refptr<IOBuffer> metadata_buf_;
-  int metadata_buf_len_ = 0;
-
-  // The cache transaction that is the current consumer of network_transaction_
-  // ::Read or writing to the entry and is waiting for the operation to be
-  // completed. This is used to ensure there is at most one consumer of
-  // network_transaction_ at a time.
-  raw_ptr<Transaction> active_transaction_ = nullptr;
-
-  // Transactions whose consumers have invoked Read, but another transaction is
-  // currently the |active_transaction_|. After the network read and cache write
-  // is complete, the waiting transactions will be notified.
-  WaitingForReadMap waiting_for_read_;
-
-  // Includes all transactions. ResetStateForEmptyWriters should be invoked
-  // whenever all_writers_ becomes empty.
+  std::map<Transaction*, WaitingForRead> waiting_for_read_;
   TransactionMap all_writers_;
 
-  // True if multiple transactions are not allowed e.g. for partial requests.
-  bool is_exclusive_ = false;
-  ParallelWritingPattern parallel_writing_pattern_ = PARALLEL_WRITING_NONE;
-
-  // Current priority of the request. It is always the maximum of all the writer
-  // transactions.
   RequestPriority priority_ = MINIMUM_PRIORITY;
-
-  // Response info of the most recent transaction added to Writers will be used
-  // to write back the headers along with the truncated bit set. This is done so
-  // that we don't overwrite headers written by a more recent transaction with
-  // older headers while truncating.
+  // Use the newest writer's response when rewriting cache metadata.
   HttpResponseInfo response_info_truncation_;
-
-  // Do not mark a partial request as truncated if it is not already a truncated
-  // entry to start with.
-  bool partial_do_not_truncate_ = false;
-
-  // True if the entry should be kept, even if the response was not completely
-  // written.
   bool should_keep_entry_ = true;
-
-  // The latest time `this` starts writing data to the disk cache.
   base::TimeTicks last_disk_cache_access_start_time_;
 
-  CompletionOnceCallback callback_;  // Callback for active_transaction_.
-
-  // Since cache_ can destroy |this|, |cache_callback_| is only invoked at the
-  // end of DoLoop().
-  base::OnceClosure cache_callback_;  // Callback for cache_.
-
+  CompletionOnceCallback callback_;
+  // Run only at the end of DoLoop because the cache may destroy this writer.
+  base::OnceClosure cache_callback_;
   base::WeakPtrFactory<Writers> weak_factory_{this};
 };
 

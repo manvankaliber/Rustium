@@ -16,6 +16,7 @@
 #include "base/run_loop.h"
 #include "base/strings/string_view_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/test/bind.h"
 #include "net/base/address_list.h"
 #include "net/base/host_port_pair.h"
 #include "net/base/load_timing_info.h"
@@ -24,6 +25,7 @@
 #include "net/base/proxy_server.h"
 #include "net/base/session_usage.h"
 #include "net/base/test_completion_callback.h"
+#include "net/base/test_proxy_delegate.h"
 #include "net/base/winsock_init.h"
 #include "net/dns/mock_host_resolver.h"
 #include "net/dns/public/secure_dns_policy.h"
@@ -218,6 +220,7 @@ class SpdyProxyClientSocketTest : public PlatformTest,
   SSLSocketDataProvider ssl_;
 
   SpdyTestUtil spdy_util_;
+  std::unique_ptr<TestProxyDelegate> proxy_delegate_;
   std::unique_ptr<SpdyProxyClientSocket> sock_;
   TestCompletionCallback read_callback_;
   TestCompletionCallback write_callback_;
@@ -295,8 +298,7 @@ void SpdyProxyClientSocketTest::Initialize(base::span<const MockRead> reads,
           HttpAuth::AUTH_PROXY, GURL("https://" + proxy_host_port_.ToString()),
           NetworkAnonymizationKey(), session_->http_auth_cache(),
           session_->http_auth_handler_factory(), session_->host_resolver()),
-      // Testing with the proxy delegate is in HttpProxyConnectJobTest.
-      nullptr);
+      proxy_delegate_.get());
 }
 
 scoped_refptr<IOBufferWithSize> SpdyProxyClientSocketTest::CreateBuffer(
@@ -537,6 +539,121 @@ TEST_P(SpdyProxyClientSocketTest, ConnectSendsCorrectRequest) {
   AssertConnectSucceeds();
 
   AssertConnectionEstablished();
+}
+
+TEST_P(SpdyProxyClientSocketTest, ProxyDelegateHeadersFailureSynchronous) {
+  // One fixture instance per parameter: run the synchronous failure here and
+  // the delayed failure in the following test.
+  proxy_delegate_ = std::make_unique<TestProxyDelegate>();
+  proxy_delegate_->MakeOnTunnelHeadersReceivedFail(
+      ERR_TUNNEL_CONNECTION_FAILED);
+  spdy::SpdySerializedFrame conn(ConstructConnectRequestFrame());
+  MockWrite writes[] = {CreateMockWrite(conn, 0, SYNCHRONOUS)};
+  spdy::SpdySerializedFrame resp(ConstructConnectReplyFrame());
+  MockRead reads[] = {CreateMockRead(resp, 1, ASYNC),
+                      MockRead(SYNCHRONOUS, ERR_IO_PENDING, 2)};
+  Initialize(reads, writes);
+  AssertConnectFails(ERR_TUNNEL_CONNECTION_FAILED);
+  EXPECT_FALSE(sock_->IsConnected());
+  EXPECT_EQ(1u, proxy_delegate_->on_before_tunnel_request_call_count());
+  EXPECT_EQ(1u, proxy_delegate_->on_tunnel_headers_received_call_count());
+}
+
+TEST_P(SpdyProxyClientSocketTest, ProxyDelegateHeadersFailureAfterPending) {
+  proxy_delegate_ = std::make_unique<TestProxyDelegate>();
+  proxy_delegate_->MakeOnTunnelHeadersReceivedFail(
+      ERR_TUNNEL_CONNECTION_FAILED);
+  proxy_delegate_->MakeOnTunnelHeadersReceivedCompleteAsync();
+  spdy::SpdySerializedFrame conn(ConstructConnectRequestFrame());
+  MockWrite writes[] = {CreateMockWrite(conn, 0, SYNCHRONOUS)};
+  spdy::SpdySerializedFrame resp(ConstructConnectReplyFrame());
+  MockRead reads[] = {CreateMockRead(resp, 1, ASYNC),
+                      MockRead(SYNCHRONOUS, ERR_IO_PENDING, 2)};
+  Initialize(reads, writes);
+  EXPECT_EQ(ERR_IO_PENDING, sock_->Connect(read_callback_.callback()));
+  proxy_delegate_->WaitForOnTunnelHeadersReceivedAsyncCompletion();
+  EXPECT_FALSE(read_callback_.have_result());
+  proxy_delegate_->ResumeOnTunnelHeadersReceived();
+  EXPECT_EQ(ERR_TUNNEL_CONNECTION_FAILED, read_callback_.WaitForResult());
+  EXPECT_FALSE(sock_->IsConnected());
+  EXPECT_EQ(1u, proxy_delegate_->on_tunnel_headers_received_call_count());
+}
+
+TEST_P(SpdyProxyClientSocketTest, DestroyWhileProxyDelegateHeadersPending) {
+  proxy_delegate_ = std::make_unique<TestProxyDelegate>();
+  proxy_delegate_->MakeOnTunnelHeadersReceivedFail(
+      ERR_TUNNEL_CONNECTION_FAILED);
+  proxy_delegate_->MakeOnTunnelHeadersReceivedCompleteAsync();
+  spdy::SpdySerializedFrame conn(ConstructConnectRequestFrame());
+  spdy::SpdySerializedFrame rst(
+      spdy_util_.ConstructSpdyRstStream(1, spdy::ERROR_CODE_CANCEL));
+  MockWrite writes[] = {CreateMockWrite(conn, 0, SYNCHRONOUS),
+                        CreateMockWrite(rst, 3)};
+  spdy::SpdySerializedFrame resp(ConstructConnectReplyFrame());
+  MockRead reads[] = {CreateMockRead(resp, 1, ASYNC),
+                      MockRead(SYNCHRONOUS, ERR_IO_PENDING, 2)};
+  Initialize(reads, writes);
+  EXPECT_EQ(ERR_IO_PENDING, sock_->Connect(read_callback_.callback()));
+  proxy_delegate_->WaitForOnTunnelHeadersReceivedAsyncCompletion();
+  EXPECT_FALSE(read_callback_.have_result());
+  sock_.reset();
+  // The delegate holds a callback bound to a WeakPtr into the socket.
+  proxy_delegate_->ResumeOnTunnelHeadersReceived();
+  base::RunLoop().RunUntilIdle();
+  EXPECT_FALSE(read_callback_.have_result());
+}
+
+TEST_P(SpdyProxyClientSocketTest, DisconnectWhileProxyDelegateHeadersPending) {
+  proxy_delegate_ = std::make_unique<TestProxyDelegate>();
+  proxy_delegate_->MakeOnTunnelHeadersReceivedFail(
+      ERR_TUNNEL_CONNECTION_FAILED);
+  proxy_delegate_->MakeOnTunnelHeadersReceivedCompleteAsync();
+  spdy::SpdySerializedFrame conn(ConstructConnectRequestFrame());
+  spdy::SpdySerializedFrame rst(
+      spdy_util_.ConstructSpdyRstStream(1, spdy::ERROR_CODE_CANCEL));
+  MockWrite writes[] = {CreateMockWrite(conn, 0, SYNCHRONOUS),
+                        CreateMockWrite(rst, 3)};
+  spdy::SpdySerializedFrame resp(ConstructConnectReplyFrame());
+  MockRead reads[] = {CreateMockRead(resp, 1, ASYNC),
+                      MockRead(SYNCHRONOUS, ERR_IO_PENDING, 2)};
+  Initialize(reads, writes);
+  EXPECT_EQ(ERR_IO_PENDING, sock_->Connect(read_callback_.callback()));
+  proxy_delegate_->WaitForOnTunnelHeadersReceivedAsyncCompletion();
+  EXPECT_FALSE(read_callback_.have_result());
+  sock_->Disconnect();
+  proxy_delegate_->ResumeOnTunnelHeadersReceived();
+  base::RunLoop().RunUntilIdle();
+  EXPECT_FALSE(read_callback_.have_result());
+}
+
+TEST_P(SpdyProxyClientSocketTest, CloseWhileProxyDelegateHeadersPending) {
+  proxy_delegate_ = std::make_unique<TestProxyDelegate>();
+  proxy_delegate_->MakeOnTunnelHeadersReceivedCompleteAsync();
+  spdy::SpdySerializedFrame conn(ConstructConnectRequestFrame());
+  MockWrite writes[] = {CreateMockWrite(conn, 0, SYNCHRONOUS)};
+  spdy::SpdySerializedFrame resp(ConstructConnectReplyFrame());
+  MockRead reads[] = {CreateMockRead(resp, 1, ASYNC),
+                      MockRead(SYNCHRONOUS, ERR_IO_PENDING, 2)};
+  Initialize(reads, writes);
+  int connect_calls = 0;
+  int connect_result = ERR_IO_PENDING;
+  ASSERT_EQ(ERR_IO_PENDING,
+            sock_->Connect(base::BindLambdaForTesting([&](int result) {
+              ++connect_calls;
+              connect_result = result;
+            })));
+  proxy_delegate_->WaitForOnTunnelHeadersReceivedAsyncCompletion();
+  ASSERT_EQ(0, connect_calls);
+
+  CloseSpdySession(ERR_ABORTED, std::string());
+  base::RunLoop().RunUntilIdle();
+  ASSERT_EQ(1, connect_calls);
+  EXPECT_EQ(ERR_ABORTED, connect_result);
+  ASSERT_FALSE(sock_->IsConnected());
+  proxy_delegate_->ResumeOnTunnelHeadersReceived();
+  base::RunLoop().RunUntilIdle();
+  EXPECT_EQ(1, connect_calls);
+  EXPECT_FALSE(sock_->IsConnected());
 }
 
 TEST_P(SpdyProxyClientSocketTest, ConnectWithAuthRequested) {

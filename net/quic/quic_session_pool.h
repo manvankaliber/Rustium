@@ -618,6 +618,11 @@ class NET_EXPORT_PRIVATE QuicSessionPool
   struct QuicCryptoClientConfigKey;
 
  private:
+  std::optional<QuicSocketConfigStep> ConfigureConnectedSocket(
+      DatagramClientSocket* socket,
+      const SocketTag& socket_tag,
+      int& result);
+
   class Job;
   class AsyncDnsJob;
   class DirectJob;

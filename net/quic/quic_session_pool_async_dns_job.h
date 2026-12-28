@@ -31,8 +31,14 @@
 #include "net/quic/quic_session_pool_job.h"
 #include "net/spdy/multiplexed_session_creation_initiator.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_versions.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace quic_pool_state {
+struct Race;
+struct DnsJob;
+}  // namespace quic_pool_state
 
 // An AsyncDnsJob is a QuicSessionPool::Job that handles direct connections to
 // the destination, resolving the hostname with
@@ -254,6 +260,7 @@ class QuicSessionPool::AsyncDnsJob
   void OnAttemptInFlight(const EndpointConnector& connector);
 
  private:
+  rust::Box<quic_pool_state::DnsJob> dns_state_;
   static const char* SuccessSourceToCompletionReason(SuccessSource source);
 
   struct ConnectionState {
@@ -263,24 +270,16 @@ class QuicSessionPool::AsyncDnsJob
     // Runs while only the primary slot is filled. On expiry the job fills the
     // secondary slot so that an IPv4 attempt runs next to the IPv6 one.
     base::OneShotTimer slow_timer;
-    // Set once the slow timer was armed. The timer is armed at most once per
-    // connection state.
-    bool slow_timer_started = false;
-    // Whether the primary connector prefers IPv6 while the secondary slot is
-    // empty. Flipped to the opposite of the failed attempt's family on each
-    // failure so that a single connector alternates between IPv6 and IPv4.
-    bool prefer_ipv6 = true;
+    rust::Box<quic_pool_state::Race> race;
     // The connector that may use IPv6 once both slots are filled, and both
     // families while the secondary slot is empty. Created when the job first
     // has something to attempt.
     std::unique_ptr<EndpointConnector> primary_connector;
     // The connector that may use IPv4 only. Created when the slow timer fires.
     std::unique_ptr<EndpointConnector> secondary_connector;
-    // The candidates already handed out for an attempt. Lives here because the
-    // connectors of one state must not attempt the same candidate twice. A
-    // vector because ParsedQuicVersion can be compared but not ordered.
-    std::vector<Candidate> claimed_candidates_;
   };
+
+  bool ClaimCandidate(ConnectionState& state, const Candidate& candidate);
 
   ConnectionState& GetState(const EndpointConnector& connector);
   const ConnectionState& GetState(const EndpointConnector& connector) const;
@@ -414,7 +413,7 @@ class QuicSessionPool::AsyncDnsJob
   const std::optional<ConnectionManagementConfig> connection_management_config_;
 
   // Set when the resolver reported its final result.
-  bool resolution_finished_ = false;
+
   // Set when the one-shot host resolution signal fired. This can happen
   // before the resolver finishes.
   bool host_resolution_notified_ = false;
@@ -425,7 +424,6 @@ class QuicSessionPool::AsyncDnsJob
   bool no_matching_alpn_signaled_ = false;
   // The failure that the posted NotifyRequestsOfAttemptFailure() task will
   // report. Set only while that task is posted.
-  std::optional<int> pending_attempt_failure_rv_;
   // The attempt whose failure the session creation signal carried, if any.
   std::optional<int> session_creation_failure_attempt_id_;
   // Cleared after the first IP pooling check that saw endpoints. Later

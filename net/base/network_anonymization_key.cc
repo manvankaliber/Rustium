@@ -4,11 +4,13 @@
 #include "net/base/network_anonymization_key.h"
 
 #include <atomic>
+#include <cstdint>
 #include <optional>
 
 #include "base/check.h"
 #include "base/feature_list.h"
 #include "base/no_destructor.h"
+#include "base/notreached.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/strcat.h"
 #include "base/types/pass_key.h"
@@ -18,12 +20,18 @@
 #include "net/base/net_export.h"
 #include "net/base/network_isolation_key.h"
 #include "net/base/network_isolation_partition.h"
+#include "net/base/network_isolation_policy.rs.h"
 #include "net/base/schemeful_site.h"
 #include "net/cookies/site_for_cookies.h"
 
 namespace net {
 
 namespace {
+
+using network_isolation_policy::AnonymizationLayout;
+using network_isolation_policy::AnonymizationValue;
+
+static_assert(static_cast<int32_t>(NetworkIsolationPartition::kGeneral) == 0);
 
 // True if network state partitioning should be enabled regardless of feature
 // settings.
@@ -91,12 +99,14 @@ NetworkAnonymizationKey NetworkAnonymizationKey::CreateFromFrameSite(
 
 NetworkAnonymizationKey NetworkAnonymizationKey::CreateFromNetworkIsolationKey(
     const net::NetworkIsolationKey& network_isolation_key) {
+  const auto& top = network_isolation_key.GetTopFrameSite();
+  const auto& frame =
+      network_isolation_key.GetFrameSiteForNetworkAnonymizationKey(
+          base::PassKey<NetworkAnonymizationKey>());
+  const bool is_cross_site = network_isolation_policy::project_cross_site(
+      top.has_value(), frame.has_value(), top && frame && *top == *frame);
   return NetworkAnonymizationKey(
-      network_isolation_key.GetTopFrameSite(),
-      network_isolation_key.GetTopFrameSite() !=
-          network_isolation_key.GetFrameSiteForNetworkAnonymizationKey(
-              base::PassKey<NetworkAnonymizationKey>()),
-      network_isolation_key.GetNonce(),
+      top, is_cross_site, network_isolation_key.GetNonce(),
       network_isolation_key.GetNetworkIsolationPartition());
 }
 
@@ -138,31 +148,35 @@ bool NetworkAnonymizationKey::IsEmpty() const {
 }
 
 bool NetworkAnonymizationKey::IsTransient() const {
-  if (IsEmpty()) {
-    return true;
-  }
-
-  return GetTopFrameSite()->opaque() || GetNonce().has_value();
+  const auto& site = GetTopFrameSite();
+  return network_isolation_policy::anonymization_key_is_transient(
+      site.has_value(), site && site->opaque(), GetNonce().has_value());
 }
 
 bool NetworkAnonymizationKey::ToValue(base::Value* out_value) const {
-  if (IsEmpty()) {
-    // Empty kGeneral partition NAKs just use an empty list, while empty NAKs
-    // for other partitions are represented as single-element lists.
-    base::ListValue list;
-    if (network_isolation_partition() != NetworkIsolationPartition::kGeneral) {
+  const auto& site = GetTopFrameSite();
+  const auto layout = network_isolation_policy::anonymization_write_layout(
+      site.has_value(), site && site->opaque(), GetNonce().has_value(),
+      static_cast<int32_t>(network_isolation_partition()));
+  switch (layout) {
+    case AnonymizationLayout::kReject:
+      return false;
+    case AnonymizationLayout::kEmpty:
+      *out_value = base::Value(base::ListValue());
+      return true;
+    case AnonymizationLayout::kEmptyWithPartition: {
+      base::ListValue list;
       list.Append(base::strict_cast<int32_t>(network_isolation_partition()));
+      *out_value = base::Value(std::move(list));
+      return true;
     }
-    *out_value = base::Value(std::move(list));
-    return true;
+    case AnonymizationLayout::kSiteWithPartition:
+      break;
+    case AnonymizationLayout::kLegacySite:
+      NOTREACHED();
   }
 
-  if (IsTransient()) {
-    return false;
-  }
-
-  std::optional<std::string> top_frame_value =
-      SerializeSiteWithNonce(*GetTopFrameSite());
+  std::optional<std::string> top_frame_value = SerializeSiteWithNonce(*site);
   if (!top_frame_value) {
     return false;
   }
@@ -185,12 +199,19 @@ bool NetworkAnonymizationKey::FromValue(
   }
 
   const base::ListValue& list = value.GetList();
-  if (list.empty()) {
+  const auto size = list.size();
+  const auto layout = network_isolation_policy::anonymization_read_layout(
+      AnonymizationValue{size, size >= 2 && list[0].is_string(),
+                         size >= 2 && list[1].is_bool()});
+  if (layout == AnonymizationLayout::kReject) {
+    return false;
+  }
+  if (layout == AnonymizationLayout::kEmpty) {
     *network_anonymization_key = NetworkAnonymizationKey();
     return true;
   }
 
-  if (list.size() == 1) {
+  if (layout == AnonymizationLayout::kEmptyWithPartition) {
     std::optional<NetworkIsolationPartition> network_isolation_partition =
         ValueToNetworkIsolationPartition(list[0]);
     if (!network_isolation_partition) {
@@ -200,16 +221,6 @@ bool NetworkAnonymizationKey::FromValue(
         NetworkAnonymizationKey::CreateEmptyWithPartition(
             *network_isolation_partition);
     return true;
-  }
-
-  // Check the format.
-  // While migrating to using NetworkIsolationPartition, continue supporting
-  // values of length 2 for a few months.
-  // TODO(abigailkatcoff): Stop support for lists of length 2 after a few
-  // months.
-  CHECK_GE(list.size(), 2u);
-  if (list.size() > 3 || !list[0].is_string() || !list[1].is_bool()) {
-    return false;
   }
 
   // Check top_level_site is valid for any key scheme
@@ -224,7 +235,7 @@ bool NetworkAnonymizationKey::FromValue(
 
   NetworkIsolationPartition network_isolation_partition =
       NetworkIsolationPartition::kGeneral;
-  if (list.size() == 3) {
+  if (layout == AnonymizationLayout::kSiteWithPartition) {
     std::optional<NetworkIsolationPartition> parsed_partition =
         ValueToNetworkIsolationPartition(list[2]);
     if (!parsed_partition) {

@@ -71,7 +71,9 @@
 #include "net/http/http_stream.h"
 #include "net/http/http_stream_factory.h"
 #include "net/http/http_stream_pool.h"
+#include "net/http/http_transaction_state.rs.h"
 #include "net/http/http_util.h"
+#include "net/http/transaction_policy.rs.h"
 #include "net/http/transport_security_state.h"
 #include "net/http/url_security_manager.h"
 #include "net/log/net_log_event_type.h"
@@ -104,11 +106,56 @@ namespace net {
 
 namespace {
 
+using transaction_policy::NetError;
+using transaction_policy::ResponseProtocol;
+
+// Keep the bridge's wire values aligned with the native enums.
+static_assert(static_cast<int>(NetError::Ok) == OK);
+static_assert(static_cast<int>(NetError::SocketNotConnected) ==
+              ERR_SOCKET_NOT_CONNECTED);
+static_assert(static_cast<int>(NetError::ConnectionClosed) ==
+              ERR_CONNECTION_CLOSED);
+static_assert(static_cast<int>(NetError::ConnectionReset) ==
+              ERR_CONNECTION_RESET);
+static_assert(static_cast<int>(NetError::ConnectionAborted) ==
+              ERR_CONNECTION_ABORTED);
+static_assert(static_cast<int>(NetError::ClientAuthCertNeeded) ==
+              ERR_SSL_CLIENT_AUTH_CERT_NEEDED);
+static_assert(static_cast<int>(NetError::ClientAuthSignatureFailed) ==
+              ERR_SSL_CLIENT_AUTH_SIGNATURE_FAILED);
+static_assert(static_cast<int>(NetError::EarlyDataRejected) ==
+              ERR_EARLY_DATA_REJECTED);
+static_assert(static_cast<int>(NetError::WrongVersionOnEarlyData) ==
+              ERR_WRONG_VERSION_ON_EARLY_DATA);
+static_assert(static_cast<int>(NetError::EmptyResponse) == ERR_EMPTY_RESPONSE);
+static_assert(static_cast<int>(NetError::Http2ServerRefusedStream) ==
+              ERR_HTTP2_SERVER_REFUSED_STREAM);
+static_assert(static_cast<int>(NetError::Http2PingFailed) ==
+              ERR_HTTP2_PING_FAILED);
+static_assert(static_cast<int>(NetError::QuicProtocolError) ==
+              ERR_QUIC_PROTOCOL_ERROR);
+static_assert(static_cast<int>(NetError::QuicHandshakeFailed) ==
+              ERR_QUIC_HANDSHAKE_FAILED);
+static_assert(static_cast<int>(NetError::Http11Required) ==
+              ERR_HTTP_1_1_REQUIRED);
+static_assert(static_cast<int>(NetError::ProxyHttp11Required) ==
+              ERR_PROXY_HTTP_1_1_REQUIRED);
+static_assert(static_cast<int>(NetError::QuicGoawayRequestCanBeRetried) ==
+              ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED);
+static_assert(static_cast<int>(ResponseProtocol::Http1) ==
+              static_cast<int>(HttpConnectionInfoCoarse::kHTTP1));
+static_assert(static_cast<int>(ResponseProtocol::Http2) ==
+              static_cast<int>(HttpConnectionInfoCoarse::kHTTP2));
+static_assert(static_cast<int>(ResponseProtocol::Quic) ==
+              static_cast<int>(HttpConnectionInfoCoarse::kQUIC));
+static_assert(static_cast<int>(ResponseProtocol::Other) ==
+              static_cast<int>(HttpConnectionInfoCoarse::kOTHER));
+
 // Max number of |retry_attempts| (excluding the initial request) after which
 // we give up and show an error page.
 const size_t kMaxRetryAttempts = 2;
 
-// Max number of `retry_attempts_on_connection_errors_` for connection errors,
+// Max number of connection-error retries,
 // after which we give up and crash early.
 const size_t kMaxRetryAttemptsOnConnectionErrors = 50;
 
@@ -161,50 +208,17 @@ bool EarlyHintsAreAllowedOn(HttpConnectionInfo connection_info) {
   }
 }
 
-// These values are persisted to logs. Entries should not be renumbered and
-// numeric values should never be reused.
-enum class WebSocketFallbackResult {
-  kSuccessHttp11 = 0,
-  kSuccessHttp2 = 1,
-  kSuccessHttp11AfterFallback = 2,
-  kFailure = 3,
-  kFailureAfterFallback = 4,
-  kSuccessHttp3 = 5,
-  kMaxValue = kSuccessHttp3,
-};
-
-WebSocketFallbackResult CalculateWebSocketFallbackResult(
-    int result,
-    bool http_1_1_was_required,
-    HttpConnectionInfoCoarse connection_info) {
-  if (result == OK) {
-    if (connection_info == HttpConnectionInfoCoarse::kHTTP2) {
-      return WebSocketFallbackResult::kSuccessHttp2;
-    }
-    if (connection_info == HttpConnectionInfoCoarse::kQUIC) {
-      return WebSocketFallbackResult::kSuccessHttp3;
-    }
-    return http_1_1_was_required
-               ? WebSocketFallbackResult::kSuccessHttp11AfterFallback
-               : WebSocketFallbackResult::kSuccessHttp11;
-  }
-
-  return http_1_1_was_required ? WebSocketFallbackResult::kFailureAfterFallback
-                               : WebSocketFallbackResult::kFailure;
-}
-
 void RecordWebSocketFallbackResult(int result,
                                    bool http_1_1_was_required,
                                    HttpConnectionInfoCoarse connection_info) {
-  // `connection_info` could be kOTHER in tests.
-  if (connection_info == HttpConnectionInfoCoarse::kOTHER) {
-    return;
+  using Outcome = transaction_policy::WebSocketFallbackResult;
+  const auto outcome = transaction_policy::websocket_fallback_result(
+      static_cast<NetError>(result), http_1_1_was_required,
+      static_cast<ResponseProtocol>(connection_info));
+  if (outcome != Outcome::Count) {
+    base::UmaHistogramEnumeration("Net.WebSocket.FallbackResult", outcome,
+                                  Outcome::Count);
   }
-
-  base::UmaHistogramEnumeration(
-      "Net.WebSocket.FallbackResult",
-      CalculateWebSocketFallbackResult(result, http_1_1_was_required,
-                                       connection_info));
 }
 
 // TODO(https://crbug.com/413557424): Remove DuplicateRequestLogger, calling
@@ -359,24 +373,58 @@ BASE_FEATURE(kLogDuplicateRequests, base::FEATURE_DISABLED_BY_DEFAULT);
 
 const int HttpNetworkTransaction::kDrainBodyBufferSize;
 
+struct HttpNetworkTransaction::RustPolicy {
+  rust::Box<http_transaction_state::Policy> policy =
+      http_transaction_state::new_policy(kMaxRetryAttempts,
+                                         kMaxRetryAttemptsOnConnectionErrors,
+                                         kMaxRestarts,
+                                         kMaxAuthControllerResetsOnProxyChange);
+};
+
+HttpNetworkTransaction::State HttpNetworkTransaction::next_state() const {
+  static_assert(
+      STATE_CREATE_STREAM == 0 && STATE_CREATE_STREAM_COMPLETE == 1 &&
+      STATE_INIT_STREAM == 2 && STATE_INIT_STREAM_COMPLETE == 3 &&
+      STATE_CONNECTED_CALLBACK == 4 && STATE_CONNECTED_CALLBACK_COMPLETE == 5 &&
+      STATE_GENERATE_PROXY_AUTH_TOKEN == 6 &&
+      STATE_GENERATE_PROXY_AUTH_TOKEN_COMPLETE == 7 &&
+      STATE_GENERATE_SERVER_AUTH_TOKEN == 8 &&
+      STATE_GENERATE_SERVER_AUTH_TOKEN_COMPLETE == 9 &&
+      STATE_INIT_REQUEST_BODY == 10 && STATE_INIT_REQUEST_BODY_COMPLETE == 11 &&
+      STATE_BUILD_REQUEST == 12 && STATE_BUILD_REQUEST_COMPLETE == 13 &&
+      STATE_SEND_REQUEST == 14 && STATE_SEND_REQUEST_COMPLETE == 15 &&
+      STATE_READ_HEADERS == 16 && STATE_READ_HEADERS_COMPLETE == 17 &&
+      STATE_READ_BODY == 18 && STATE_READ_BODY_COMPLETE == 19 &&
+      STATE_DRAIN_BODY_FOR_AUTH_RESTART == 20 &&
+      STATE_DRAIN_BODY_FOR_AUTH_RESTART_COMPLETE == 21 && STATE_NONE == 22);
+  return static_cast<State>(rust_policy_->policy->next_state());
+}
+void HttpNetworkTransaction::SetNextState(State state) {
+  rust_policy_->policy->set_next_state(static_cast<uint8_t>(state));
+}
+HttpNetworkTransaction::State HttpNetworkTransaction::TakeNextState() {
+  return static_cast<State>(rust_policy_->policy->take_next_state());
+}
+
 HttpNetworkTransaction::HttpNetworkTransaction(RequestPriority priority,
                                                HttpNetworkSession* session)
-    : io_callback_(base::BindRepeating(&HttpNetworkTransaction::OnIOComplete,
+    : rust_policy_(std::make_unique<RustPolicy>()),
+      io_callback_(base::BindRepeating(&HttpNetworkTransaction::OnIOComplete,
                                        base::Unretained(this))),
       session_(session),
       priority_(priority) {}
 
 HttpNetworkTransaction::~HttpNetworkTransaction() {
-  if (retry_attempts_on_connection_errors_ > 0) {
+  if (rust_policy_->policy->connection_retries() > 0) {
     base::UmaHistogramExactLinear(
         "Net.NetworkTransaction.RetryAttemptsOnConnectionErrors",
-        retry_attempts_on_connection_errors_,
+        rust_policy_->policy->connection_retries(),
         kMaxRetryAttemptsOnConnectionErrors + 1);
     base::UmaHistogramExactLinear(
         base::StrCat(
             {"Net.NetworkTransaction.RetryAttemptsOnConnectionErrors.",
              NegotiatedProtocolToHistogramSuffix(negotiated_protocol_)}),
-        retry_attempts_on_connection_errors_,
+        rust_policy_->policy->connection_retries(),
         kMaxRetryAttemptsOnConnectionErrors + 1);
   }
 
@@ -402,16 +450,24 @@ HttpNetworkTransaction::~HttpNetworkTransaction() {
     // TODO(mbelshe): The stream_ should be able to compute whether or not the
     //                stream should be kept alive.  No reason to compute here
     //                and pass it in.
-    if (!stream_->CanReuseConnection() || next_state_ != STATE_NONE ||
-        close_connection_on_destruction_) {
-      stream_->Close(true /* not reusable */);
-    } else if (stream_->IsResponseBodyComplete()) {
-      // If the response body is complete, we can just reuse the socket.
-      stream_->Close(false /* reusable */);
-    } else {
-      // Otherwise, we try to drain the response body.
-      HttpStream* stream = stream_.release();
-      stream->Drain(session_);
+    const bool reusable = stream_->CanReuseConnection();
+    const bool busy = next_state() != STATE_NONE;
+    const bool body_complete = reusable && !busy &&
+                               !close_connection_on_destruction_ &&
+                               stream_->IsResponseBodyComplete();
+    switch (http_transaction_state::stream_end(
+        reusable, busy, close_connection_on_destruction_, body_complete)) {
+      case http_transaction_state::StreamEnd::CloseUnusable:
+        stream_->Close(true /* not reusable */);
+        break;
+      case http_transaction_state::StreamEnd::CloseReusable:
+        stream_->Close(false /* reusable */);
+        break;
+      case http_transaction_state::StreamEnd::Drain: {
+        HttpStream* stream = stream_.release();
+        stream->Drain(session_);
+        break;
+      }
     }
   }
   if (request_ && request_->upload_data_stream)
@@ -472,7 +528,7 @@ int HttpNetworkTransaction::Start(const HttpRequestInfo* request_info,
     response_.restricted_prefetch = true;
   }
 
-  next_state_ = STATE_CREATE_STREAM;
+  SetNextState(STATE_CREATE_STREAM);
   int rv = DoLoop(OK);
   if (rv == ERR_IO_PENDING)
     callback_ = std::move(callback);
@@ -488,7 +544,7 @@ int HttpNetworkTransaction::RestartIgnoringLastError(
     CompletionOnceCallback callback) {
   DCHECK(!stream_.get());
   DCHECK(!stream_request_.get());
-  DCHECK_EQ(STATE_NONE, next_state_);
+  DCHECK_EQ(STATE_NONE, next_state());
 
   TRACE_EVENT("net", "HttpNetworkTransaction::RestartIgnoringLastError",
               NetLogWithSourceToFlow(net_log_));
@@ -497,7 +553,7 @@ int HttpNetworkTransaction::RestartIgnoringLastError(
     return ERR_TOO_MANY_RETRIES;
 
   terminal_state_ = TerminalState::kAborted;
-  next_state_ = STATE_CREATE_STREAM;
+  SetNextState(STATE_CREATE_STREAM);
 
   int rv = DoLoop(OK);
   if (rv == ERR_IO_PENDING)
@@ -518,7 +574,7 @@ int HttpNetworkTransaction::RestartWithCertificate(
   // existing streams and stream requests to force a new connection.
   DCHECK(!stream_request_.get());
   DCHECK(!stream_.get());
-  DCHECK_EQ(STATE_NONE, next_state_);
+  DCHECK_EQ(STATE_NONE, next_state());
 
   TRACE_EVENT("net", "HttpNetworkTransaction::RestartWithCertificate",
               NetLogWithSourceToFlow(net_log_));
@@ -538,7 +594,7 @@ int HttpNetworkTransaction::RestartWithCertificate(
   // Reset the other member variables.
   // Note: this is necessary only with SSL renegotiation.
   ResetStateForRestart();
-  next_state_ = STATE_CREATE_STREAM;
+  SetNextState(STATE_CREATE_STREAM);
   int rv = DoLoop(OK);
   if (rv == ERR_IO_PENDING)
     callback_ = std::move(callback);
@@ -572,7 +628,7 @@ int HttpNetworkTransaction::RestartWithAuth(const AuthCredentials& credentials,
   if (target == HttpAuth::AUTH_PROXY && establishing_tunnel_) {
     // In this case, we've gathered credentials for use with proxy
     // authentication of a tunnel.
-    DCHECK_EQ(STATE_CREATE_STREAM_COMPLETE, next_state_);
+    DCHECK_EQ(STATE_CREATE_STREAM_COMPLETE, next_state());
     DCHECK(stream_request_ != nullptr);
     auth_controllers_[target] = nullptr;
     ResetStateForRestart();
@@ -607,25 +663,23 @@ void HttpNetworkTransaction::PrepareForAuthRestart(HttpAuth::Target target) {
     stream_->SetHTTP11Required();
   }
 
-  bool keep_alive = false;
-  // Even if the server says the connection is keep-alive, we have to be
-  // able to find the end of each response in order to reuse the connection.
-  if (stream_->CanReuseConnection()) {
-    // If the response body hasn't been completely read, we need to drain
-    // it first.
-    if (!stream_->IsResponseBodyComplete()) {
-      next_state_ = STATE_DRAIN_BODY_FOR_AUTH_RESTART;
-      read_buf_ = base::MakeRefCounted<IOBufferWithSize>(
-          kDrainBodyBufferSize);  // A bit bucket.
+  // Observe body completion only if the connection is reusable, as before.
+  const bool reusable = stream_->CanReuseConnection();
+  const bool complete = reusable && stream_->IsResponseBodyComplete();
+  switch (http_transaction_state::auth_restart(reusable, complete)) {
+    case http_transaction_state::AuthRestart::Drain:
+      SetNextState(STATE_DRAIN_BODY_FOR_AUTH_RESTART);
+      read_buf_ = base::MakeRefCounted<IOBufferWithSize>(kDrainBodyBufferSize);
       read_buf_len_ = kDrainBodyBufferSize;
       return;
-    }
-    keep_alive = true;
+    case http_transaction_state::AuthRestart::Reuse:
+      DidDrainBodyForAuthRestart(true);
+      return;
+    case http_transaction_state::AuthRestart::Reconnect:
+      DidDrainBodyForAuthRestart(false);
+      return;
   }
-
-  // We don't need to drain the response body, so we act as if we had drained
-  // the response body.
-  DidDrainBodyForAuthRestart(keep_alive);
+  NOTREACHED();
 }
 
 void HttpNetworkTransaction::DidDrainBodyForAuthRestart(bool keep_alive) {
@@ -635,7 +689,8 @@ void HttpNetworkTransaction::DidDrainBodyForAuthRestart(bool keep_alive) {
     total_received_bytes_ += stream_->GetTotalReceivedBytes();
     total_sent_bytes_ += stream_->GetTotalSentBytes();
     std::unique_ptr<HttpStream> new_stream;
-    if (keep_alive && stream_->CanReuseConnection()) {
+    const bool reusable = keep_alive && stream_->CanReuseConnection();
+    if (http_transaction_state::renew_for_auth(keep_alive, reusable)) {
       // We should call connection_->set_idle_time(), but this doesn't occur
       // often enough to be worth the trouble.
       stream_->SetConnectionReused();
@@ -649,12 +704,12 @@ void HttpNetworkTransaction::DidDrainBodyForAuthRestart(bool keep_alive) {
       TRACE_EVENT("net", "HttpNetworkTransaction::DidDrainBodyForAuthRestart",
                   NetLogWithSourceToFlow(net_log_));
       stream_->Close(true);
-      next_state_ = STATE_CREATE_STREAM;
+      SetNextState(STATE_CREATE_STREAM);
     } else {
       // Renewed streams shouldn't carry over sent or received bytes.
       DCHECK_EQ(base::ByteSize(0), new_stream->GetTotalReceivedBytes());
       DCHECK_EQ(base::ByteSize(0), new_stream->GetTotalSentBytes());
-      next_state_ = STATE_CONNECTED_CALLBACK;
+      SetNextState(STATE_CONNECTED_CALLBACK);
     }
     stream_ = std::move(new_stream);
   }
@@ -675,7 +730,9 @@ int HttpNetworkTransaction::Read(IOBuffer* buf,
   DCHECK_LT(0, buf_len);
 
   scoped_refptr<HttpResponseHeaders> headers(GetResponseHeaders());
-  if (headers_valid_ && headers.get() && stream_request_.get()) {
+  if (http_transaction_state::tunnel_body_blocked(
+          headers_valid_, headers.get() != nullptr,
+          stream_request_.get() != nullptr)) {
     // We're trying to read the body of the response but we're still trying
     // to establish an SSL tunnel through an HTTP proxy.  We can't read these
     // bytes when establishing a tunnel because they might be controlled by
@@ -693,7 +750,7 @@ int HttpNetworkTransaction::Read(IOBuffer* buf,
   }
 
   // Are we using SPDY or HTTP?
-  next_state_ = STATE_READ_BODY;
+  SetNextState(STATE_READ_BODY);
 
   read_buf_ = buf;
   read_buf_len_ = buf_len;
@@ -735,7 +792,7 @@ const HttpResponseInfo* HttpNetworkTransaction::GetResponseInfo() const {
 LoadState HttpNetworkTransaction::GetLoadState() const {
   // TODO(wtc): Define a new LoadState value for the
   // STATE_INIT_CONNECTION_COMPLETE state, which delays the HTTP request.
-  switch (next_state_) {
+  switch (next_state()) {
     case STATE_CREATE_STREAM:
       return LOAD_STATE_WAITING_FOR_DELEGATE;
     case STATE_CREATE_STREAM_COMPLETE:
@@ -883,7 +940,7 @@ void HttpNetworkTransaction::SetIsSharedDictionaryReadAllowedCallback(
 }
 
 void HttpNetworkTransaction::ResumeAfterConnected(int result) {
-  DCHECK_EQ(next_state_, STATE_CONNECTED_CALLBACK_COMPLETE);
+  DCHECK_EQ(next_state(), STATE_CONNECTED_CALLBACK_COMPLETE);
 
   connected_callback_end_time_ = base::TimeTicks::Now();
   CHECK(!connected_callback_start_time_.is_null());
@@ -901,7 +958,7 @@ void HttpNetworkTransaction::CloseConnectionOnDestruction() {
 
 void HttpNetworkTransaction::OnStreamReady(const ProxyInfo& used_proxy_info,
                                            std::unique_ptr<HttpStream> stream) {
-  DCHECK_EQ(STATE_CREATE_STREAM_COMPLETE, next_state_);
+  DCHECK_EQ(STATE_CREATE_STREAM_COMPLETE, next_state());
   DCHECK(stream_request_.get());
 
   int rv = SetProxyInfo(used_proxy_info);
@@ -960,7 +1017,7 @@ void HttpNetworkTransaction::OnStreamFailed(
     const NetErrorDetails& net_error_details,
     const ProxyInfo& used_proxy_info,
     ResolveErrorInfo resolve_error_info) {
-  DCHECK_EQ(STATE_CREATE_STREAM_COMPLETE, next_state_);
+  DCHECK_EQ(STATE_CREATE_STREAM_COMPLETE, next_state());
   DCHECK_NE(OK, result);
   DCHECK(stream_request_.get());
   DCHECK(!stream_.get());
@@ -976,7 +1033,7 @@ void HttpNetworkTransaction::OnStreamFailed(
 
 void HttpNetworkTransaction::OnCertificateError(int result,
                                                 const SSLInfo& ssl_info) {
-  DCHECK_EQ(STATE_CREATE_STREAM_COMPLETE, next_state_);
+  DCHECK_EQ(STATE_CREATE_STREAM_COMPLETE, next_state());
   DCHECK_NE(OK, result);
   DCHECK(stream_request_.get());
   DCHECK(!stream_.get());
@@ -1000,7 +1057,7 @@ void HttpNetworkTransaction::OnNeedsProxyAuth(
     const ProxyInfo& used_proxy_info,
     HttpAuthController* auth_controller) {
   DCHECK(stream_request_.get());
-  DCHECK_EQ(STATE_CREATE_STREAM_COMPLETE, next_state_);
+  DCHECK_EQ(STATE_CREATE_STREAM_COMPLETE, next_state());
 
   int rv = SetProxyInfo(used_proxy_info);
   if (rv != OK) {
@@ -1029,7 +1086,7 @@ void HttpNetworkTransaction::OnNeedsProxyAuth(
 }
 
 void HttpNetworkTransaction::OnNeedsClientAuth(SSLCertRequestInfo* cert_info) {
-  DCHECK_EQ(STATE_CREATE_STREAM_COMPLETE, next_state_);
+  DCHECK_EQ(STATE_CREATE_STREAM_COMPLETE, next_state());
 
   response_.cert_request_info = cert_info;
   OnIOComplete(ERR_SSL_CLIENT_AUTH_CERT_NEEDED);
@@ -1082,14 +1139,13 @@ void HttpNetworkTransaction::OnIOComplete(int result) {
 }
 
 int HttpNetworkTransaction::DoLoop(int result) {
-  DCHECK(next_state_ != STATE_NONE);
+  DCHECK(next_state() != STATE_NONE);
 
   int rv = result;
   State last_state = STATE_NONE;
   do {
-    State state = next_state_;
+    State state = TakeNextState();
     last_state = state;
-    next_state_ = STATE_NONE;
     switch (state) {
       case STATE_CREATE_STREAM:
         DCHECK_EQ(OK, rv);
@@ -1183,29 +1239,23 @@ int HttpNetworkTransaction::DoLoop(int result) {
       default:
         NOTREACHED() << "bad state";
     }
-  } while (rv != ERR_IO_PENDING && next_state_ != STATE_NONE);
+  } while (rv != ERR_IO_PENDING && next_state() != STATE_NONE);
 
-  // Update `terminal_state_` on final states only.
-  if (rv <= 0 && rv != ERR_IO_PENDING) {
-    const bool sent_request = last_state >= STATE_SEND_REQUEST_COMPLETE;
-    switch (rv) {
-      case OK:
-        terminal_state_ = last_state == STATE_READ_BODY_COMPLETE
-                              ? TerminalState::kSuccess
-                              : TerminalState::kResponseOk;
-        break;
-
-      case ERR_NETWORK_CHANGED:
-        terminal_state_ =
-            sent_request ? TerminalState::kNetworkChangedAfterSendingRequest
-                         : TerminalState::kNetworkChangedBeforeSendingRequest;
-        break;
-
-      default:
-        terminal_state_ = sent_request
-                              ? TerminalState::kOtherErrorAfterSendingRequest
-                              : TerminalState::kOtherErrorBeforeSendingRequest;
-    }
+  // Preserve the persisted terminal-state values and state-order boundary.
+  static_assert(
+      static_cast<int>(TerminalState::kNetworkChangedBeforeSendingRequest) ==
+          1 &&
+      static_cast<int>(TerminalState::kOtherErrorBeforeSendingRequest) == 2 &&
+      static_cast<int>(TerminalState::kNetworkChangedAfterSendingRequest) ==
+          3 &&
+      static_cast<int>(TerminalState::kOtherErrorAfterSendingRequest) == 4 &&
+      static_cast<int>(TerminalState::kResponseOk) == 5 &&
+      static_cast<int>(TerminalState::kSuccess) == 6);
+  const int terminal = http_transaction_state::terminal_result(
+      rv, rv == ERR_IO_PENDING, rv == ERR_NETWORK_CHANGED,
+      static_cast<uint8_t>(last_state));
+  if (terminal >= 0) {
+    terminal_state_ = static_cast<TerminalState>(terminal);
   }
 
   return rv;
@@ -1214,10 +1264,11 @@ int HttpNetworkTransaction::DoLoop(int result) {
 int HttpNetworkTransaction::DoCreateStream() {
   TRACE_EVENT("net", "HttpNetworkTransaction::CreateStream",
               NetLogWithSourceToFlow(net_log_), "retry_attempts",
-              retry_attempts_, "num_restarts", num_restarts_);
+              rust_policy_->policy->retry_attempts(), "num_restarts",
+              rust_policy_->policy->restarts());
   response_.network_accessed = true;
 
-  next_state_ = STATE_CREATE_STREAM_COMPLETE;
+  SetNextState(STATE_CREATE_STREAM_COMPLETE);
   // IP based pooling is only disabled on a retry after 421 Misdirected Request
   // is received. Alternative Services are also disabled in this case (though
   // they can also be disabled when retrying after a QUIC error).
@@ -1265,7 +1316,7 @@ int HttpNetworkTransaction::DoCreateStreamComplete(int result) {
   RecordStreamRequestResult(result);
   CopyConnectionAttemptsFromStreamRequest();
   if (result == OK) {
-    next_state_ = STATE_CONNECTED_CALLBACK;
+    SetNextState(STATE_CONNECTED_CALLBACK);
     DCHECK(stream_.get());
   } else if (result == ERR_HTTP_1_1_REQUIRED ||
              result == ERR_PROXY_HTTP_1_1_REQUIRED) {
@@ -1289,7 +1340,7 @@ int HttpNetworkTransaction::DoConnectedCallback() {
   // HttpStream::GetAcceptChViaAlps() needs the HttpRequestInfo to retrieve
   // the ACCEPT_CH frame payload.
   stream_->RegisterRequest(request_);
-  next_state_ = STATE_CONNECTED_CALLBACK_COMPLETE;
+  SetNextState(STATE_CONNECTED_CALLBACK_COMPLETE);
 
   int result = stream_->GetRemoteEndpoint(&remote_endpoint_);
   if (result != OK) {
@@ -1345,7 +1396,7 @@ int HttpNetworkTransaction::DoConnectedCallbackComplete(int result) {
     return result;
   }
 
-  next_state_ = STATE_INIT_STREAM;
+  SetNextState(STATE_INIT_STREAM);
   return OK;
 }
 
@@ -1353,7 +1404,7 @@ int HttpNetworkTransaction::DoInitStream() {
   DCHECK(stream_.get());
   TRACE_EVENT("net", "HttpNetworkTransaction::InitStream",
               NetLogWithSourceToFlow(net_log_));
-  next_state_ = STATE_INIT_STREAM_COMPLETE;
+  SetNextState(STATE_INIT_STREAM_COMPLETE);
 
   initialize_stream_start_time_ = base::TimeTicks::Now();
   // Reset `initialize_stream_end_time_` to prevent an inconsistent state in
@@ -1408,12 +1459,12 @@ int HttpNetworkTransaction::DoInitStreamComplete(int result) {
     return result;
   }
 
-  next_state_ = STATE_GENERATE_PROXY_AUTH_TOKEN;
+  SetNextState(STATE_GENERATE_PROXY_AUTH_TOKEN);
   return result;
 }
 
 int HttpNetworkTransaction::DoGenerateProxyAuthToken() {
-  next_state_ = STATE_GENERATE_PROXY_AUTH_TOKEN_COMPLETE;
+  SetNextState(STATE_GENERATE_PROXY_AUTH_TOKEN_COMPLETE);
   if (!ShouldApplyProxyAuth()) {
     return OK;
   }
@@ -1455,12 +1506,12 @@ int HttpNetworkTransaction::DoGenerateProxyAuthToken() {
 int HttpNetworkTransaction::DoGenerateProxyAuthTokenComplete(int rv) {
   DCHECK_NE(ERR_IO_PENDING, rv);
   if (rv == OK)
-    next_state_ = STATE_GENERATE_SERVER_AUTH_TOKEN;
+    SetNextState(STATE_GENERATE_SERVER_AUTH_TOKEN);
   return rv;
 }
 
 int HttpNetworkTransaction::DoGenerateServerAuthToken() {
-  next_state_ = STATE_GENERATE_SERVER_AUTH_TOKEN_COMPLETE;
+  SetNextState(STATE_GENERATE_SERVER_AUTH_TOKEN_COMPLETE);
   HttpAuth::Target target = HttpAuth::AUTH_SERVER;
   if (!auth_controllers_[target].get()) {
     auth_controllers_[target] = base::MakeRefCounted<HttpAuthController>(
@@ -1481,7 +1532,7 @@ int HttpNetworkTransaction::DoGenerateServerAuthToken() {
 int HttpNetworkTransaction::DoGenerateServerAuthTokenComplete(int rv) {
   DCHECK_NE(ERR_IO_PENDING, rv);
   if (rv == OK)
-    next_state_ = STATE_INIT_REQUEST_BODY;
+    SetNextState(STATE_INIT_REQUEST_BODY);
   return rv;
 }
 
@@ -1547,7 +1598,7 @@ int HttpNetworkTransaction::BuildRequestHeaders(
 int HttpNetworkTransaction::DoInitRequestBody() {
   TRACE_EVENT("net", "HttpNetworkTransaction::InitRequestBody",
               NetLogWithSourceToFlow(net_log_));
-  next_state_ = STATE_INIT_REQUEST_BODY_COMPLETE;
+  SetNextState(STATE_INIT_REQUEST_BODY_COMPLETE);
   int rv = OK;
   if (request_->upload_data_stream)
     rv = request_->upload_data_stream->Init(
@@ -1561,14 +1612,14 @@ int HttpNetworkTransaction::DoInitRequestBodyComplete(int result) {
   TRACE_EVENT("net", "HttpNetworkTransaction::InitRequestBodyComplete",
               NetLogWithSourceToFlow(net_log_), "result", result);
   if (result == OK)
-    next_state_ = STATE_BUILD_REQUEST;
+    SetNextState(STATE_BUILD_REQUEST);
   return result;
 }
 
 int HttpNetworkTransaction::DoBuildRequest() {
   TRACE_EVENT("net", "HttpNetworkTransaction::BuildRequest",
               NetLogWithSourceToFlow(net_log_));
-  next_state_ = STATE_BUILD_REQUEST_COMPLETE;
+  SetNextState(STATE_BUILD_REQUEST_COMPLETE);
   headers_valid_ = false;
 
   // This is constructed lazily (instead of within our Start method), so that
@@ -1585,7 +1636,7 @@ int HttpNetworkTransaction::DoBuildRequestComplete(int result) {
   TRACE_EVENT("net", "HttpNetworkTransaction::BuildRequestComplete",
               NetLogWithSourceToFlow(net_log_), "result", result);
   if (result == OK) {
-    next_state_ = STATE_SEND_REQUEST;
+    SetNextState(STATE_SEND_REQUEST);
   }
   return result;
 }
@@ -1594,7 +1645,7 @@ int HttpNetworkTransaction::DoSendRequest() {
   TRACE_EVENT("net", "HttpNetworkTransaction::SendRequest",
               NetLogWithSourceToFlow(net_log_));
   send_start_time_ = base::TimeTicks::Now();
-  next_state_ = STATE_SEND_REQUEST_COMPLETE;
+  SetNextState(STATE_SEND_REQUEST_COMPLETE);
 
   if (base::FeatureList::IsEnabled(kLogDuplicateRequests) &&
       request_->method == "GET") {
@@ -1617,14 +1668,14 @@ int HttpNetworkTransaction::DoSendRequestComplete(int result) {
 
   if (result < 0)
     return HandleIOError(result);
-  next_state_ = STATE_READ_HEADERS;
+  SetNextState(STATE_READ_HEADERS);
   return OK;
 }
 
 int HttpNetworkTransaction::DoReadHeaders() {
   TRACE_EVENT("net", "HttpNetworkTransaction::ReadHeaders",
               NetLogWithSourceToFlow(net_log_));
-  next_state_ = STATE_READ_HEADERS_COMPLETE;
+  SetNextState(STATE_READ_HEADERS_COMPLETE);
   return stream_->ReadResponseHeaders(io_callback_);
 }
 
@@ -1661,8 +1712,8 @@ int HttpNetworkTransaction::DoReadHeadersComplete(int result) {
   // TODO(davidben): Consider moving this to HttpBasicStream, It's a little
   // bizarre for SPDY. Assuming this logic is useful at all.
   // TODO(davidben): Bubble the error code up so we do not cache?
-  if (result == ERR_CONNECTION_CLOSED && response_.headers.get())
-    result = OK;
+  static_assert(ERR_CONNECTION_CLOSED == -100);
+  result = http_transaction_state::headers_result(result, !!response_.headers);
 
   if (ForWebSocketHandshake()) {
     RecordWebSocketFallbackResult(
@@ -1705,8 +1756,8 @@ int HttpNetworkTransaction::DoReadHeadersComplete(int result) {
     // successful. This also puts us in the same state whether we passed
     // ownership of headers to `early_response_headers_callback_` or not.
     response_.headers = nullptr;
-    received_informational_response_ = true;
-    next_state_ = STATE_READ_HEADERS;
+    rust_policy_->policy->saw_informational();
+    SetNextState(STATE_READ_HEADERS);
     return OK;
   }
 
@@ -1716,10 +1767,15 @@ int HttpNetworkTransaction::DoReadHeadersComplete(int result) {
   // On a 408 response from the server ("Request Timeout") on a stale socket,
   // retry the request for HTTP/1.1 but not HTTP/2 or QUIC because those
   // multiplex requests and have no need for 408.
-  if (response_.headers->response_code() == HTTP_REQUEST_TIMEOUT &&
+  static_assert(HTTP_REQUEST_TIMEOUT == 408 && HTTP_TOO_EARLY == 425);
+  const int status_code = response_.headers->response_code();
+  const bool timeout_http1 =
+      status_code == HTTP_REQUEST_TIMEOUT &&
       HttpConnectionInfoToCoarse(response_.connection_info) ==
-          HttpConnectionInfoCoarse::kHTTP1 &&
-      stream_->IsConnectionReused()) {
+          HttpConnectionInfoCoarse::kHTTP1;
+  if (http_transaction_state::timeout_retry(
+          status_code, timeout_http1,
+          timeout_http1 && stream_->IsConnectionReused())) {
 #if BUILDFLAG(ENABLE_REPORTING)
     GenerateNetworkErrorLoggingReport(OK);
 #endif  // BUILDFLAG(ENABLE_REPORTING)
@@ -1738,21 +1794,26 @@ int HttpNetworkTransaction::DoReadHeadersComplete(int result) {
   if (response_headers_callback_)
     response_headers_callback_.Run(response_.headers);
 
-  if (response_.headers->GetHttpVersion() < HttpVersion(1, 0)) {
-    // HTTP/0.9 doesn't support the PUT method, so lack of response headers
-    // indicates a buggy server.  See:
-    // https://bugzilla.mozilla.org/show_bug.cgi?id=193921
-    if (request_->method == "PUT")
-      return ERR_METHOD_NOT_SUPPORTED;
+  // HTTP/0.9 doesn't support PUT; its missing headers imply a buggy server.
+  const HttpVersion response_version = response_.headers->GetHttpVersion();
+  const bool is_put =
+      response_version < HttpVersion(1, 0) && request_->method == "PUT";
+  if (!http_transaction_state::method_supported(response_version.major_value(),
+                                                response_version.minor_value(),
+                                                is_put)) {
+    return ERR_METHOD_NOT_SUPPORTED;
   }
 
-  if (response_.headers->response_code() == HTTP_TOO_EARLY) {
-    if (can_send_early_data_ && IsSecureRequest()) {
-      SSLInfo ssl_info;
-      stream_->GetSSLInfo(&ssl_info);
-      if (ssl_info.is_valid() && ssl_info.early_data_accepted) {
-        return HandleIOError(ERR_EARLY_DATA_REJECTED);
-      }
+  const int early_status = response_.headers->response_code();
+  const bool early_secure = early_status == HTTP_TOO_EARLY &&
+                            can_send_early_data_ && IsSecureRequest();
+  if (http_transaction_state::inspect_early_data(
+          early_status, can_send_early_data_, early_secure)) {
+    SSLInfo ssl_info;
+    stream_->GetSSLInfo(&ssl_info);
+    if (http_transaction_state::retry_early_data(
+            ssl_info.is_valid(), ssl_info.early_data_accepted)) {
+      return HandleIOError(ERR_EARLY_DATA_REJECTED);
     }
   }
 
@@ -1762,22 +1823,25 @@ int HttpNetworkTransaction::DoReadHeadersComplete(int result) {
   // We treat any other 1xx in this same way unless:
   //  * The response is 103, which is already handled above
   //  * This is a WebSocket request, in which case we pass it on up.
-  if (response_.headers->response_code() / 100 == 1 &&
-      !ForWebSocketHandshake()) {
+  const int informational_status = response_.headers->response_code();
+  const bool websocket_informational =
+      informational_status / 100 == 1 && ForWebSocketHandshake();
+  if (http_transaction_state::skip_informational(informational_status,
+                                                 websocket_informational)) {
     // As in the 103 Early Hints case above, clear headers so a connection close
     // before the final response results in an error.
     response_.headers = nullptr;
-    received_informational_response_ = true;
-    next_state_ = STATE_READ_HEADERS;
+    rust_policy_->policy->saw_informational();
+    SetNextState(STATE_READ_HEADERS);
     return OK;
   }
 
   const bool has_body_with_null_source =
       request_->upload_data_stream &&
       request_->upload_data_stream->has_null_source();
-  if (response_.headers->response_code() == 421 &&
-      (enable_ip_based_pooling_for_h2_ || enable_alternative_services_) &&
-      !has_body_with_null_source) {
+  if (http_transaction_state::misdirected_retry(
+          response_.headers->response_code(), enable_ip_based_pooling_for_h2_,
+          enable_alternative_services_, has_body_with_null_source)) {
 #if BUILDFLAG(ENABLE_REPORTING)
     GenerateNetworkErrorLoggingReport(OK);
 #endif  // BUILDFLAG(ENABLE_REPORTING)
@@ -1848,17 +1912,16 @@ int HttpNetworkTransaction::DoReadBody() {
   DCHECK_GT(read_buf_len_, 0);
   DCHECK(stream_ != nullptr);
 
-  next_state_ = STATE_READ_BODY_COMPLETE;
+  SetNextState(STATE_READ_BODY_COMPLETE);
   return stream_->ReadResponseBody(
       read_buf_.get(), read_buf_len_, io_callback_);
 }
 
 int HttpNetworkTransaction::DoReadBodyComplete(int result) {
   // We are done with the Read call.
-  bool done = false;
-  if (result <= 0) {
+  const bool done = http_transaction_state::body_read_done(result);
+  if (done) {
     DCHECK_NE(ERR_IO_PENDING, result);
-    done = true;
   } else {
     received_body_bytes_ += base::ByteSize(base::as_unsigned(result));
   }
@@ -1876,8 +1939,10 @@ int HttpNetworkTransaction::DoReadBodyComplete(int result) {
     // TODO(mbelshe): The keep-alive property is really a property of
     //    the stream.  No need to compute it here just to pass back
     //    to the stream's Close function.
-    bool keep_alive =
-        stream_->IsResponseBodyComplete() && stream_->CanReuseConnection();
+    const bool complete = stream_->IsResponseBodyComplete();
+    const bool reusable = complete && stream_->CanReuseConnection();
+    const bool keep_alive =
+        http_transaction_state::body_keep_alive(complete, reusable);
 
     stream_->Close(!keep_alive);
     // Note: we don't reset the stream here.  We've closed it, but we still
@@ -1890,8 +1955,9 @@ int HttpNetworkTransaction::DoReadBodyComplete(int result) {
 
     // This transaction was successful. If it had been retried because of an
     // error with an alternative service, mark that alternative service broken.
-    if (!enable_alternative_services_ &&
-        retried_alternative_service_.protocol != NextProto::kProtoUnknown) {
+    if (transaction_policy::should_mark_retried_alternative_service_broken(
+            enable_alternative_services_,
+            retried_alternative_service_.protocol != NextProto::kProtoUnknown)) {
       HistogramBrokenAlternateProtocolLocation(
           BROKEN_ALTERNATE_PROTOCOL_LOCATION_HTTP_NETWORK_TRANSACTION);
       session_->http_server_properties()->MarkAlternativeServiceBroken(
@@ -1911,37 +1977,29 @@ int HttpNetworkTransaction::DoReadBodyComplete(int result) {
 }
 
 int HttpNetworkTransaction::DoDrainBodyForAuthRestart() {
-  // This method differs from DoReadBody only in the next_state_.  So we just
-  // call DoReadBody and override the next_state_.  Perhaps there is a more
+  // This method differs from DoReadBody only in the next_state().  So we just
+  // call DoReadBody and override the next_state().  Perhaps there is a more
   // elegant way for these two methods to share code.
   int rv = DoReadBody();
-  DCHECK(next_state_ == STATE_READ_BODY_COMPLETE);
-  next_state_ = STATE_DRAIN_BODY_FOR_AUTH_RESTART_COMPLETE;
+  DCHECK(next_state() == STATE_READ_BODY_COMPLETE);
+  SetNextState(STATE_DRAIN_BODY_FOR_AUTH_RESTART_COMPLETE);
   return rv;
 }
 
 // TODO(wtc): This method and the DoReadBodyComplete method are almost
 // the same.  Figure out a good way for these two methods to share code.
 int HttpNetworkTransaction::DoDrainBodyForAuthRestartComplete(int result) {
-  // keep_alive defaults to true because the very reason we're draining the
-  // response body is to reuse the connection for auth restart.
-  bool done = false, keep_alive = true;
-  if (result < 0) {
-    // Error or closed connection while reading the socket.
-    // Note: No Network Error Logging report is generated here because a report
-    // will have already been generated for the original request due to the auth
-    // challenge, so a second report is not generated for the same request here.
-    done = true;
-    keep_alive = false;
-  } else if (stream_->IsResponseBodyComplete()) {
-    done = true;
-  }
-
-  if (done) {
-    DidDrainBodyForAuthRestart(keep_alive);
-  } else {
-    // Keep draining.
-    next_state_ = STATE_DRAIN_BODY_FOR_AUTH_RESTART;
+  const bool complete = result >= 0 && stream_->IsResponseBodyComplete();
+  switch (http_transaction_state::auth_drain(result, complete)) {
+    case http_transaction_state::AuthDrain::Failed:
+      DidDrainBodyForAuthRestart(false);
+      break;
+    case http_transaction_state::AuthDrain::Complete:
+      DidDrainBodyForAuthRestart(true);
+      break;
+    case http_transaction_state::AuthDrain::Continue:
+      SetNextState(STATE_DRAIN_BODY_FOR_AUTH_RESTART);
+      break;
   }
 
   return OK;
@@ -2141,60 +2199,55 @@ int HttpNetworkTransaction::HandleSSLClientAuthError(int error) {
     DCHECK(server_using_tls || proxy_using_tls);
   }
 
-  if (session_->ssl_client_context()->ClearClientCertificate(host_port_pair)) {
-    // The private key handle may have gone stale due to, e.g., the user
-    // unplugging their smartcard. Operating systems do not provide reliable
-    // notifications for this, so if the signature failed and the user was
-    // not already prompted for certificate on this request, retry to ask
-    // the user for a new one.
-    //
-    // TODO(davidben): There is no corresponding feature for proxy client
-    // certificates. Ideally this would live at a lower level, common to both,
-    // but |configured_client_cert_for_server_| is not accessible below the
-    // socket pools.
-    if (is_server && error == ERR_SSL_CLIENT_AUTH_SIGNATURE_FAILED &&
-        !configured_client_cert_for_server_ && !HasExceededMaxRetries()) {
-      retry_attempts_++;
-      net_log_.AddEventWithNetErrorCode(
-          NetLogEventType::HTTP_TRANSACTION_RESTART_AFTER_ERROR, error);
-      ResetConnectionAndRequestForResend(
-          RetryReason::kSslClientAuthSignatureFailed);
-      return OK;
-    }
+  const bool cleared_certificate =
+      session_->ssl_client_context()->ClearClientCertificate(host_port_pair);
+  // A stale private key handle (e.g. after unplugging a smartcard) can
+  // require a new certificate prompt. Proxy certificates are handled below
+  // the transaction layer.
+  if (!transaction_policy::retry_client_auth_signature(
+          static_cast<NetError>(error), cleared_certificate, is_server,
+          configured_client_cert_for_server_, !HasExceededMaxRetries())) {
+    return error;
   }
-  return error;
+
+  rust_policy_->policy->record_retry();
+  net_log_.AddEventWithNetErrorCode(
+      NetLogEventType::HTTP_TRANSACTION_RESTART_AFTER_ERROR, error);
+  ResetConnectionAndRequestForResend(RetryReason::kSslClientAuthSignatureFailed);
+  return OK;
 }
 
 // static
 std::optional<HttpNetworkTransaction::RetryReason>
 HttpNetworkTransaction::GetRetryReasonForIOError(int error) {
-  switch (error) {
-    case ERR_CONNECTION_RESET:
-      return RetryReason::kConnectionReset;
-    case ERR_CONNECTION_CLOSED:
-      return RetryReason::kConnectionClosed;
-    case ERR_CONNECTION_ABORTED:
-      return RetryReason::kConnectionAborted;
-    case ERR_SOCKET_NOT_CONNECTED:
-      return RetryReason::kSocketNotConnected;
-    case ERR_EMPTY_RESPONSE:
-      return RetryReason::kEmptyResponse;
-    case ERR_EARLY_DATA_REJECTED:
-      return RetryReason::kEarlyDataRejected;
-    case ERR_WRONG_VERSION_ON_EARLY_DATA:
-      return RetryReason::kWrongVersionOnEarlyData;
-    case ERR_HTTP2_PING_FAILED:
-      return RetryReason::kHttp2PingFailed;
-    case ERR_HTTP2_SERVER_REFUSED_STREAM:
-      return RetryReason::kHttp2ServerRefusedStream;
-    case ERR_QUIC_HANDSHAKE_FAILED:
-      return RetryReason::kQuicHandshakeFailed;
-    case ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED:
-      return RetryReason::kQuicGoawayRequestCanBeRetried;
-    case ERR_QUIC_PROTOCOL_ERROR:
-      return RetryReason::kQuicProtocolError;
+  static_assert(ERR_CONNECTION_RESET == -101 && ERR_CONNECTION_CLOSED == -100 &&
+                ERR_CONNECTION_ABORTED == -103 &&
+                ERR_SOCKET_NOT_CONNECTED == -15 && ERR_EMPTY_RESPONSE == -324 &&
+                ERR_EARLY_DATA_REJECTED == -178 &&
+                ERR_WRONG_VERSION_ON_EARLY_DATA == -179 &&
+                ERR_HTTP2_PING_FAILED == -352 &&
+                ERR_HTTP2_SERVER_REFUSED_STREAM == -351 &&
+                ERR_QUIC_HANDSHAKE_FAILED == -358 &&
+                ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED == -381 &&
+                ERR_QUIC_PROTOCOL_ERROR == -356);
+  static_assert(
+      static_cast<int>(RetryReason::kConnectionReset) == 4 &&
+      static_cast<int>(RetryReason::kConnectionClosed) == 5 &&
+      static_cast<int>(RetryReason::kConnectionAborted) == 6 &&
+      static_cast<int>(RetryReason::kSocketNotConnected) == 7 &&
+      static_cast<int>(RetryReason::kEmptyResponse) == 8 &&
+      static_cast<int>(RetryReason::kEarlyDataRejected) == 9 &&
+      static_cast<int>(RetryReason::kWrongVersionOnEarlyData) == 10 &&
+      static_cast<int>(RetryReason::kHttp2PingFailed) == 11 &&
+      static_cast<int>(RetryReason::kHttp2ServerRefusedStream) == 12 &&
+      static_cast<int>(RetryReason::kQuicHandshakeFailed) == 16 &&
+      static_cast<int>(RetryReason::kQuicGoawayRequestCanBeRetried) == 17 &&
+      static_cast<int>(RetryReason::kQuicProtocolError) == 18);
+  const int reason = http_transaction_state::retry_reason(error);
+  if (reason < 0) {
+    return std::nullopt;
   }
-  return std::nullopt;
+  return static_cast<RetryReason>(reason);
 }
 
 // This method determines whether it is safe to resend the request after an
@@ -2236,9 +2289,10 @@ int HttpNetworkTransaction::HandleIOError(int error) {
     // ERR_EMPTY_RESPONSE. This may still be close/reuse race if the socket was
     // preconnected but failed to be used before the server timed it out.
     case RetryReason::kEmptyResponse:
-      if (ShouldResendRequest()) {
-        if (retry_attempts_on_connection_errors_ >=
-            kMaxRetryAttemptsOnConnectionErrors) {
+      if (const auto decision = rust_policy_->policy->stale_retry(
+              stream_->IsConnectionReused(), GetResponseHeaders() != nullptr);
+          decision != http_transaction_state::StaleRetry::NoRetry) {
+        if (decision == http_transaction_state::StaleRetry::Exhausted) {
           base::UmaHistogramBoolean(
               "Net.NetworkTransaction.TooManyRetriesOnConnectionErrors", true);
           base::UmaHistogramBoolean(
@@ -2257,11 +2311,7 @@ int HttpNetworkTransaction::HandleIOError(int error) {
                  NegotiatedProtocolToHistogramSuffix(negotiated_protocol_)}),
             -error);
 
-        if (retry_attempts_on_connection_errors_ == 0) {
-          initial_connection_error_ = error;
-        }
-
-        retry_attempts_on_connection_errors_++;
+        rust_policy_->policy->record_connection_error(error);
         net_log_.AddEventWithNetErrorCode(
             NetLogEventType::HTTP_TRANSACTION_RESTART_AFTER_ERROR, error);
         ResetConnectionAndRequestForResend(*retry_reason);
@@ -2276,14 +2326,10 @@ int HttpNetworkTransaction::HandleIOError(int error) {
         // pool to be scrubbed before the next retry.
         //
         // TODO(crbug.com/482074640): Write unit tests to reproduce this issue.
-        if (base::FeatureList::IsEnabled(
-                features::kAsyncRetryOnTooManyConnectionErrors) &&
-            // For performance reasons, we initially retry synchronously.
-            // However, after a threshold of attempts, we switch to asynchronous
-            // retry to break potential priority starvation loops as described
-            // above.
-            retry_attempts_on_connection_errors_ >=
-                kAsyncRetryThresholdOnConnectionErrors) {
+        if (rust_policy_->policy->yield_retry(
+                base::FeatureList::IsEnabled(
+                    features::kAsyncRetryOnTooManyConnectionErrors),
+                kAsyncRetryThresholdOnConnectionErrors)) {
           base::UmaHistogramBoolean(
               "Net.NetworkTransaction.AsyncRetryOnTooManyConnectionErrors."
               "Every",
@@ -2294,8 +2340,8 @@ int HttpNetworkTransaction::HandleIOError(int error) {
                    "Every.",
                    NegotiatedProtocolToHistogramSuffix(negotiated_protocol_)}),
               true);
-          if (retry_attempts_on_connection_errors_ ==
-              kAsyncRetryThresholdOnConnectionErrors) {
+          if (rust_policy_->policy->first_yield(
+                  kAsyncRetryThresholdOnConnectionErrors)) {
             base::UmaHistogramBoolean(
                 kAsyncRetryOnTooManyConnectionErrorsFirstHistogram, true);
             base::UmaHistogramBoolean(
@@ -2306,13 +2352,13 @@ int HttpNetworkTransaction::HandleIOError(int error) {
                 true);
             base::UmaHistogramSparse(
                 "Net.NetworkTransaction.InitialErrorOnAsyncRetry",
-                -initial_connection_error_);
+                -rust_policy_->policy->first_connection_error());
             base::UmaHistogramSparse(
                 base::StrCat(
                     {"Net.NetworkTransaction.InitialErrorOnAsyncRetry.",
                      NegotiatedProtocolToHistogramSuffix(
                          negotiated_protocol_)}),
-                -initial_connection_error_);
+                -rust_policy_->policy->first_connection_error());
           }
           // Use WeakPtr to prevent a potential dangling pointer crash. See
           // http://crbug.com/506964502 for more details.
@@ -2341,11 +2387,12 @@ int HttpNetworkTransaction::HandleIOError(int error) {
       }
       net_log_.AddEventWithNetErrorCode(
           NetLogEventType::HTTP_TRANSACTION_RESTART_AFTER_ERROR, error);
-      retry_attempts_++;
+      rust_policy_->policy->record_retry();
       ResetConnectionAndRequestForResend(*retry_reason);
       return OK;
-    case RetryReason::kQuicProtocolError:
-      if (HasExceededMaxRetries() || HasReceivedResponse() ||
+    case RetryReason::kQuicProtocolError: {
+      if (!rust_policy_->policy->can_retry_quic(GetResponseHeaders() !=
+                                                nullptr) ||
           !stream_->GetAlternativeService(&retried_alternative_service_)) {
         // If any response headers (including informational ones) have already
         // been received and passed up then the request can not be retried.
@@ -2354,30 +2401,39 @@ int HttpNetworkTransaction::HandleIOError(int error) {
         return error;
       }
 
-      if (session_->http_server_properties()->IsAlternativeServiceBroken(
-              retried_alternative_service_, network_anonymization_key_)) {
+      const bool broken =
+          session_->http_server_properties()->IsAlternativeServiceBroken(
+              retried_alternative_service_, network_anonymization_key_);
+      const bool retry_without_alt =
+          !broken && session_->context()
+                         .quic_context->params()
+                         ->retry_without_alt_svc_on_quic_errors;
+      const auto retry_action =
+          http_transaction_state::quic_retry(broken, retry_without_alt);
+      if (retry_action ==
+          http_transaction_state::QuicRetry::RetryBrokenAltSvc) {
         // If the alternative service was marked as broken while the request
         // was in flight, retry the request which will not use the broken
         // alternative service.
         net_log_.AddEventWithNetErrorCode(
             NetLogEventType::HTTP_TRANSACTION_RESTART_AFTER_ERROR, error);
-        retry_attempts_++;
+        rust_policy_->policy->record_retry();
         ResetConnectionAndRequestForResend(*retry_reason);
         return OK;
-      } else if (session_->context()
-                     .quic_context->params()
-                     ->retry_without_alt_svc_on_quic_errors) {
+      } else if (retry_action ==
+                 http_transaction_state::QuicRetry::RetryWithoutAltSvc) {
         // Disable alternative services for this request and retry it. If the
         // retry succeeds, then the alternative service will be marked as
         // broken then.
         enable_alternative_services_ = false;
         net_log_.AddEventWithNetErrorCode(
             NetLogEventType::HTTP_TRANSACTION_RESTART_AFTER_ERROR, error);
-        retry_attempts_++;
+        rust_policy_->policy->record_retry();
         ResetConnectionAndRequestForResend(*retry_reason);
         return OK;
       }
       return error;
+    }
 
     // The following reasons are not covered here.
     case RetryReason::kHttpRequestTimeout:
@@ -2406,7 +2462,7 @@ void HttpNetworkTransaction::ResetStateForAuthRestart() {
   read_buf_ = nullptr;
   read_buf_len_ = 0;
   headers_valid_ = false;
-  received_informational_response_ = false;
+  rust_policy_->policy->reset_response();
   request_headers_.Clear();
   response_ = HttpResponseInfo();
   SetProxyInfoInResponse(proxy_info_, &response_);
@@ -2431,26 +2487,12 @@ HttpResponseHeaders* HttpNetworkTransaction::GetResponseHeaders() const {
   return response_.headers.get();
 }
 
-bool HttpNetworkTransaction::HasReceivedResponse() const {
-  return GetResponseHeaders() != nullptr || received_informational_response_;
-}
-
-bool HttpNetworkTransaction::ShouldResendRequest() const {
-  bool connection_is_proven = stream_->IsConnectionReused();
-
-  // NOTE: we resend a request only if we reused a keep-alive connection.
-  // This automatically prevents an infinite resend loop because we'll run
-  // out of the cached keep-alive connections eventually.
-  return connection_is_proven && !HasReceivedResponse();
-}
-
 bool HttpNetworkTransaction::HasExceededMaxRetries() const {
-  return (retry_attempts_ >= kMaxRetryAttempts);
+  return rust_policy_->policy->exceeded_retries();
 }
 
 bool HttpNetworkTransaction::CheckMaxRestarts() {
-  num_restarts_++;
-  return num_restarts_ < kMaxRestarts;
+  return rust_policy_->policy->can_restart();
 }
 
 void HttpNetworkTransaction::ResetConnectionAndRequestForResend(
@@ -2476,7 +2518,7 @@ void HttpNetworkTransaction::ResetConnectionAndRequestForResend(
   // headers, but we may need to resend the CONNECT request first to recreate
   // the SSL tunnel.
   request_headers_.Clear();
-  next_state_ = STATE_CREATE_STREAM;  // Resend the request.
+  SetNextState(STATE_CREATE_STREAM);  // Resend the request.
 
 #if BUILDFLAG(ENABLE_REPORTING)
   // Reset for new request.
@@ -2517,7 +2559,7 @@ int HttpNetworkTransaction::SetProxyInfo(const ProxyInfo& used_proxy_info) {
 
   // Need to figure out if any auth controller we're about to discard has
   // handled an auth challenge yet. We want to increment
-  // `auth_controller_resets_on_proxy_change_` only in the case where we have
+  // the proxy-change auth reset count only in the case where we have
   // attempted to provide auth credentials / likely retried the request due to
   // an auth challenge. Controllers that have only used preemptive auth, or no
   // auth at all, can be recreated from the auth cache without any challenges.
@@ -2556,9 +2598,7 @@ int HttpNetworkTransaction::SetProxyInfo(const ProxyInfo& used_proxy_info) {
     return OK;
   }
 
-  ++auth_controller_resets_on_proxy_change_;
-  if (auth_controller_resets_on_proxy_change_ >
-      kMaxAuthControllerResetsOnProxyChange) {
+  if (!rust_policy_->policy->auth_controller_reset_allowed()) {
     return ERR_TOO_MANY_RETRIES;
   }
   return OK;
@@ -2568,12 +2608,17 @@ int HttpNetworkTransaction::HandleAuthChallenge() {
   scoped_refptr<HttpResponseHeaders> headers(GetResponseHeaders());
   DCHECK(headers.get());
 
-  int status = headers->response_code();
-  if (status != HTTP_UNAUTHORIZED &&
-      status != HTTP_PROXY_AUTHENTICATION_REQUIRED)
+  static_assert(HTTP_UNAUTHORIZED == 401 &&
+                HTTP_PROXY_AUTHENTICATION_REQUIRED == 407);
+  const auto auth_target =
+      http_transaction_state::auth_target(headers->response_code());
+  if (auth_target == http_transaction_state::AuthTarget::NoChallenge) {
     return OK;
-  HttpAuth::Target target = status == HTTP_PROXY_AUTHENTICATION_REQUIRED ?
-                            HttpAuth::AUTH_PROXY : HttpAuth::AUTH_SERVER;
+  }
+  HttpAuth::Target target =
+      auth_target == http_transaction_state::AuthTarget::Proxy
+          ? HttpAuth::AUTH_PROXY
+          : HttpAuth::AUTH_SERVER;
   if (target == HttpAuth::AUTH_PROXY && proxy_info_.is_direct())
     return ERR_UNEXPECTED_PROXY_AUTH;
 
@@ -2713,8 +2758,7 @@ bool HttpNetworkTransaction::ContentEncodingsValid() const {
 
 void HttpNetworkTransaction::RecordStreamRequestResult(int result) {
   // Only record the first time the stream request completes.
-  if (num_restarts_ > 0 || retry_attempts_ > 0 ||
-      retry_attempts_on_connection_errors_ > 0) {
+  if (!rust_policy_->policy->record_stream_metrics()) {
     return;
   }
 

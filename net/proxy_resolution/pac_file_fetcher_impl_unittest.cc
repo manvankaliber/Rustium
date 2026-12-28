@@ -359,6 +359,29 @@ TEST_F(PacFileFetcherImplTest, TooLarge) {
   }
 }
 
+TEST_F(PacFileFetcherImplTest, ExactSizeBoundaryAndReuseAfterFailure) {
+  ASSERT_TRUE(test_server_.Start());
+  auto fetcher = PacFileFetcherImpl::Create(context_.get());
+  const GURL url = test_server_.GetURL("/pac.nsproxy");
+  constexpr size_t kBodySize = sizeof("-pac.nsproxy-\n") - 1;
+  for (size_t limit : {kBodySize, kBodySize - 1, kBodySize}) {
+    fetcher->SetSizeConstraint(limit);
+    std::u16string text = u"old contents";
+    TestCompletionCallback callback;
+    EXPECT_THAT(fetcher->Fetch(url, &text, callback.callback(),
+                               TRAFFIC_ANNOTATION_FOR_TESTS),
+                IsError(ERR_IO_PENDING));
+    const int result = callback.WaitForResult();
+    if (limit == kBodySize) {
+      EXPECT_THAT(result, IsOk());
+      EXPECT_EQ(u"-pac.nsproxy-\n", text);
+    } else {
+      EXPECT_THAT(result, IsError(ERR_FILE_TOO_BIG));
+      EXPECT_TRUE(text.empty());
+    }
+  }
+}
+
 // The PacFileFetcher should be able to handle responses with an empty body.
 TEST_F(PacFileFetcherImplTest, Empty) {
   ASSERT_TRUE(test_server_.Start());

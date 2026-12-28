@@ -7,9 +7,14 @@
 #include <string_view>
 
 #include "base/component_export.h"
+#include "net/http/connection_auth_original_parameters.h"
 #include "net/http/http_auth.h"
-#include "net/http/http_util.h"
 namespace net::auth_challenge_reference {
+// Reference-only access to the existing strict decoder and frozen encoder.
+COMPONENT_EXPORT(AUTH_CHALLENGE_REFERENCE)
+bool FrozenDecode(std::string_view input, std::string* output);
+COMPONENT_EXPORT(AUTH_CHALLENGE_REFERENCE)
+std::string FrozenEncode(std::string_view input);
 // Frozen original algorithm. It never calls the production tokenizer or Rust.
 class COMPONENT_EXPORT(AUTH_CHALLENGE_REFERENCE) Tokenizer {
  public:
@@ -19,7 +24,7 @@ class COMPONENT_EXPORT(AUTH_CHALLENGE_REFERENCE) Tokenizer {
   const std::string& auth_scheme() const { return scheme_; }
   std::string_view params() const { return params_; }
   std::string_view base64_param() const;
-  HttpUtil::NameValuePairsIterator param_pairs() const;
+  frozen::Parameters param_pairs() const;
 
  private:
   std::string_view challenge_;

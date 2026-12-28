@@ -17,8 +17,13 @@
 #include "net/dns/host_resolver.h"
 #include "net/dns/public/host_resolver_results.h"
 #include "net/http/http_stream_pool.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace stream_pool {
+struct EndpointHistory;
+}  // namespace stream_pool
 
 // Tracks IPEndPoint's attempt state, e.g. an IPEndPoint is slow attempting.
 // Provides IPEndPoints for TCP based connection attempts. See the description
@@ -103,18 +108,8 @@ class HttpStreamPool::IPEndPointStateTracker {
   base::ListValue GetInfoAsValue() const;
 
  private:
-  void FindBetterIPEndPoint(const std::vector<IPEndPoint>& ip_endpoints,
-                            std::optional<IPEndPointState>& current_state,
-                            std::optional<IPEndPoint>& current_endpoint);
-
   const raw_ptr<Delegate> delegate_;
-
-  // When true, try to use IPv6 for the next attempt first.
-  bool prefer_ipv6_ = true;
-
-  // Updated when a stream attempt is completed or considered slow. Used to
-  // calculate next IPEndPoint to attempt.
-  IPEndPointStateMap ip_endpoint_states_;
+  rust::Box<stream_pool::EndpointHistory> history_;
 };
 
 }  // namespace net

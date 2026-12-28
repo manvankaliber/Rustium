@@ -7,17 +7,13 @@
 #include <limits>
 
 #include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "base/logging.h"
 #include "base/pickle.h"
 #include "base/stl_util.h"
+#include "net/quic/quic_packet_state.rs.h"
 
 using std::string;
-
-namespace {
-
-const int kQuicCryptoConfigVersion = 2;
-
-}  // namespace
 
 namespace net {
 
@@ -48,75 +44,39 @@ QuicServerInfo::State* QuicServerInfo::mutable_state() {
 }
 
 bool QuicServerInfo::Parse(const string& data) {
-  State* state = mutable_state();
-
-  state->Clear();
-
-  bool r = ParseInner(data);
-  if (!r)
-    state->Clear();
-  return r;
-}
-
-bool QuicServerInfo::ParseInner(const string& data) {
-  State* state = mutable_state();
-
-  // No data was read from the disk cache.
+  state_.Clear();
   if (data.empty()) {
     return false;
   }
-
-  base::PickleIterator iter =
-      base::PickleIterator::WithData(base::as_byte_span(data));
-
-  int version = -1;
-  if (!iter.ReadInt(&version)) {
-    DVLOG(1) << "Missing version";
+  const auto parsed = quic_packet_state::parse_cache(
+      base::SpanToRustSlice(base::as_byte_span(data)));
+  static constexpr const char* kErrors[] = {"",
+                                            "Missing version",
+                                            "Unsupported version",
+                                            "Malformed server_config",
+                                            "Malformed source_address_token",
+                                            "Malformed cert_sct",
+                                            "Malformed chlo_hash",
+                                            "Malformed server_config_sig",
+                                            "Malformed num_certs",
+                                            "Malformed cert"};
+  if (parsed.error_field != 0) {
+    DVLOG(1) << kErrors[parsed.error_field];
     return false;
   }
 
-  if (version != kQuicCryptoConfigVersion) {
-    DVLOG(1) << "Unsupported version";
-    return false;
+  auto copy = [](const rust::Vec<uint8_t>& bytes) {
+    return bytes.empty() ? std::string()
+                         : std::string(bytes.begin(), bytes.end());
+  };
+  state_.server_config = copy(parsed.fields[0].bytes);
+  state_.source_address_token = copy(parsed.fields[1].bytes);
+  state_.cert_sct = copy(parsed.fields[2].bytes);
+  state_.chlo_hash = copy(parsed.fields[3].bytes);
+  state_.server_config_sig = copy(parsed.fields[4].bytes);
+  for (const auto& cert : parsed.certs) {
+    state_.certs.push_back(copy(cert.bytes));
   }
-
-  if (!iter.ReadString(&state->server_config)) {
-    DVLOG(1) << "Malformed server_config";
-    return false;
-  }
-  if (!iter.ReadString(&state->source_address_token)) {
-    DVLOG(1) << "Malformed source_address_token";
-    return false;
-  }
-  if (!iter.ReadString(&state->cert_sct)) {
-    DVLOG(1) << "Malformed cert_sct";
-    return false;
-  }
-  if (!iter.ReadString(&state->chlo_hash)) {
-    DVLOG(1) << "Malformed chlo_hash";
-    return false;
-  }
-  if (!iter.ReadString(&state->server_config_sig)) {
-    DVLOG(1) << "Malformed server_config_sig";
-    return false;
-  }
-
-  // Read certs.
-  uint32_t num_certs;
-  if (!iter.ReadUInt32(&num_certs)) {
-    DVLOG(1) << "Malformed num_certs";
-    return false;
-  }
-
-  for (uint32_t i = 0; i < num_certs; i++) {
-    string cert;
-    if (!iter.ReadString(&cert)) {
-      DVLOG(1) << "Malformed cert";
-      return false;
-    }
-    state->certs.push_back(cert);
-  }
-
   return true;
 }
 
@@ -127,22 +87,14 @@ string QuicServerInfo::Serialize() {
 }
 
 string QuicServerInfo::SerializeInner() const {
-  if (state_.certs.size() > std::numeric_limits<uint32_t>::max())
-    return std::string();
-
-  base::Pickle p;
-  p.WriteInt(kQuicCryptoConfigVersion);
-  p.WriteString(state_.server_config);
-  p.WriteString(state_.source_address_token);
-  p.WriteString(state_.cert_sct);
-  p.WriteString(state_.chlo_hash);
-  p.WriteString(state_.server_config_sig);
-  p.WriteUInt32(state_.certs.size());
-
-  for (const auto& cert : state_.certs)
-    p.WriteString(cert);
-
-  return string(p.AsStringView());
+  auto bytes = [](std::string_view value) {
+    return base::SpanToRustSlice(base::as_byte_span(value));
+  };
+  const auto encoded = quic_packet_state::serialize_cache(
+      bytes(state_.server_config), bytes(state_.source_address_token),
+      bytes(state_.cert_sct), bytes(state_.chlo_hash),
+      bytes(state_.server_config_sig), state_.certs);
+  return encoded.empty() ? string() : string(encoded.begin(), encoded.end());
 }
 
 }  // namespace net

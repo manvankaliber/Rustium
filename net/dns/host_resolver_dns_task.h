@@ -32,8 +32,13 @@
 #include "net/dns/public/secure_dns_mode.h"
 #include "net/dns/resolve_context.h"
 #include "net/log/net_log_with_source.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace dns_task_schedule {
+struct Schedule;
+}
 
 class DnsClient;
 class DnsResponse;
@@ -113,13 +118,8 @@ class NET_EXPORT_PRIVATE HostResolverDnsTask final {
   HostResolverDnsTask(const HostResolverDnsTask&) = delete;
   HostResolverDnsTask& operator=(const HostResolverDnsTask&) = delete;
 
-  int num_additional_transactions_needed() const {
-    return base::checked_cast<int>(transactions_needed_.size());
-  }
-
-  int num_transactions_in_progress() const {
-    return base::checked_cast<int>(transactions_in_progress_.size());
-  }
+  int num_additional_transactions_needed() const;
+  int num_transactions_in_progress() const;
 
   bool secure() const {
     switch (attempt_mode_) {
@@ -319,8 +319,7 @@ class NET_EXPORT_PRIVATE HostResolverDnsTask final {
   const raw_ptr<Delegate> delegate_;
   const NetLogWithSource net_log_;
 
-  bool any_transaction_started_ = false;
-  base::circular_deque<std::unique_ptr<TransactionInfo>> transactions_needed_;
+  rust::Box<dns_task_schedule::Schedule> schedule_;
   // Active transactions have iterators pointing to their entry in this set, so
   // individual entries should not be modified or removed until completion or
   // cancellation of the transaction.

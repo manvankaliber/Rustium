@@ -4,15 +4,13 @@
 
 #include "net/nqe/effective_connection_type.h"
 
+#include <stdint.h>
+
+#include <array>
 #include <string_view>
 
 #include "base/notreached.h"
-
-namespace {
-
-const char kDeprectedEffectiveConnectionTypeSlow2G[] = "Slow2G";
-
-}  // namespace
+#include "net/nqe/quality_parameters.rs.h"
 
 namespace net {
 
@@ -23,55 +21,54 @@ const char kEffectiveConnectionType2G[] = "2G";
 const char kEffectiveConnectionType3G[] = "3G";
 const char kEffectiveConnectionType4G[] = "4G";
 
-const char* GetNameForEffectiveConnectionType(EffectiveConnectionType type) {
-  switch (type) {
-    case EFFECTIVE_CONNECTION_TYPE_UNKNOWN:
-      return kEffectiveConnectionTypeUnknown;
-    case EFFECTIVE_CONNECTION_TYPE_OFFLINE:
-      return kEffectiveConnectionTypeOffline;
-    case EFFECTIVE_CONNECTION_TYPE_SLOW_2G:
-      return kEffectiveConnectionTypeSlow2G;
-    case EFFECTIVE_CONNECTION_TYPE_2G:
-      return kEffectiveConnectionType2G;
-    case EFFECTIVE_CONNECTION_TYPE_3G:
-      return kEffectiveConnectionType3G;
-    case EFFECTIVE_CONNECTION_TYPE_4G:
-      return kEffectiveConnectionType4G;
-    case EFFECTIVE_CONNECTION_TYPE_LAST:
-      NOTREACHED();
+namespace {
+
+static_assert(EFFECTIVE_CONNECTION_TYPE_UNKNOWN == 0 &&
+              EFFECTIVE_CONNECTION_TYPE_OFFLINE == 1 &&
+              EFFECTIVE_CONNECTION_TYPE_SLOW_2G == 2 &&
+              EFFECTIVE_CONNECTION_TYPE_2G == 3 &&
+              EFFECTIVE_CONNECTION_TYPE_3G == 4 &&
+              EFFECTIVE_CONNECTION_TYPE_4G == 5 &&
+              EFFECTIVE_CONNECTION_TYPE_LAST == 6);
+
+constexpr std::array<const char*, 7> kEffectiveConnectionTypeNames = {
+    kEffectiveConnectionTypeUnknown,
+    kEffectiveConnectionTypeOffline,
+    kEffectiveConnectionTypeSlow2G,
+    kEffectiveConnectionType2G,
+    kEffectiveConnectionType3G,
+    kEffectiveConnectionType4G,
+    "Slow2G"};
+
+const char* GetName(EffectiveConnectionType type, bool deprecated) {
+  const int32_t name_index =
+      quality_parameters::effective_type_name_index(type, deprecated);
+  if (name_index < 0) {
+    NOTREACHED();
   }
-  NOTREACHED();
+  return kEffectiveConnectionTypeNames[name_index];
+}
+
+}  // namespace
+
+const char* GetNameForEffectiveConnectionType(EffectiveConnectionType type) {
+  return GetName(type, false);
 }
 
 std::optional<EffectiveConnectionType> GetEffectiveConnectionTypeForName(
     std::string_view connection_type_name) {
-  if (connection_type_name == kEffectiveConnectionTypeUnknown)
-    return EFFECTIVE_CONNECTION_TYPE_UNKNOWN;
-  if (connection_type_name == kEffectiveConnectionTypeOffline)
-    return EFFECTIVE_CONNECTION_TYPE_OFFLINE;
-  if (connection_type_name == kEffectiveConnectionTypeSlow2G)
-    return EFFECTIVE_CONNECTION_TYPE_SLOW_2G;
-  // Return EFFECTIVE_CONNECTION_TYPE_SLOW_2G if the deprecated string
-  // representation is in use.
-  if (connection_type_name == kDeprectedEffectiveConnectionTypeSlow2G)
-    return EFFECTIVE_CONNECTION_TYPE_SLOW_2G;
-  if (connection_type_name == kEffectiveConnectionType2G)
-    return EFFECTIVE_CONNECTION_TYPE_2G;
-  if (connection_type_name == kEffectiveConnectionType3G)
-    return EFFECTIVE_CONNECTION_TYPE_3G;
-  if (connection_type_name == kEffectiveConnectionType4G)
-    return EFFECTIVE_CONNECTION_TYPE_4G;
-  return std::nullopt;
+  const int32_t type = quality_parameters::effective_type_for_name(
+      {reinterpret_cast<const uint8_t*>(connection_type_name.data()),
+       connection_type_name.size()});
+  if (type < 0) {
+    return std::nullopt;
+  }
+  return static_cast<EffectiveConnectionType>(type);
 }
 
 const char* DeprecatedGetNameForEffectiveConnectionType(
     EffectiveConnectionType type) {
-  switch (type) {
-    case EFFECTIVE_CONNECTION_TYPE_SLOW_2G:
-      return kDeprectedEffectiveConnectionTypeSlow2G;
-    default:
-      return GetNameForEffectiveConnectionType(type);
-  }
+  return GetName(type, true);
 }
 
 }  // namespace net

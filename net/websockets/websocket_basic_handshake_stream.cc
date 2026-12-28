@@ -8,19 +8,19 @@
 
 #include <array>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 
 #include "base/base64.h"
 #include "base/check.h"
-#include "base/check_op.h"
+#include "base/compiler_specific.h"
 #include "base/containers/flat_set.h"
+#include "base/containers/span_rust.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/metrics/histogram_functions.h"
+#include "base/notreached.h"
 #include "base/strings/strcat.h"
-#include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
 #include "base/time/time.h"
 #include "base/values.h"
@@ -32,7 +32,6 @@
 #include "net/http/http_response_body_drainer.h"
 #include "net/http/http_response_headers.h"
 #include "net/http/http_response_info.h"
-#include "net/http/http_status_code.h"
 #include "net/http/http_stream_parser.h"
 #include "net/http/http_version.h"
 #include "net/log/net_log_event_type.h"
@@ -44,11 +43,13 @@
 #include "net/traffic_annotation/network_traffic_annotation.h"
 #include "net/websockets/websocket_basic_stream.h"
 #include "net/websockets/websocket_basic_stream_adapters.h"
+#include "net/websockets/websocket_deflate_parameters.h"
 #include "net/websockets/websocket_deflate_predictor_impl.h"
 #include "net/websockets/websocket_deflate_stream.h"
 #include "net/websockets/websocket_handshake_challenge.h"
 #include "net/websockets/websocket_handshake_constants.h"
 #include "net/websockets/websocket_handshake_request_info.h"
+#include "net/websockets/websocket_negotiation.rs.h"
 #include "net/websockets/websocket_stream.h"
 
 namespace net {
@@ -61,21 +62,12 @@ struct NetErrorDetails;
 
 namespace {
 
+using websocket_negotiation::HeaderValue;
+using websocket_negotiation::ResponseAction;
+using websocket_negotiation::ResponseMode;
+using websocket_negotiation::UpgradeOutcome;
+
 constexpr char kConnectionErrorStatusLine[] = "HTTP/1.1 503 Connection Error";
-
-}  // namespace
-
-namespace {
-
-enum GetHeaderResult {
-  GET_HEADER_OK,
-  GET_HEADER_MISSING,
-  GET_HEADER_MULTIPLE,
-};
-
-std::string MissingHeaderMessage(std::string_view header_name) {
-  return base::StrCat({"'", header_name, "' header is missing"});
-}
 
 std::string GenerateHandshakeChallenge() {
   std::array<uint8_t, websockets::kRawChallengeLength> raw_challenge = {};
@@ -83,90 +75,48 @@ std::string GenerateHandshakeChallenge() {
   return base::Base64Encode(raw_challenge);
 }
 
-GetHeaderResult GetSingleHeaderValue(const HttpResponseHeaders* headers,
-                                     std::string_view name,
-                                     std::string* value) {
+rust::Slice<const uint8_t> Bytes(std::string_view value) {
+  return base::SpanToRustSlice(base::as_byte_span(value));
+}
+
+std::string CopyBytes(const rust::Vec<uint8_t>& bytes) {
+  if (bytes.empty()) {
+    return {};
+  }
+  // SAFETY: CXX provides an initialized range owned by bytes for this copy.
+  return UNSAFE_BUFFERS(
+      std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+}
+
+std::vector<HeaderValue> EnumerateValues(const HttpResponseHeaders& headers,
+                                         std::string_view name) {
+  std::vector<HeaderValue> result;
   size_t iter = 0;
-  bool found_value = false;
-  while (std::optional<std::string_view> maybe_value =
-             headers->EnumerateHeader(&iter, name)) {
-    if (found_value) {
-      return GET_HEADER_MULTIPLE;
+  while (std::optional<std::string_view> value =
+             headers.EnumerateHeader(&iter, name)) {
+    result.push_back({Bytes(*value)});
+  }
+  return result;
+}
+
+void ApplyDeflateState(const websocket_negotiation::DeflateState& state,
+                       WebSocketDeflateParameters& parameters) {
+  if (state.server_no_context_takeover) {
+    parameters.SetServerNoContextTakeOver();
+  }
+  if (state.client_no_context_takeover) {
+    parameters.SetClientNoContextTakeOver();
+  }
+  if (state.server_window.specified) {
+    parameters.SetServerMaxWindowBits(state.server_window.bits);
+  }
+  if (state.client_window.specified) {
+    if (state.client_window.has_value) {
+      parameters.SetClientMaxWindowBits(state.client_window.bits);
+    } else {
+      parameters.SetClientMaxWindowBits();
     }
-    found_value = true;
-    *value = *maybe_value;
   }
-  return found_value ? GET_HEADER_OK : GET_HEADER_MISSING;
-}
-
-bool ValidateHeaderHasSingleValue(GetHeaderResult result,
-                                  std::string_view header_name,
-                                  std::string* failure_message) {
-  if (result == GET_HEADER_MISSING) {
-    *failure_message = MissingHeaderMessage(header_name);
-    return false;
-  }
-  if (result == GET_HEADER_MULTIPLE) {
-    *failure_message =
-        WebSocketHandshakeStreamBase::MultipleHeaderValuesMessage(header_name);
-    return false;
-  }
-  DCHECK_EQ(result, GET_HEADER_OK);
-  return true;
-}
-
-bool ValidateUpgrade(const HttpResponseHeaders* headers,
-                     std::string* failure_message) {
-  std::string value;
-  GetHeaderResult result =
-      GetSingleHeaderValue(headers, websockets::kUpgrade, &value);
-  if (!ValidateHeaderHasSingleValue(result,
-                                    websockets::kUpgrade,
-                                    failure_message)) {
-    return false;
-  }
-
-  if (!base::EqualsCaseInsensitiveASCII(value,
-                                        websockets::kWebSocketLowercase)) {
-    *failure_message =
-        "'Upgrade' header value is not 'WebSocket': " + value;
-    return false;
-  }
-  return true;
-}
-
-bool ValidateSecWebSocketAccept(const HttpResponseHeaders* headers,
-                                const std::string& expected,
-                                std::string* failure_message) {
-  std::string actual;
-  GetHeaderResult result =
-      GetSingleHeaderValue(headers, websockets::kSecWebSocketAccept, &actual);
-  if (!ValidateHeaderHasSingleValue(result,
-                                    websockets::kSecWebSocketAccept,
-                                    failure_message)) {
-    return false;
-  }
-
-  if (expected != actual) {
-    *failure_message = "Incorrect 'Sec-WebSocket-Accept' header value";
-    return false;
-  }
-  return true;
-}
-
-bool ValidateConnection(const HttpResponseHeaders* headers,
-                        std::string* failure_message) {
-  // Connection header is permitted to contain other tokens.
-  if (!headers->HasHeader(HttpRequestHeaders::kConnection)) {
-    *failure_message = MissingHeaderMessage(HttpRequestHeaders::kConnection);
-    return false;
-  }
-  if (!headers->HasHeaderValue(HttpRequestHeaders::kConnection,
-                               websockets::kUpgrade)) {
-    *failure_message = "'Connection' header value must contain 'Upgrade'";
-    return false;
-  }
-  return true;
 }
 
 base::DictValue NetLogFailureParam(int net_error, const std::string& message) {
@@ -304,8 +254,9 @@ int WebSocketBasicHandshakeStream::ReadResponseHeaders(
   int rv = parser()->ReadResponseHeaders(base::BindOnce(
       &WebSocketBasicHandshakeStream::ReadResponseHeadersCallback,
       base::Unretained(this), std::move(callback)));
-  if (rv == ERR_IO_PENDING)
+  if (rv == ERR_IO_PENDING) {
     return rv;
+  }
   return ValidateResponse(rv);
 }
 
@@ -456,34 +407,26 @@ int WebSocketBasicHandshakeStream::ValidateResponse(int rv) {
     const HttpResponseHeaders* headers = http_response_info_->headers.get();
     const int response_code = headers->response_code();
     base::UmaHistogramSparse("Net.WebSocket.ResponseCode", response_code);
-    switch (response_code) {
-      case HTTP_SWITCHING_PROTOCOLS:
+    switch (websocket_negotiation::classify_response(
+        ResponseMode::Http1, response_code,
+        headers->GetHttpVersion() == HttpVersion(0, 9))) {
+      case ResponseAction::ValidateUpgrade:
         return ValidateUpgradeResponse(headers);
-
-      // We need to pass these through for authentication to work.
-      case HTTP_UNAUTHORIZED:
-      case HTTP_PROXY_AUTHENTICATION_REQUIRED:
+      case ResponseAction::Authenticate:
         return OK;
-
-      // Other status codes are potentially risky (see the warnings in the
-      // WHATWG WebSocket API spec) and so are dropped by default.
-      default:
-        // A WebSocket server cannot be using HTTP/0.9, so if we see version
-        // 0.9, it means the response was garbage.
-        // Reporting "Unexpected response code: 200" in this case is not
-        // helpful, so use a different error message.
-        if (headers->GetHttpVersion() == HttpVersion(0, 9)) {
-          OnFailure("Error during WebSocket handshake: Invalid status line",
-                    ERR_FAILED, std::nullopt);
-        } else {
-          OnFailure(base::StringPrintf("Error during WebSocket handshake: "
-                                       "Unexpected response code: %d",
-                                       headers->response_code()),
-                    ERR_FAILED, headers->response_code());
-        }
-        result_ = HandshakeResult::INVALID_STATUS;
-        return ERR_INVALID_RESPONSE;
+      case ResponseAction::InvalidStatusLine:
+        OnFailure("Error during WebSocket handshake: Invalid status line",
+                  ERR_FAILED, std::nullopt);
+        break;
+      case ResponseAction::UnexpectedStatus:
+        OnFailure(base::StringPrintf("Error during WebSocket handshake: "
+                                     "Unexpected response code: %d",
+                                     response_code),
+                  ERR_FAILED, response_code);
+        break;
     }
+    result_ = HandshakeResult::INVALID_STATUS;
+    return ERR_INVALID_RESPONSE;
   } else {
     if (rv == ERR_EMPTY_RESPONSE) {
       OnFailure("Connection closed before receiving a handshake response", rv,
@@ -496,11 +439,11 @@ int WebSocketBasicHandshakeStream::ValidateResponse(int rv) {
         rv, std::nullopt);
     // Some error codes (for example ERR_CONNECTION_CLOSED) get changed to OK at
     // higher levels. To prevent an unvalidated connection getting erroneously
-    // upgraded, don't pass through the status code unchanged if it is
-    // HTTP_SWITCHING_PROTOCOLS.
+    // upgraded, replace a status code that would otherwise allow an upgrade.
     if (http_response_info_->headers &&
-        http_response_info_->headers->response_code() ==
-            HTTP_SWITCHING_PROTOCOLS) {
+        websocket_negotiation::classify_response(
+            ResponseMode::Http1, http_response_info_->headers->response_code(),
+            false) == ResponseAction::ValidateUpgrade) {
       http_response_info_->headers->ReplaceStatusLine(
           kConnectionErrorStatusLine);
       result_ = HandshakeResult::FAILED_SWITCHING_PROTOCOLS;
@@ -511,26 +454,95 @@ int WebSocketBasicHandshakeStream::ValidateResponse(int rv) {
   }
 }
 
+// static
+UpgradeOutcome WebSocketBasicHandshakeStream::ValidateUpgradeHeaders(
+    ResponseMode mode,
+    const HttpResponseHeaders& headers,
+    std::string_view expected_accept,
+    const std::vector<std::string>& requested_protocols,
+    std::string& sub_protocol,
+    std::string& extensions,
+    WebSocketExtensionParams& extension_params,
+    std::string& failure_message) {
+  std::string status_line;
+  std::vector<HeaderValue> upgrade;
+  std::vector<HeaderValue> accept;
+  std::vector<HeaderValue> connection;
+  if (mode == ResponseMode::Http1) {
+    upgrade = EnumerateValues(headers, websockets::kUpgrade);
+    accept = EnumerateValues(headers, websockets::kSecWebSocketAccept);
+    connection = EnumerateValues(headers, HttpRequestHeaders::kConnection);
+  } else {
+    status_line = headers.GetStatusLine();
+  }
+  const auto received_protocols =
+      EnumerateValues(headers, websockets::kSecWebSocketProtocol);
+  const auto received_extensions =
+      EnumerateValues(headers, websockets::kSecWebSocketExtensions);
+  std::vector<HeaderValue> requested;
+  requested.reserve(requested_protocols.size());
+  for (const auto& value : requested_protocols) {
+    requested.push_back({Bytes(value)});
+  }
+
+  const auto result = websocket_negotiation::validate_upgrade({
+      .mode = mode,
+      .status_line = Bytes(status_line),
+      .upgrade = rust::Slice<const HeaderValue>(upgrade),
+      .accept = rust::Slice<const HeaderValue>(accept),
+      .connection = rust::Slice<const HeaderValue>(connection),
+      .expected_accept = Bytes(expected_accept),
+      .received_protocols = rust::Slice<const HeaderValue>(received_protocols),
+      .requested_protocols = rust::Slice<const HeaderValue>(requested),
+      .received_extensions =
+          rust::Slice<const HeaderValue>(received_extensions),
+  });
+  // Keep the accepted subprotocol and any partial deflate state if extension
+  // validation fails.
+  if (result.outcome == UpgradeOutcome::Connected ||
+      result.outcome == UpgradeOutcome::FailedExtensions) {
+    sub_protocol = CopyBytes(result.subprotocol);
+  }
+  if (result.update_deflate) {
+    ApplyDeflateState(result.deflate, extension_params.deflate_parameters);
+  }
+  if (result.outcome == UpgradeOutcome::Connected) {
+    extensions = CopyBytes(result.extensions);
+    extension_params.deflate_enabled = result.update_deflate;
+  } else {
+    failure_message = CopyBytes(result.failure);
+  }
+  return result.outcome;
+}
+
 int WebSocketBasicHandshakeStream::ValidateUpgradeResponse(
     const HttpResponseHeaders* headers) {
   extension_params_ = std::make_unique<WebSocketExtensionParams>();
   std::string failure_message;
-  if (!ValidateUpgrade(headers, &failure_message)) {
-    result_ = HandshakeResult::FAILED_UPGRADE;
-  } else if (!ValidateSecWebSocketAccept(headers, handshake_challenge_response_,
-                                         &failure_message)) {
-    result_ = HandshakeResult::FAILED_ACCEPT;
-  } else if (!ValidateConnection(headers, &failure_message)) {
-    result_ = HandshakeResult::FAILED_CONNECTION;
-  } else if (!ValidateSubProtocol(headers, requested_sub_protocols_,
-                                  &sub_protocol_, &failure_message)) {
-    result_ = HandshakeResult::FAILED_SUBPROTO;
-  } else if (!ValidateExtensions(headers, &extensions_, &failure_message,
-                                 extension_params_.get())) {
-    result_ = HandshakeResult::FAILED_EXTENSIONS;
-  } else {
-    result_ = HandshakeResult::CONNECTED;
-    return OK;
+  switch (ValidateUpgradeHeaders(
+      ResponseMode::Http1, *headers, handshake_challenge_response_,
+      requested_sub_protocols_, sub_protocol_, extensions_, *extension_params_,
+      failure_message)) {
+    case UpgradeOutcome::Connected:
+      result_ = HandshakeResult::CONNECTED;
+      return OK;
+    case UpgradeOutcome::FailedUpgrade:
+      result_ = HandshakeResult::FAILED_UPGRADE;
+      break;
+    case UpgradeOutcome::FailedAccept:
+      result_ = HandshakeResult::FAILED_ACCEPT;
+      break;
+    case UpgradeOutcome::FailedConnection:
+      result_ = HandshakeResult::FAILED_CONNECTION;
+      break;
+    case UpgradeOutcome::FailedSubprotocol:
+      result_ = HandshakeResult::FAILED_SUBPROTO;
+      break;
+    case UpgradeOutcome::FailedExtensions:
+      result_ = HandshakeResult::FAILED_EXTENSIONS;
+      break;
+    case UpgradeOutcome::InvalidStatusLine:
+      NOTREACHED();
   }
   OnFailure("Error during WebSocket handshake: " + failure_message, ERR_FAILED,
             std::nullopt);

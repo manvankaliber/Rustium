@@ -7,18 +7,17 @@
 #include <string_view>
 #include <vector>
 
-#include "base/base64.h"
 #include "base/check.h"
-#include "base/hash/sha1.h"
-#include "base/strings/string_number_conversions.h"
+#include "base/containers/span.h"
+#include "base/notreached.h"
 #include "base/strings/string_view_util.h"
 #include "base/strings/stringprintf.h"
-#include "base/sys_byteorder.h"
 #include "net/server/http_connection.h"
 #include "net/server/http_server.h"
 #include "net/server/http_server_request_info.h"
 #include "net/server/http_server_response_info.h"
 #include "net/server/web_socket_encoder.h"
+#include "net/server/web_socket_server_frames.rs.h"
 #include "net/websockets/websocket_deflate_parameters.h"
 #include "net/websockets/websocket_extension.h"
 #include "net/websockets/websocket_handshake_challenge.h"
@@ -28,14 +27,18 @@ namespace net {
 
 namespace {
 
+namespace frames = web_socket_server_frames;
+
 std::string ExtensionsHeaderString(
     const std::vector<WebSocketExtension>& extensions) {
-  if (extensions.empty())
+  if (extensions.empty()) {
     return std::string();
+  }
 
   std::string result = "Sec-WebSocket-Extensions: " + extensions[0].ToString();
-  for (size_t i = 1; i < extensions.size(); ++i)
+  for (size_t i = 1; i < extensions.size(); ++i) {
     result += ", " + extensions[i].ToString();
+  }
   return result + "\r\n";
 }
 
@@ -102,8 +105,9 @@ void WebSocket::Accept(const HttpServerRequestInfo& request,
 }
 
 WebSocketParseResult WebSocket::Read(std::string* message) {
-  if (closed_)
+  if (closed_) {
     return WebSocketParseResult::FRAME_CLOSE;
+  }
 
   if (!encoder_) {
     // RFC6455, section 4.1 says "Once the client's opening handshake has been
@@ -116,37 +120,38 @@ WebSocketParseResult WebSocket::Read(std::string* message) {
     return WebSocketParseResult::FRAME_ERROR;
   }
 
-  WebSocketParseResult result = WebSocketParseResult::FRAME_OK_MIDDLE;
   HttpConnection::ReadIOBuffer* read_buf = connection_->read_buf();
   std::string_view frame = base::as_string_view(read_buf->readable_bytes());
   int bytes_consumed = 0;
-  result = encoder_->DecodeFrame(frame, &bytes_consumed, message);
+  const WebSocketParseResult result =
+      encoder_->DecodeFrame(frame, &bytes_consumed, message);
   read_buf->DidConsume(bytes_consumed);
 
-  if (result == WebSocketParseResult::FRAME_CLOSE) {
-    // The current websocket implementation does not initiate the Close
-    // handshake before closing the connection.
-    // Therefore the received Close frame most likely belongs to the client that
-    // initiated the Closing handshake.
-    // According to https://datatracker.ietf.org/doc/html/rfc6455#section-5.5.1
-    // if an endpoint receives a Close frame and did not previously send a
-    // Close frame, the endpoint MUST send a Close frame in response.
-    // It also MAY provide the close reason listed in
-    // https://datatracker.ietf.org/doc/html/rfc6455#section-7.4.1.
-    // As the closure was initiated by the client the "normal closure" status
-    // code is appropriate.
-    std::string code = "\x03\xe8";  // code = 1000;
-    std::string encoded;
-    encoder_->EncodeCloseFrame(code, 0, &encoded);
-    server_->SendRaw(connection_->id(), encoded, *traffic_annotation_);
-
-    closed_ = true;
-  }
-
-  if (result == WebSocketParseResult::FRAME_PING) {
-    if (!traffic_annotation_)
-      return WebSocketParseResult::FRAME_ERROR;
-    Send(*message, WebSocketFrameHeader::kOpCodePong, *traffic_annotation_);
+  if (result == WebSocketParseResult::FRAME_PING ||
+      result == WebSocketParseResult::FRAME_CLOSE) {
+    const auto ping_payload = result == WebSocketParseResult::FRAME_PING
+                                  ? base::as_byte_span(*message)
+                                  : base::span<const uint8_t>();
+    const auto reply = frames::read_reply(
+        static_cast<frames::FrameResult>(result),
+        {ping_payload.data(), ping_payload.size()}, !!traffic_annotation_);
+    switch (reply.action) {
+      case frames::ReplyAction::Error:
+        return WebSocketParseResult::FRAME_ERROR;
+      case frames::ReplyAction::Pong:
+      case frames::ReplyAction::Close:
+        server_->SendRaw(
+            connection_->id(),
+            std::string_view(reinterpret_cast<const char*>(reply.wire.data()),
+                             reply.wire.size()),
+            *traffic_annotation_);
+        if (reply.action == frames::ReplyAction::Close) {
+          closed_ = true;
+        }
+        break;
+      case frames::ReplyAction::None:
+        break;
+    }
   }
   return result;
 }
@@ -154,20 +159,17 @@ WebSocketParseResult WebSocket::Read(std::string* message) {
 void WebSocket::Send(std::string_view message,
                      WebSocketFrameHeader::OpCodeEnum op_code,
                      const NetworkTrafficAnnotationTag traffic_annotation) {
-  if (closed_)
-    return;
   std::string encoded;
-  switch (op_code) {
-    case WebSocketFrameHeader::kOpCodeText:
+  switch (frames::send_action(closed_, static_cast<int>(op_code))) {
+    case frames::SendAction::Ignore:
+      return;
+    case frames::SendAction::Text:
       encoder_->EncodeTextFrame(message, 0, &encoded);
       break;
-
-    case WebSocketFrameHeader::kOpCodePong:
+    case frames::SendAction::Pong:
       encoder_->EncodePongFrame(message, 0, &encoded);
       break;
-
-    default:
-      // Only Pong and Text frame types are supported.
+    case frames::SendAction::Unsupported:
       NOTREACHED();
   }
   server_->SendRaw(connection_->id(), encoded, traffic_annotation);
@@ -182,8 +184,9 @@ void WebSocket::Fail() {
 void WebSocket::SendErrorResponse(
     const std::string& message,
     const NetworkTrafficAnnotationTag traffic_annotation) {
-  if (closed_)
+  if (closed_) {
     return;
+  }
   closed_ = true;
   server_->Send500(connection_->id(), message, traffic_annotation);
 }

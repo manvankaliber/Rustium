@@ -32,8 +32,14 @@
 #include "net/third_party/quiche/src/quiche/common/http/http_header_block.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_server_id.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace quic_stream_state {
+struct Handle;
+struct HeaderDelivery;
+}  // namespace quic_stream_state
 
 // A client-initiated ReliableQuicStream.  Instances of this class
 // are owned by the QuicClientSession which created them.
@@ -168,9 +174,7 @@ class NET_EXPORT_PRIVATE QuicChromiumClientStream
     // session are closed.
     quic::QuicPacketLength GetGuaranteedLargestMessagePayload() const;
 
-    bool SupportsH3Datagram() const {
-      return stream_ && stream_->SupportsH3Datagram();
-    }
+    bool SupportsH3Datagram() const;
 
     // Getter for the time the stream request spent waiting.
     base::TimeDelta max_stream_limit_pending_delay() const;
@@ -204,6 +208,7 @@ class NET_EXPORT_PRIVATE QuicChromiumClientStream
 
     int HandleIOComplete(int rv);
 
+    rust::Box<quic_stream_state::Handle> saved_state_;
     raw_ptr<QuicChromiumClientStream> stream_;  // Unowned.
 
     bool may_invoke_callbacks_ = true;  // True when callbacks may be invoked.
@@ -222,23 +227,9 @@ class NET_EXPORT_PRIVATE QuicChromiumClientStream
     // asynchronously.
     CompletionOnceCallback write_callback_;
 
-    quic::QuicStreamId id_;
-    quic::QuicErrorCode connection_error_;
-    quic::QuicRstStreamErrorCode stream_error_;
-    uint64_t connection_wire_error_ = 0;
-    uint64_t ietf_application_error_ = 0;
-    bool fin_sent_;
-    bool fin_received_;
     // Visitor on stream is registered to receive HTTP/3 datagrams.
     bool datagram_visitor_registered_ = false;
-    uint64_t stream_bytes_read_;
-    uint64_t stream_bytes_written_;
-    bool is_done_reading_;
-    bool is_first_stream_;
-    size_t num_bytes_consumed_;
     Idempotency idempotency_ = DEFAULT_IDEMPOTENCY;
-
-    int net_error_ = ERR_UNEXPECTED;
 
     NetLogWithSource net_log_;
 
@@ -351,38 +342,15 @@ class NET_EXPORT_PRIVATE QuicChromiumClientStream
   NetLogWithSource net_log_;
   raw_ptr<Handle> handle_ = nullptr;
 
-  // True when initial headers have been sent.
-  bool initial_headers_sent_ = false;
+  rust::Box<quic_stream_state::HeaderDelivery> header_state_;
 
   raw_ptr<quic::QuicSpdyClientSessionBase> session_;
   const quic::QuicServerId server_id_;
   quic::QuicTransportVersion quic_version_;
 
-  // True if non-informational (non-1xx) initial headers have arrived.
-  bool initial_headers_arrived_ = false;
-  // True if non-informational (non-1xx) initial headers have been delivered to
-  // the handle.
-  bool headers_delivered_ = false;
   // Stores the initial header until they are delivered to the handle.
   quiche::HttpHeaderBlock initial_headers_;
-  // Length of the HEADERS frame containing initial headers.
-  size_t initial_headers_frame_len_ = 0;
-
-  // Length of the HEADERS frame containing trailing headers.
-  size_t trailing_headers_frame_len_ = 0;
-
-  struct EarlyHints {
-    EarlyHints(quiche::HttpHeaderBlock headers, size_t frame_len)
-        : headers(std::move(headers)), frame_len(frame_len) {}
-    EarlyHints(EarlyHints&& other) = default;
-    EarlyHints& operator=(EarlyHints&& other) = default;
-    EarlyHints(const EarlyHints& other) = delete;
-    EarlyHints& operator=(const EarlyHints& other) = delete;
-
-    quiche::HttpHeaderBlock headers;
-    size_t frame_len = 0;
-  };
-  base::circular_deque<EarlyHints> early_hints_;
+  base::circular_deque<quiche::HttpHeaderBlock> early_hints_;
 
   // Only set when this is an outgoing stream.
   std::optional<base::TimeDelta> max_stream_limit_pending_delay_;

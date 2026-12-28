@@ -120,6 +120,20 @@ TEST(WebTransportSendStatsTrackerTest, UnregisterRemovesStreamState) {
   EXPECT_FALSE(tracker.GetStats(kStreamId));
 }
 
+TEST(WebTransportSendStatsTrackerTest,
+     AckBeforeSentIsClippedUntilSentAdvances) {
+  WebTransportSendStatsTracker tracker;
+  tracker.RegisterStream(1, 4);
+  tracker.RecordAcknowledged(1, 8, 8);
+  tracker.RecordAcknowledged(1, 0, 8);
+  ASSERT_TRUE(tracker.GetStats(1));
+  EXPECT_EQ(tracker.GetStats(1)->bytes_acknowledged, 0u);
+  tracker.RecordSent(1, 4, 10);
+  EXPECT_EQ(tracker.GetStats(1)->bytes_acknowledged, 10u);
+  tracker.RecordSent(1, 14, 2);
+  EXPECT_EQ(tracker.GetStats(1)->bytes_acknowledged, 12u);
+}
+
 TEST(WebTransportSendStatsTrackerTest, SentBytesAreMonotonic) {
   WebTransportSendStatsTracker tracker;
   tracker.RegisterStream(kStreamId, 5);

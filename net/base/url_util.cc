@@ -13,19 +13,20 @@
 #include <ws2tcpip.h>
 #endif
 
+#include <cstdint>
 #include <optional>
 #include <string_view>
 
 #include "base/check_op.h"
-#include "base/containers/fixed_flat_set.h"
+#include "base/compiler_specific.h"
+#include "base/containers/span_rust.h"
 #include "base/strings/escape.h"
-#include "base/strings/strcat.h"
-#include "base/strings/string_util.h"
-#include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversions.h"
+#include "net/base/host_port_rust_ffi.h"
 #include "net/base/ip_address.h"
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "net/base/schemeful_site.h"
+#include "net/base/url_policy.rs.h"
 #include "url/gurl.h"
 #include "url/origin.h"
 #include "url/scheme_host_port.h"
@@ -39,15 +40,26 @@ namespace net {
 
 namespace {
 
-bool IsHostCharAlphanumeric(char c) {
-  // We can just check lowercase because uppercase characters have already been
-  // normalized.
-  return ((c >= 'a') && (c <= 'z')) || ((c >= '0') && (c <= '9'));
+rust::Slice<const uint8_t> Bytes(std::string_view input) {
+  return base::SpanToRustSlice(base::as_byte_span(input));
 }
 
-bool IsNormalizedLocalhostTLD(std::string_view host) {
-  return base::EndsWith(host, ".localhost",
-                        base::CompareCase::INSENSITIVE_ASCII);
+std::string_view StringView(const rust::Vec<uint8_t>& bytes) {
+  if (bytes.empty()) {
+    // GURL distinguishes an empty replacement from no replacement.
+    return "";
+  }
+  // SAFETY: The Rust vector holds size() initialized bytes and outlives the
+  // returned view.
+  return UNSAFE_BUFFERS(std::string_view(
+      reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+}
+
+std::string UnescapeQueryValue(std::string_view value) {
+  return base::UnescapeURLComponent(
+      value, base::UnescapeRule::SPACES | base::UnescapeRule::PATH_SEPARATORS |
+                 base::UnescapeRule::URL_SPECIAL_CHARS_EXCEPT_PATH_SEPARATORS |
+                 base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
 }
 
 // Helper function used by GetIdentityFromURL. If |escaped_text| can be "safely
@@ -72,60 +84,26 @@ std::u16string UnescapeIdentityString(std::string_view escaped_text) {
 GURL AppendQueryParameter(const GURL& url,
                           std::string_view name,
                           std::string_view value) {
-  std::string query(url.GetQuery());
-
-  if (!query.empty())
-    query += "&";
-
-  base::StrAppend(&query, {base::EscapeQueryParamValue(name, true), "=",
-                           base::EscapeQueryParamValue(value, true)});
+  const std::string escaped_name = base::EscapeQueryParamValue(name, true);
+  const std::string escaped_value = base::EscapeQueryParamValue(value, true);
+  const auto query = url_policy::append_query_parameter(
+      Bytes(url.query()), Bytes(escaped_name), Bytes(escaped_value));
   GURL::Replacements replacements;
-  replacements.SetQueryStr(query);
+  replacements.SetQueryStr(StringView(query));
   return url.ReplaceComponents(replacements);
 }
 
 GURL AppendOrReplaceQueryParameter(const GURL& url,
                                    std::string_view name,
                                    std::optional<std::string_view> value) {
-  bool replaced = false;
-  std::string param_name = base::EscapeQueryParamValue(name, true);
-  bool should_keep_param = value.has_value();
-
-  std::string param_value;
-  if (should_keep_param)
-    param_value = base::EscapeQueryParamValue(value.value(), true);
-
-  const std::string_view input = url.query();
-  url::Component cursor(0, input.size());
-  std::string output;
-  url::Component key_range, value_range;
-  while (url::ExtractQueryKeyValue(input, &cursor, &key_range, &value_range)) {
-    const std::string_view key = input.substr(key_range.begin, key_range.len);
-    std::string key_value_pair;
-    // Check |replaced| as only the first pair should be replaced.
-    if (!replaced && key == param_name) {
-      replaced = true;
-      if (!should_keep_param)
-        continue;
-
-      key_value_pair = base::StrCat({param_name, "=", param_value});
-    } else {
-      key_value_pair = std::string(
-          input.substr(key_range.begin, value_range.end() - key_range.begin));
-    }
-    if (!output.empty())
-      output += "&";
-
-    output += key_value_pair;
-  }
-  if (!replaced && should_keep_param) {
-    if (!output.empty())
-      output += "&";
-
-    base::StrAppend(&output, {param_name, "=", param_value});
-  }
+  const std::string escaped_name = base::EscapeQueryParamValue(name, true);
+  const std::string escaped_value =
+      value ? base::EscapeQueryParamValue(*value, true) : std::string();
+  const auto query = url_policy::replace_query_parameter(
+      Bytes(url.query()), Bytes(escaped_name), Bytes(escaped_value),
+      value.has_value());
   GURL::Replacements replacements;
-  replacements.SetQueryStr(output);
+  replacements.SetQueryStr(StringView(query));
   return url.ReplaceComponents(replacements);
 }
 
@@ -147,26 +125,24 @@ QueryIterator::~QueryIterator() = default;
 
 std::string_view QueryIterator::GetKey() const {
   DCHECK(!at_end_);
-  if (key_.is_nonempty())
+  if (key_.is_nonempty()) {
     return std::string_view(url_->spec()).substr(key_.begin, key_.len);
+  }
   return std::string_view();
 }
 
 std::string_view QueryIterator::GetValue() const {
   DCHECK(!at_end_);
-  if (value_.is_nonempty())
+  if (value_.is_nonempty()) {
     return std::string_view(url_->spec()).substr(value_.begin, value_.len);
+  }
   return std::string_view();
 }
 
 const std::string& QueryIterator::GetUnescapedValue() {
   DCHECK(!at_end_);
   if (value_.is_nonempty() && unescaped_value_.empty()) {
-    unescaped_value_ = base::UnescapeURLComponent(
-        GetValue(),
-        base::UnescapeRule::SPACES | base::UnescapeRule::PATH_SEPARATORS |
-            base::UnescapeRule::URL_SPECIAL_CHARS_EXCEPT_PATH_SEPARATORS |
-            base::UnescapeRule::REPLACE_PLUS_WITH_SPACE);
+    unescaped_value_ = UnescapeQueryValue(GetValue());
   }
   return unescaped_value_;
 }
@@ -180,94 +156,50 @@ void QueryIterator::Advance() {
   key_.reset();
   value_.reset();
   unescaped_value_.clear();
-  at_end_ = !url::ExtractQueryKeyValue(url_->spec(), &query_, &key_, &value_);
+  at_end_ = !query_.is_nonempty();
+  if (at_end_) {
+    return;
+  }
+  const auto pair =
+      url_policy::next_query_pair(Bytes(query_.AsViewOn(url_->spec())));
+  key_ = url::Component(query_.begin, static_cast<int>(pair.key_len));
+  value_ = url::Component(query_.begin + static_cast<int>(pair.value_begin),
+                          static_cast<int>(pair.value_len));
+  query_.begin += static_cast<int>(pair.consumed);
+  query_.len -= static_cast<int>(pair.consumed);
 }
 
 bool GetValueForKeyInQuery(const GURL& url,
                            std::string_view search_key,
                            std::string* out_value) {
-  for (QueryIterator it(url); !it.IsAtEnd(); it.Advance()) {
-    if (it.GetKey() == search_key) {
-      if (out_value) {
-        *out_value = it.GetUnescapedValue();
-      }
-      return true;
-    }
+  if (!url.is_valid()) {
+    return false;
   }
-  return false;
+  const std::string_view query = url.query();
+  const auto match =
+      url_policy::find_query_value(Bytes(query), Bytes(search_key));
+  if (match.found && out_value) {
+    *out_value = match.len == 0
+                     ? std::string()
+                     : UnescapeQueryValue(query.substr(match.begin, match.len));
+  }
+  return match.found;
 }
 
 bool ParseHostAndPort(std::string_view input, std::string* host, int* port) {
-  if (input.empty())
-    return false;
-
-  url::Component auth_component(0, input.size());
-  url::Component username_component;
-  url::Component password_component;
-  url::Component hostname_component;
-  url::Component port_component;
-
-  url::ParseAuthority(input, auth_component, url::ParserMode::kSpecialURL,
-                      &username_component, &password_component,
-                      &hostname_component, &port_component);
-
-  // There shouldn't be a username/password.
-  if (username_component.is_valid() || password_component.is_valid())
-    return false;
-
-  if (hostname_component.is_empty())
-    return false;  // Failed parsing.
-
-  int parsed_port_number = -1;
-  if (port_component.is_nonempty()) {
-    parsed_port_number = url::ParsePort(input, port_component);
-
-    // If parsing failed, port_number will be either PORT_INVALID or
-    // PORT_UNSPECIFIED, both of which are negative.
-    if (parsed_port_number < 0)
-      return false;  // Failed parsing the port number.
-  }
-
-  if (port_component.len == 0)
-    return false;  // Reject inputs like "foo:"
-
-  unsigned char tmp_ipv6_addr[16];
-
-  // If the hostname starts with a bracket, it is either an IPv6 literal or
-  // invalid. If it is an IPv6 literal then strip the brackets.
-  if (hostname_component.len > 0 && input[hostname_component.begin] == '[') {
-    if (input[hostname_component.end() - 1] == ']' &&
-        url::IPv6AddressToNumber(hostname_component.AsViewOn(input),
-                                 tmp_ipv6_addr)) {
-      // Strip the brackets.
-      hostname_component.begin++;
-      hostname_component.len -= 2;
-    } else {
-      return false;
-    }
-  }
-
-  // Pass results back to caller.
-  *host = std::string(
-      input.substr(hostname_component.begin, hostname_component.len));
-  *port = parsed_port_number;
-
-  return true;  // Success.
+  return host_port_rust::ParseHostAndPort(input, host, port);
 }
 
 std::string GetHostAndPort(const GURL& url) {
-  // For IPv6 literals, GURL::host() already includes the brackets so it is
-  // safe to just append a colon.
-  return base::StringPrintf("%s:%d", url.GetHost().c_str(),
-                            url.EffectiveIntPort());
+  return std::string(StringView(url_policy::format_host_and_port(
+      Bytes(url.host()), url.EffectiveIntPort())));
 }
 
 std::string GetHostAndOptionalPort(const GURL& url) {
-  // For IPv6 literals, GURL::host() already includes the brackets
-  // so it is safe to just append a colon.
-  if (url.has_port())
-    return base::StringPrintf("%s:%s", url.GetHost().c_str(),
-                              url.GetPort().c_str());
+  if (url.has_port()) {
+    return std::string(StringView(url_policy::format_host_and_text_port(
+        Bytes(url.host()), Bytes(url.port()))));
+  }
   return url.GetHost();
 }
 
@@ -275,19 +207,14 @@ NET_EXPORT std::string GetHostAndOptionalPort(
     const url::SchemeHostPort& scheme_host_port) {
   int default_port = url::DefaultPortForScheme(scheme_host_port.scheme());
   if (default_port != scheme_host_port.port()) {
-    return base::StringPrintf("%s:%i", scheme_host_port.host().c_str(),
-                              scheme_host_port.port());
+    return std::string(StringView(url_policy::format_host_and_port(
+        Bytes(scheme_host_port.host()), scheme_host_port.port())));
   }
   return scheme_host_port.host();
 }
 
 std::string TrimEndingDot(std::string_view host) {
-  std::string_view host_trimmed = host;
-  size_t len = host_trimmed.length();
-  if (len > 1 && host_trimmed[len - 1] == '.') {
-    host_trimmed.remove_suffix(1);
-  }
-  return std::string(host_trimmed);
+  return std::string(host.substr(0, url_policy::trimmed_host_len(Bytes(host))));
 }
 
 std::string GetHostOrSpecFromURL(const GURL& url) {
@@ -295,25 +222,12 @@ std::string GetHostOrSpecFromURL(const GURL& url) {
 }
 
 std::string GetSuperdomain(std::string_view domain) {
-  size_t dot_pos = domain.find('.');
-  if (dot_pos == std::string::npos)
-    return "";
-  return std::string(domain.substr(dot_pos + 1));
+  return std::string(
+      domain.substr(url_policy::superdomain_begin(Bytes(domain))));
 }
 
 bool IsSubdomainOf(std::string_view subdomain, std::string_view superdomain) {
-  // Subdomain must be identical or have strictly more labels than the
-  // superdomain.
-  if (subdomain.length() <= superdomain.length())
-    return subdomain == superdomain;
-
-  // Superdomain must be suffix of subdomain, and the last character not
-  // included in the matching substring must be a dot.
-  if (!subdomain.ends_with(superdomain)) {
-    return false;
-  }
-  subdomain.remove_suffix(superdomain.length());
-  return subdomain.back() == '.';
+  return url_policy::is_subdomain_of(Bytes(subdomain), Bytes(superdomain));
 }
 
 namespace {
@@ -359,10 +273,9 @@ std::string CanonicalizeHost(std::string_view host,
 
 std::string CanonicalizeHostSupportsBareIPV6(std::string_view host,
                                              url::CanonHostInfo* host_info) {
-  const std::string host_or_ip = host.find(':') != std::string::npos
-                                     ? base::StrCat({"[", host, "]"})
-                                     : std::string(host);
-  return CanonicalizeHost(host_or_ip, host_info);
+  const auto bracketed_host = url_policy::bracket_host_with_colon(Bytes(host));
+  return CanonicalizeHost(
+      bracketed_host.empty() ? host : StringView(bracketed_host), host_info);
 }
 
 std::string CanonicalizeHost(std::string_view host,
@@ -376,57 +289,19 @@ std::string CanonicalizeFileHost(std::string_view host,
 }
 
 bool IsCanonicalizedHostCompliant(std::string_view host) {
-  if (host.empty() || host.size() > 254 ||
-      (host.back() != '.' && host.size() == 254)) {
-    return false;
-  }
-
-  bool in_component = false;
-  bool most_recent_component_started_alphanumeric = false;
-  size_t label_size = 0;
-
-  for (char c : host) {
-    ++label_size;
-    if (!in_component) {
-      most_recent_component_started_alphanumeric = IsHostCharAlphanumeric(c);
-      if (!most_recent_component_started_alphanumeric && (c != '-') &&
-          (c != '_')) {
-        return false;
-      }
-      in_component = true;
-    } else if (c == '.') {
-      in_component = false;
-      if (label_size > 64 || label_size == 1) {
-        // Label should not be empty or longer than 63 characters (+1 for '.'
-        // character included in `label_size`).
-        return false;
-      } else {
-        label_size = 0;
-      }
-    } else if (!IsHostCharAlphanumeric(c) && (c != '-') && (c != '_')) {
-      return false;
-    }
-  }
-
-  // Check for too-long label when not ended with final '.'.
-  if (label_size > 63)
-    return false;
-
-  return most_recent_component_started_alphanumeric;
+  return url_policy::is_canonicalized_host_compliant(Bytes(host));
 }
 
 bool IsHostnameNonUnique(std::string_view hostname) {
-  // CanonicalizeHost requires surrounding brackets to parse an IPv6 address.
-  const std::string host_or_ip = hostname.find(':') != std::string::npos
-                                     ? base::StrCat({"[", hostname, "]"})
-                                     : std::string(hostname);
   url::CanonHostInfo host_info;
-  std::string canonical_name = CanonicalizeHost(host_or_ip, &host_info);
+  std::string canonical_name =
+      CanonicalizeHostSupportsBareIPV6(hostname, &host_info);
 
   // If canonicalization fails, then the input is truly malformed. However,
   // to avoid mis-reporting bad inputs as "non-unique", treat them as unique.
-  if (canonical_name.empty())
+  if (canonical_name.empty()) {
     return false;
+  }
 
   // If |hostname| is an IP address, check to see if it's in an IANA-reserved
   // range reserved for non-publicly routable networks.
@@ -472,16 +347,18 @@ bool IsLocalhost(const GURL& url) {
 
 bool HostStringIsLocalhost(std::string_view host) {
   IPAddress ip_address;
-  if (ip_address.AssignFromIPLiteral(host))
+  if (ip_address.AssignFromIPLiteral(host)) {
     return ip_address.IsLoopback();
+  }
   return IsLocalHostname(host);
 }
 
 GURL SimplifyUrlForRequest(const GURL& url) {
   DCHECK(url.is_valid());
   // Fast path to avoid re-canonicalization via ReplaceComponents.
-  if (!url.has_username() && !url.has_password() && !url.has_ref())
+  if (!url.has_username() && !url.has_password() && !url.has_ref()) {
     return url;
+  }
   GURL::Replacements replacements;
   replacements.ClearUsername();
   replacements.ClearPassword();
@@ -511,8 +388,9 @@ GURL ChangeWebSocketSchemeToHttpScheme(const GURL& url) {
 
 bool IsStandardSchemeWithNetworkHost(std::string_view scheme) {
   // file scheme is special. Windows file share origins can have network hosts.
-  if (scheme == url::kFileScheme)
+  if (scheme == url::kFileScheme) {
     return true;
+  }
 
   url::SchemeType scheme_type;
   if (!url::GetStandardSchemeType(scheme, &scheme_type)) {
@@ -550,55 +428,21 @@ bool HasGoogleHost(const GURL& url) {
 }
 
 bool IsGoogleHost(std::string_view host) {
-  static const char* kGoogleHostSuffixes[] = {
-      ".google.com",
-      ".youtube.com",
-      ".gmail.com",
-      ".doubleclick.net",
-      ".gstatic.com",
-      ".googlevideo.com",
-      ".googleusercontent.com",
-      ".googlesyndication.com",
-      ".google-analytics.com",
-      ".googleadservices.com",
-      ".googleapis.com",
-      ".ytimg.com",
-  };
-  for (const char* suffix : kGoogleHostSuffixes) {
-    // Here it's possible to get away with faster case-sensitive comparisons
-    // because the list above is all lowercase, and a GURL's host name will
-    // always be canonicalized to lowercase as well.
-    if (host.ends_with(suffix)) {
-      return true;
-    }
-  }
-  return false;
+  return url_policy::is_google_host(Bytes(host));
 }
 
 bool IsGoogleHostWithAlpnH3(std::string_view host) {
-  return base::EqualsCaseInsensitiveASCII(host, "google.com") ||
-         base::EqualsCaseInsensitiveASCII(host, "www.google.com");
+  return url_policy::is_google_host_with_alpn_h3(Bytes(host));
 }
 
 bool IsLocalHostname(std::string_view host) {
-  // Remove any trailing '.'.
-  if (!host.empty() && *host.rbegin() == '.')
-    host.remove_suffix(1);
-
-  return base::EqualsCaseInsensitiveASCII(host, "localhost") ||
-         IsNormalizedLocalhostTLD(host);
+  return url_policy::is_local_hostname(Bytes(host));
 }
 
 std::string UnescapePercentEncodedUrl(std::string_view input) {
-  std::string result(input);
-  // Replace any 0x2B (+) with 0x20 (SP).
-  for (char& c : result) {
-    if (c == '+') {
-      c = ' ';
-    }
-  }
-  // Run UTF-8 decoding without BOM on the percent-decoding.
-  return url::DecodeUrlEscapeSequences(result, url::DecodeUrlMode::kUtf8);
+  const auto form_bytes = url_policy::replace_form_pluses(Bytes(input));
+  return url::DecodeUrlEscapeSequences(StringView(form_bytes),
+                                       url::DecodeUrlMode::kUtf8);
 }
 
 }  // namespace net

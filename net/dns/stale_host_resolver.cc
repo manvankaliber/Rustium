@@ -23,6 +23,7 @@
 #include "net/base/network_anonymization_key.h"
 #include "net/base/network_handle.h"
 #include "net/dns/context_host_resolver.h"
+#include "net/dns/dns_network_stale.rs.h"
 #include "net/dns/dns_util.h"
 #include "net/dns/host_resolver.h"
 #include "net/dns/public/host_resolver_results.h"
@@ -66,10 +67,10 @@ class StaleHostResolver::RequestImpl : public HostResolver::ResolveHostRequest {
 
  private:
   bool have_network_request() const { return network_request_ != nullptr; }
-  bool have_cache_data() const { return cache_error_ != ERR_DNS_CACHE_MISS; }
+  bool have_cache_data() const { return race_->has_cache(); }
   bool have_returned() const { return result_callback_.is_null(); }
 
-  // Determines if `cache_error_` and `cache_request_` represents a usable entry
+  // Determines if the cache request represents a usable entry
   // per the requirements of `resolver_->options_`.
   bool CacheDataIsUsable() const;
 
@@ -87,9 +88,7 @@ class StaleHostResolver::RequestImpl : public HostResolver::ResolveHostRequest {
   // The callback passed into `Start()` to be called when the request returns.
   CompletionOnceCallback result_callback_;
 
-  // The error from the stale cache entry, if there was one.
-  // If not, ERR_DNS_CACHE_MISS.
-  int cache_error_;
+  rust::Box<dns_stale_lookup::Race> race_;
   // Inner local-only/stale-allowed request.
   std::unique_ptr<ResolveHostRequest> cache_request_;
   // A timer that fires when the `Request` should return stale results, if the
@@ -118,7 +117,7 @@ StaleHostResolver::RequestImpl::RequestImpl(
       target_network_(target_network),
       net_log_(net_log),
       input_parameters_(input_parameters),
-      cache_error_(ERR_DNS_CACHE_MISS),
+      race_(dns_stale_lookup::new_race()),
       stale_timer_(tick_clock) {
   DCHECK(resolver_);
 }
@@ -138,19 +137,14 @@ int StaleHostResolver::RequestImpl::Start(
   int error =
       cache_request_->Start(base::BindOnce([](int error) { NOTREACHED(); }));
   DCHECK_NE(ERR_IO_PENDING, error);
-  cache_error_ = cache_request_->GetResolveErrorInfo().error;
-  DCHECK_NE(ERR_IO_PENDING, cache_error_);
-  // If it's a fresh cache hit (or literal), return it synchronously.
-  if (cache_error_ != ERR_DNS_CACHE_MISS &&
-      (!cache_request_->GetStaleInfo() ||
-       !cache_request_->GetStaleInfo().value().is_stale())) {
-    return cache_error_;
-  }
-
-  if (cache_error_ != ERR_DNS_CACHE_MISS &&
-      input_parameters_.cache_usage ==
-          HostResolver::ResolveHostParameters::CacheUsage::STALE_ALLOWED) {
-    return cache_error_;
+  const int cache_error = cache_request_->GetResolveErrorInfo().error;
+  DCHECK_NE(ERR_IO_PENDING, cache_error);
+  const auto& stale_info = cache_request_->GetStaleInfo();
+  if (race_->cache_result(
+          cache_error, stale_info && stale_info->is_stale(),
+          input_parameters_.cache_usage ==
+              HostResolver::ResolveHostParameters::CacheUsage::STALE_ALLOWED)) {
+    return cache_error;
   }
 
   result_callback_ = std::move(result_callback);
@@ -163,7 +157,7 @@ int StaleHostResolver::RequestImpl::Start(
         base::BindOnce(&StaleHostResolver::RequestImpl::OnStaleDelayElapsed,
                        base::Unretained(this)));
   } else {
-    cache_error_ = ERR_DNS_CACHE_MISS;
+    race_->discard_cache();
     cache_request_.reset();
   }
 
@@ -180,7 +174,7 @@ int StaleHostResolver::RequestImpl::Start(
 
   // Network resolver has returned synchronously (for example by resolving from
   // /etc/hosts).
-  if (network_rv != ERR_IO_PENDING) {
+  if (race_->network_returned(network_rv)) {
     stale_timer_.Stop();
   }
   return network_rv;
@@ -279,46 +273,33 @@ void StaleHostResolver::RequestImpl::OnNetworkRequestComplete(int error) {
   DCHECK(have_network_request());
   DCHECK(!have_returned());
 
-  bool return_stale_data_instead_of_network_name_not_resolved =
-      resolver_->options_.use_stale_on_name_not_resolved &&
-      error == ERR_NAME_NOT_RESOLVED && have_cache_data();
-
+  const auto completion = race_->network_finished(
+      error, resolver_->options_.use_stale_on_name_not_resolved);
   stale_timer_.Stop();
 
-  if (return_stale_data_instead_of_network_name_not_resolved) {
+  if (completion.winner == dns_stale_lookup::Winner::Cache) {
     network_request_.reset();
-    std::move(result_callback_).Run(cache_error_);
   } else {
     cache_request_.reset();
-    std::move(result_callback_).Run(error);
   }
+  std::move(result_callback_).Run(completion.result);
 }
 
 bool StaleHostResolver::RequestImpl::CacheDataIsUsable() const {
   DCHECK(resolver_);
   DCHECK(cache_request_);
 
-  if (cache_error_ != OK) {
+  if (cache_request_->GetResolveErrorInfo().error != OK) {
     return false;
   }
-
   DCHECK(cache_request_->GetStaleInfo());
-  const HostCache::EntryStaleness& staleness =
-      cache_request_->GetStaleInfo().value();
-
-  if (resolver_->options_.max_expired_time != base::TimeDelta() &&
-      staleness.expired_by > resolver_->options_.max_expired_time) {
-    return false;
-  }
-  if (resolver_->options_.max_stale_uses > 0 &&
-      staleness.stale_hits > resolver_->options_.max_stale_uses) {
-    return false;
-  }
-  if (!resolver_->options_.allow_other_network &&
-      staleness.network_changes > 0) {
-    return false;
-  }
-  return true;
+  const auto& staleness = cache_request_->GetStaleInfo().value();
+  const auto& options = resolver_->options_;
+  return race_->allow_stale(staleness.expired_by.InMicroseconds(),
+                            options.max_expired_time.InMicroseconds(),
+                            staleness.stale_hits, options.max_stale_uses,
+                            staleness.network_changes,
+                            options.allow_other_network);
 }
 
 void StaleHostResolver::RequestImpl::OnStaleDelayElapsed() {
@@ -326,20 +307,16 @@ void StaleHostResolver::RequestImpl::OnStaleDelayElapsed() {
   DCHECK(have_cache_data());
   DCHECK(have_network_request());
 
-  // If resolver is destroyed after starting a request, the request is
-  // considered cancelled and callbacks must not be invoked. Logging the
-  // cancellation will happen on destruction of `this`.
-  if (!resolver_) {
+  const auto completion = race_->timer_fired(!!resolver_);
+  if (completion.winner == dns_stale_lookup::Winner::Cancelled) {
     network_request_.reset();
     return;
   }
   DCHECK(CacheDataIsUsable());
 
-  // Detach `network_request_` to allow it to complete and backfill the cache
-  // even if `this` is destroyed.
+  // Let the late network result backfill the cache after notifying the user.
   resolver_->DetachRequest(std::move(network_request_));
-
-  std::move(result_callback_).Run(cache_error_);
+  std::move(result_callback_).Run(completion.result);
 }
 
 // NOTE: Don't change these values without checking with all browsers using it.

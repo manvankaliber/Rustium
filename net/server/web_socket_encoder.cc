@@ -4,19 +4,17 @@
 
 #include "net/server/web_socket_encoder.h"
 
-#include <array>
-#include <limits>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "base/check.h"
 #include "base/containers/span.h"
 #include "base/memory/ptr_util.h"
-#include "base/strings/strcat.h"
-#include "base/strings/string_number_conversions.h"
 #include "base/strings/string_view_util.h"
 #include "net/base/io_buffer.h"
 #include "net/base/net_export.h"
+#include "net/server/web_socket_server_frames.rs.h"
 #include "net/websockets/websocket_deflate_parameters.h"
 #include "net/websockets/websocket_extension.h"
 #include "net/websockets/websocket_extension_parser.h"
@@ -32,176 +30,50 @@ namespace {
 
 const int kInflaterChunkSize = 16 * 1024;
 
-// Constants for hybi-10 frame format.
+namespace frames = web_socket_server_frames;
 
-const uint8_t kFinalBit = 0x80;
-const uint8_t kReserved1Bit = 0x40;
-const uint8_t kReserved2Bit = 0x20;
-const uint8_t kReserved3Bit = 0x10;
-const uint8_t kOpCodeMask = 0xF;
-const uint8_t kMaskBit = 0x80;
-const uint8_t kPayloadLengthMask = 0x7F;
+static_assert(static_cast<int>(frames::FrameResult::Final) ==
+              static_cast<int>(WebSocketParseResult::FRAME_OK_FINAL));
+static_assert(static_cast<int>(frames::FrameResult::Middle) ==
+              static_cast<int>(WebSocketParseResult::FRAME_OK_MIDDLE));
+static_assert(static_cast<int>(frames::FrameResult::Ping) ==
+              static_cast<int>(WebSocketParseResult::FRAME_PING));
+static_assert(static_cast<int>(frames::FrameResult::Pong) ==
+              static_cast<int>(WebSocketParseResult::FRAME_PONG));
+static_assert(static_cast<int>(frames::FrameResult::Incomplete) ==
+              static_cast<int>(WebSocketParseResult::FRAME_INCOMPLETE));
+static_assert(static_cast<int>(frames::FrameResult::Close) ==
+              static_cast<int>(WebSocketParseResult::FRAME_CLOSE));
+static_assert(static_cast<int>(frames::FrameResult::Error) ==
+              static_cast<int>(WebSocketParseResult::FRAME_ERROR));
 
-const size_t kMaxSingleBytePayloadLength = 125;
-const size_t kTwoBytePayloadLengthField = 126;
-const size_t kEightBytePayloadLengthField = 127;
-const size_t kMaskingKeyWidthInBytes = 4;
-
-WebSocketParseResult DecodeFrameHybi17(std::string_view frame,
-                                       bool client_frame,
-                                       int* bytes_consumed,
-                                       std::string* output,
-                                       bool* compressed) {
-  if (frame.size() < 2) {
-    return WebSocketParseResult::FRAME_INCOMPLETE;
-  }
-
-  uint8_t first_byte = frame[0];
-  uint8_t second_byte = frame[1];
-  std::string_view remaining = frame.substr(2);
-
-  bool final = (first_byte & kFinalBit) != 0;
-  bool reserved1 = (first_byte & kReserved1Bit) != 0;
-  bool reserved2 = (first_byte & kReserved2Bit) != 0;
-  bool reserved3 = (first_byte & kReserved3Bit) != 0;
-  int op_code = first_byte & kOpCodeMask;
-  bool masked = (second_byte & kMaskBit) != 0;
-  *compressed = reserved1;
-  if (reserved2 || reserved3)
-    return WebSocketParseResult::FRAME_ERROR;  // Only compression extension is
-                                               // supported.
-
-  bool closed = false;
-  switch (op_code) {
-    case WebSocketFrameHeader::OpCodeEnum::kOpCodeClose:
-      closed = true;
-      break;
-
-    case WebSocketFrameHeader::OpCodeEnum::kOpCodeText:
-    case WebSocketFrameHeader::OpCodeEnum::
-        kOpCodeContinuation:  // Treated in the same as kOpCodeText.
-    case WebSocketFrameHeader::OpCodeEnum::kOpCodePing:
-    case WebSocketFrameHeader::OpCodeEnum::kOpCodePong:
-      break;
-
-    case WebSocketFrameHeader::OpCodeEnum::kOpCodeBinary:  // We don't support
-                                                           // binary frames yet.
-    default:
-      return WebSocketParseResult::FRAME_ERROR;
-  }
-
-  if (client_frame && !masked)  // In Hybi-17 spec client MUST mask its frame.
-    return WebSocketParseResult::FRAME_ERROR;
-
-  uint64_t payload_length64 = second_byte & kPayloadLengthMask;
-  if (payload_length64 > kMaxSingleBytePayloadLength) {
-    size_t extended_payload_length_size;
-    if (payload_length64 == kTwoBytePayloadLengthField) {
-      extended_payload_length_size = 2;
-    } else {
-      DCHECK(payload_length64 == kEightBytePayloadLengthField);
-      extended_payload_length_size = 8;
-    }
-    if (remaining.size() < extended_payload_length_size) {
-      return WebSocketParseResult::FRAME_INCOMPLETE;
-    }
-    payload_length64 = 0;
-    for (size_t i = 0; i < extended_payload_length_size; ++i) {
-      payload_length64 <<= 8;
-      payload_length64 |= static_cast<uint8_t>(remaining[i]);
-    }
-    remaining.remove_prefix(extended_payload_length_size);
-  }
-
-  size_t actual_masking_key_length = masked ? kMaskingKeyWidthInBytes : 0;
-  static const uint64_t max_payload_length = 0x7FFFFFFFFFFFFFFFull;
-  static size_t max_length = std::numeric_limits<size_t>::max();
-  if (payload_length64 > max_payload_length ||
-      payload_length64 + actual_masking_key_length > max_length) {
-    // WebSocket frame length too large.
-    return WebSocketParseResult::FRAME_ERROR;
-  }
-  size_t payload_length = static_cast<size_t>(payload_length64);
-
-  size_t total_length = actual_masking_key_length + payload_length;
-  if (remaining.size() < total_length) {
-    return WebSocketParseResult::FRAME_INCOMPLETE;
-  }
-
-  if (masked) {
-    output->resize(payload_length);
-    std::string_view masking_key = remaining.substr(0, kMaskingKeyWidthInBytes);
-    std::string_view payload_data =
-        remaining.substr(kMaskingKeyWidthInBytes, payload_length);
-    for (size_t i = 0; i < payload_length; ++i) {  // Unmask the payload.
-      (*output)[i] = payload_data[i] ^ masking_key[i % kMaskingKeyWidthInBytes];
-    }
-    remaining.remove_prefix(total_length);
-  } else {
-    output->assign(remaining.data(), payload_length);
-    remaining.remove_prefix(payload_length);
-  }
-
-  *bytes_consumed = frame.size() - remaining.size();
-
-  if (op_code == WebSocketFrameHeader::OpCodeEnum::kOpCodePing)
-    return WebSocketParseResult::FRAME_PING;
-
-  if (op_code == WebSocketFrameHeader::OpCodeEnum::kOpCodePong)
-    return WebSocketParseResult::FRAME_PONG;
-
-  if (closed)
-    return WebSocketParseResult::FRAME_CLOSE;
-
-  return final ? WebSocketParseResult::FRAME_OK_FINAL
-               : WebSocketParseResult::FRAME_OK_MIDDLE;
+rust::Slice<const uint8_t> AsRustBytes(std::string_view value) {
+  const auto bytes = base::as_byte_span(value);
+  return {bytes.data(), bytes.size()};
 }
 
-void EncodeFrameHybi17(std::string_view message,
-                       int masking_key,
-                       bool compressed,
-                       WebSocketFrameHeader::OpCodeEnum op_code,
-                       std::string* output) {
-  std::string frame;
-  size_t data_length = message.length();
+void AssignBytes(const rust::Vec<uint8_t>& bytes, std::string* output) {
+  output->assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+}
 
-  int reserved1 = compressed ? kReserved1Bit : 0;
-  frame.push_back(kFinalBit | op_code | reserved1);
-  char mask_key_bit = masking_key != 0 ? kMaskBit : 0;
-  if (data_length <= kMaxSingleBytePayloadLength) {
-    frame.push_back(static_cast<char>(data_length) | mask_key_bit);
-  } else if (data_length <= 0xFFFF) {
-    frame.push_back(kTwoBytePayloadLengthField | mask_key_bit);
-    frame.push_back((data_length & 0xFF00) >> 8);
-    frame.push_back(data_length & 0xFF);
-  } else {
-    frame.push_back(kEightBytePayloadLengthField | mask_key_bit);
-    std::array<char, 8> extended_payload_length;
-    size_t remaining = data_length;
-    // Fill the length into extended_payload_length in the network byte order.
-    for (int i = 0; i < 8; ++i) {
-      extended_payload_length[7 - i] = remaining & 0xFF;
-      remaining >>= 8;
-    }
-    frame.append(base::as_string_view(extended_payload_length));
-    DCHECK(!remaining);
-  }
-
-  if (masking_key != 0) {
-    std::string_view mask_bytes(reinterpret_cast<const char*>(&masking_key),
-                                kMaskingKeyWidthInBytes);
-    frame.reserve(frame.size() + kMaskingKeyWidthInBytes + data_length);
-    frame.append(mask_bytes);
-    for (size_t i = 0; i < data_length; ++i) {  // Mask the payload.
-      frame.push_back(message[i] ^ mask_bytes[i % kMaskingKeyWidthInBytes]);
-    }
-  } else {
-    frame.append(message);
-  }
-  *output = std::move(frame);
+void EncodeFrame(std::string_view payload,
+                 int masking_key,
+                 bool compressed,
+                 WebSocketFrameHeader::OpCodeEnum opcode,
+                 std::string* output) {
+  AssignBytes(frames::encode_frame(AsRustBytes(payload), masking_key,
+                                   compressed, static_cast<uint8_t>(opcode)),
+              output);
 }
 
 }  // anonymous namespace
+
+struct WebSocketEncoder::Decoder {
+  explicit Decoder(bool client_frames)
+      : state(frames::new_decoder(client_frames)) {}
+
+  rust::Box<frames::FrameDecoder> state;
+};
 
 // static
 std::unique_ptr<WebSocketEncoder> WebSocketEncoder::CreateServer() {
@@ -301,7 +173,7 @@ std::unique_ptr<WebSocketEncoder> WebSocketEncoder::CreateClient(
 WebSocketEncoder::WebSocketEncoder(Type type,
                                    std::unique_ptr<WebSocketDeflater> deflater,
                                    std::unique_ptr<WebSocketInflater> inflater)
-    : type_(type),
+    : decoder_(std::make_unique<Decoder>(type == FOR_SERVER)),
       deflater_(std::move(deflater)),
       inflater_(std::move(inflater)) {}
 
@@ -310,37 +182,18 @@ WebSocketEncoder::~WebSocketEncoder() = default;
 WebSocketParseResult WebSocketEncoder::DecodeFrame(std::string_view frame,
                                                    int* bytes_consumed,
                                                    std::string* output) {
-  bool compressed;
-  std::string current_output;
-  WebSocketParseResult result = DecodeFrameHybi17(
-      frame, type_ == FOR_SERVER, bytes_consumed, &current_output, &compressed);
-  switch (result) {
-    case WebSocketParseResult::FRAME_OK_FINAL:
-    case WebSocketParseResult::FRAME_OK_MIDDLE: {
-      if (continuation_message_frames_.empty())
-        is_current_message_compressed_ = compressed;
-      continuation_message_frames_.push_back(current_output);
-
-      if (result == WebSocketParseResult::FRAME_OK_FINAL) {
-        *output = base::StrCat(continuation_message_frames_);
-        continuation_message_frames_.clear();
-        if (is_current_message_compressed_ && !Inflate(output)) {
-          return WebSocketParseResult::FRAME_ERROR;
-        }
-      }
-      break;
-    }
-
-    case WebSocketParseResult::FRAME_PING:
-      *output = current_output;
-      break;
-
-    default:
-      // This function doesn't need special handling for other parse results.
-      break;
+  auto decoded = decoder_->state->decode_frame(AsRustBytes(frame));
+  if (decoded.consumed != 0) {
+    *bytes_consumed = static_cast<int>(decoded.consumed);
   }
-
-  return result;
+  if (decoded.result == frames::FrameResult::Final ||
+      decoded.result == frames::FrameResult::Ping) {
+    AssignBytes(decoded.payload, output);
+    if (decoded.inflate && !Inflate(output)) {
+      return WebSocketParseResult::FRAME_ERROR;
+    }
+  }
+  return static_cast<WebSocketParseResult>(decoded.result);
 }
 
 void WebSocketEncoder::EncodeTextFrame(std::string_view frame,
@@ -348,41 +201,43 @@ void WebSocketEncoder::EncodeTextFrame(std::string_view frame,
                                        std::string* output) {
   std::string compressed;
   constexpr auto op_code = WebSocketFrameHeader::OpCodeEnum::kOpCodeText;
-  if (Deflate(frame, &compressed))
-    EncodeFrameHybi17(compressed, masking_key, true, op_code, output);
-  else
-    EncodeFrameHybi17(frame, masking_key, false, op_code, output);
+  const bool did_deflate = Deflate(frame, &compressed);
+  EncodeFrame(did_deflate ? std::string_view(compressed) : frame, masking_key,
+              did_deflate, op_code, output);
 }
 
 void WebSocketEncoder::EncodeCloseFrame(std::string_view frame,
                                         int masking_key,
                                         std::string* output) {
   constexpr auto op_code = WebSocketFrameHeader::OpCodeEnum::kOpCodeClose;
-  EncodeFrameHybi17(frame, masking_key, false, op_code, output);
+  EncodeFrame(frame, masking_key, false, op_code, output);
 }
 
 void WebSocketEncoder::EncodePongFrame(std::string_view frame,
                                        int masking_key,
                                        std::string* output) {
   constexpr auto op_code = WebSocketFrameHeader::OpCodeEnum::kOpCodePong;
-  EncodeFrameHybi17(frame, masking_key, false, op_code, output);
+  EncodeFrame(frame, masking_key, false, op_code, output);
 }
 
 bool WebSocketEncoder::Inflate(std::string* message) {
-  if (!inflater_)
+  if (!inflater_) {
     return false;
+  }
   if (!inflater_->AddBytes(base::as_byte_span(*message))) {
     return false;
   }
-  if (!inflater_->Finish())
+  if (!inflater_->Finish()) {
     return false;
+  }
 
   std::string output;
   while (inflater_->CurrentOutputSize() > 0) {
     scoped_refptr<IOBufferWithSize> chunk =
         inflater_->GetOutput(inflater_->CurrentOutputSize());
-    if (!chunk.get())
+    if (!chunk.get()) {
       return false;
+    }
     output.append(base::as_string_view(chunk->span()));
   }
 
@@ -391,18 +246,21 @@ bool WebSocketEncoder::Inflate(std::string* message) {
 }
 
 bool WebSocketEncoder::Deflate(std::string_view message, std::string* output) {
-  if (!deflater_)
+  if (!deflater_) {
     return false;
+  }
   if (!deflater_->AddBytes(base::as_byte_span(message))) {
     deflater_->Finish();
     return false;
   }
-  if (!deflater_->Finish())
+  if (!deflater_->Finish()) {
     return false;
+  }
   scoped_refptr<IOBufferWithSize> buffer =
       deflater_->GetOutput(deflater_->CurrentOutputSize());
-  if (!buffer.get())
+  if (!buffer.get()) {
     return false;
+  }
   *output = std::string(base::as_string_view(buffer->span()));
   return true;
 }

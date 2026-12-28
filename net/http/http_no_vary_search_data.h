@@ -21,7 +21,6 @@ class GURL;
 namespace net {
 
 class HttpResponseHeaders;
-class UrlSearchParamsView;
 
 // Data extracted from No-Vary-Search header.
 //
@@ -131,13 +130,6 @@ class NET_EXPORT_PRIVATE HttpNoVarySearchData {
   }
 
   HttpNoVarySearchData();
-
-  static base::expected<HttpNoVarySearchData,
-                        HttpNoVarySearchData::ParseErrorEnum>
-  ParseNoVarySearchDictionary(const structured_headers::Dictionary& dict);
-
-  // Applies No-Vary-Search rules to `params`.
-  void ApplyRulesToParams(UrlSearchParamsView& params) const;
 
   // Helper for `operator<<`.
   void DescribeForLog(std::ostream& ostream) const;

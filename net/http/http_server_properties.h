@@ -37,6 +37,7 @@
 #include "net/third_party/quiche/src/quiche/quic/core/quic_bandwidth.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_server_id.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_versions.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 #include "url/scheme_host_port.h"
 
 namespace base {
@@ -45,6 +46,10 @@ class TickClock;
 }
 
 namespace net {
+
+namespace server_alternatives {
+struct Hints;
+}
 
 class HttpServerPropertiesManager;
 class IPAddress;
@@ -521,40 +526,12 @@ class NET_EXPORT HttpServerProperties
     return properties_manager_.get();
   }
 
-  bool try_quic_by_default_for_testing() const { return try_quic_by_default_; }
+  bool try_quic_by_default_for_testing() const;
 
  private:
   // TODO (wangyix): modify HttpServerProperties unit tests so this
   // friendness is no longer required.
   friend class HttpServerPropertiesPeer;
-
-  struct WildcardAlternativeServiceKeyRef {
-    std::string_view host_suffix;
-    uint16_t port = 0;
-
-    auto operator<=>(const WildcardAlternativeServiceKeyRef&) const = default;
-  };
-
-  struct WildcardAlternativeServiceKey {
-    std::string host_suffix;
-    uint16_t port = 0;
-
-    WildcardAlternativeServiceKeyRef AsRef() const {
-      return {host_suffix, port};
-    }
-
-    auto operator<=>(const WildcardAlternativeServiceKey&) const = default;
-    friend std::strong_ordering operator<=>(
-        const WildcardAlternativeServiceKey& a,
-        const WildcardAlternativeServiceKeyRef& b) {
-      return a.AsRef() <=> b;
-    }
-  };
-
-  using KnownAlternativeServiceMap =
-      base::flat_map<url::SchemeHostPort, AlternativeService>;
-  using WildcardAlternativeServiceMap =
-      base::flat_map<WildcardAlternativeServiceKey, AlternativeService>;
 
   using CanonicalMap = base::flat_map<ServerInfoMapKey, url::SchemeHostPort>;
   using QuicCanonicalMap =
@@ -608,11 +585,6 @@ class NET_EXPORT HttpServerProperties
   ServerInfoMap::const_iterator GetIteratorWithAlternativeServiceInfo(
       const url::SchemeHostPort& server,
       const NetworkAnonymizationKey& network_anonymization_key);
-
-  // Return the known alternative service host for |server|, or std::nullopt if
-  // none exists.
-  std::optional<AlternativeService> GetKnownAltSvcHost(
-      const url::SchemeHostPort& server) const;
 
   // Return the canonical host for |server|  in the context of
   // |network_anonymization_key|, or end if none exists.
@@ -705,20 +677,9 @@ class NET_EXPORT HttpServerProperties
 
   IPAddress last_local_address_when_quic_worked_;
 
-  // Contains a map of servers which use a known alternative service.
-  // Map from a scheme/host/port to the AlternativeService
-  // with the known alternative service info.
-  KnownAlternativeServiceMap known_alternative_service_map_;
-
-  // Contains a map of suffixes for servers which use a known alternative
-  // service. Map from a suffix/port key to the AlternativeService with the
-  // known alternative service info.
-  WildcardAlternativeServiceMap wildcard_known_alternative_service_map_;
-
-  // When true, requests to HTTPS servers that do not have a specific or
-  // known alternative service configured will attempt to use QUIC by default
-  // on the server's port, unless the alternative service is marked broken.
-  bool try_quic_by_default_ = false;
+  // Exact and wildcard QUIC hints are configuration, separate from the
+  // learned and partitioned server properties cleared by Clear().
+  rust::Box<server_alternatives::Hints> hints_;
 
   // Contains a map of servers which could share the same alternate protocol.
   // Map from a Canonical scheme/host/port/NAK (host is some postfix of host

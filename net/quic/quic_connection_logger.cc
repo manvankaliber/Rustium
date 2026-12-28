@@ -18,6 +18,7 @@
 #include "net/cert/x509_certificate.h"
 #include "net/quic/address_utils.h"
 #include "net/quic/quic_address_mismatch.h"
+#include "net/quic/quic_packet_state.rs.h"
 #include "net/third_party/quiche/src/quiche/quic/core/crypto/crypto_handshake_message.h"
 #include "net/third_party/quiche/src/quiche/quic/core/crypto/crypto_protocol.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_connection_id.h"
@@ -47,25 +48,27 @@ QuicConnectionLogger::QuicConnectionLogger(
     std::unique_ptr<SocketPerformanceWatcher> socket_performance_watcher,
     const NetLogWithSource& net_log)
     : session_(session),
+      metrics_(quic_packet_state::new_connection_metrics()),
       connection_description_(connection_description),
       socket_performance_watcher_(std::move(socket_performance_watcher)),
       event_logger_(session, net_log) {}
 
 QuicConnectionLogger::~QuicConnectionLogger() {
+  const auto samples = metrics_->samples();
   UMA_HISTOGRAM_COUNTS_1M("Net.QuicSession.OutOfOrderPacketsReceived",
-                          num_out_of_order_received_packets_);
+                          samples.out_of_order);
   UMA_HISTOGRAM_COUNTS_1M("Net.QuicSession.OutOfOrderLargePacketsReceived",
-                          num_out_of_order_large_received_packets_);
+                          samples.out_of_order_large);
   UMA_HISTOGRAM_COUNTS_1M("Net.QuicSession.IncorrectConnectionIDsReceived",
-                          num_incorrect_connection_ids_);
+                          samples.incorrect_id);
   UMA_HISTOGRAM_COUNTS_1M("Net.QuicSession.UndecryptablePacketsReceived",
-                          num_undecryptable_packets_);
+                          samples.undecryptable);
   UMA_HISTOGRAM_COUNTS_1M("Net.QuicSession.DuplicatePacketsReceived",
-                          num_duplicate_packets_);
+                          samples.duplicate);
   UMA_HISTOGRAM_COUNTS_1M("Net.QuicSession.BlockedFrames.Received",
-                          num_blocked_frames_received_);
+                          samples.blocked_received);
   UMA_HISTOGRAM_COUNTS_1M("Net.QuicSession.BlockedFrames.Sent",
-                          num_blocked_frames_sent_);
+                          samples.blocked_sent);
 
   const quic::QuicConnectionStats& stats = session_->connection()->GetStats();
   UMA_HISTOGRAM_TIMES("Net.QuicSession.MinRTT",
@@ -73,17 +76,15 @@ QuicConnectionLogger::~QuicConnectionLogger() {
   UMA_HISTOGRAM_TIMES("Net.QuicSession.SmoothedRTT",
                       base::Microseconds(stats.srtt_us));
 
-  if (num_frames_received_ > 0) {
-    int duplicate_stream_frame_per_thousand =
-        num_duplicate_frames_received_ * 1000 / num_frames_received_;
-    if (num_packets_received_ < 100) {
+  if (samples.has_stream_frames) {
+    if (samples.short_connection) {
       UMA_HISTOGRAM_CUSTOM_COUNTS(
           "Net.QuicSession.StreamFrameDuplicatedShortConnection",
-          duplicate_stream_frame_per_thousand, 1, 1000, 75);
+          samples.frames_duplicated_per_thousand, 1, 1000, 75);
     } else {
       UMA_HISTOGRAM_CUSTOM_COUNTS(
           "Net.QuicSession.StreamFrameDuplicatedLongConnection",
-          duplicate_stream_frame_per_thousand, 1, 1000, 75);
+          samples.frames_duplicated_per_thousand, 1, 1000, 75);
     }
   }
 
@@ -110,7 +111,7 @@ void QuicConnectionLogger::OnFrameAddedToPacket(const quic::QuicFrame& frame) {
     case quic::WINDOW_UPDATE_FRAME:
       break;
     case quic::BLOCKED_FRAME:
-      ++num_blocked_frames_sent_;
+      metrics_->count(quic_packet_state::PacketCounter::BlockedSent);
       break;
     case quic::STOP_WAITING_FRAME:
       break;
@@ -198,7 +199,7 @@ void QuicConnectionLogger::OnConfigProcessed(
 }
 
 void QuicConnectionLogger::OnPingSent() {
-  no_packet_received_after_ping_ = true;
+  metrics_->ping_sent();
 }
 
 void QuicConnectionLogger::OnPacketReceived(
@@ -213,8 +214,7 @@ void QuicConnectionLogger::OnPacketReceived(
         ADDRESS_FAMILY_LAST);
   }
 
-  previous_received_packet_size_ = last_received_packet_size_;
-  last_received_packet_size_ = packet.length();
+  metrics_->packet_received(packet.length());
   event_logger_.OnPacketReceived(self_address, peer_address, packet);
 }
 
@@ -225,13 +225,13 @@ void QuicConnectionLogger::OnUnauthenticatedHeader(
 
 void QuicConnectionLogger::OnIncorrectConnectionId(
     quic::QuicConnectionId connection_id) {
-  ++num_incorrect_connection_ids_;
+  metrics_->count(quic_packet_state::PacketCounter::IncorrectId);
 }
 
 void QuicConnectionLogger::OnUndecryptablePacket(
     quic::EncryptionLevel decryption_level,
     bool dropped) {
-  ++num_undecryptable_packets_;
+  metrics_->count(quic_packet_state::PacketCounter::Undecryptable);
   event_logger_.OnUndecryptablePacket(decryption_level, dropped);
 }
 
@@ -242,7 +242,7 @@ void QuicConnectionLogger::OnAttemptingToProcessUndecryptablePacket(
 
 void QuicConnectionLogger::OnDuplicatePacket(
     quic::QuicPacketNumber packet_number) {
-  ++num_duplicate_packets_;
+  metrics_->count(quic_packet_state::PacketCounter::Duplicate);
   event_logger_.OnDuplicatePacket(packet_number);
 }
 
@@ -254,53 +254,21 @@ void QuicConnectionLogger::OnProtocolVersionMismatch(
 void QuicConnectionLogger::OnPacketHeader(const quic::QuicPacketHeader& header,
                                           quic::QuicTime receive_time,
                                           quic::EncryptionLevel level) {
-  if (!first_received_packet_number_.IsInitialized()) {
-    first_received_packet_number_ = header.packet_number;
-  } else if (header.packet_number < first_received_packet_number_) {
-    // Ignore packets with packet numbers less than
-    // first_received_packet_number_.
+  const auto sample = metrics_->packet_header(header.packet_number.ToUint64());
+  if (!sample.log) {
     return;
   }
-  ++num_packets_received_;
-  if (!largest_received_packet_number_.IsInitialized()) {
-    largest_received_packet_number_ = header.packet_number;
-  } else if (largest_received_packet_number_ < header.packet_number) {
-    uint64_t delta = header.packet_number - largest_received_packet_number_;
-    if (delta > 1) {
-      // There is a gap between the largest packet previously received and
-      // the current packet.  This indicates either loss, or out-of-order
-      // delivery.
-      UMA_HISTOGRAM_COUNTS_1M(
-          "Net.QuicSession.PacketGapReceived",
-          static_cast<base::HistogramBase::Sample32>(delta - 1));
-    }
-    largest_received_packet_number_ = header.packet_number;
+  if (sample.has_gap) {
+    UMA_HISTOGRAM_COUNTS_1M("Net.QuicSession.PacketGapReceived", sample.gap);
   }
-  if (header.packet_number - first_received_packet_number_ <
-      received_packets_.size()) {
-    received_packets_[header.packet_number - first_received_packet_number_] =
-        true;
+  if (sample.has_out_of_order) {
+    UMA_HISTOGRAM_COUNTS_1M("Net.QuicSession.OutOfOrderGapReceived",
+                            sample.out_of_order);
   }
-  if (last_received_packet_number_.IsInitialized() &&
-      header.packet_number < last_received_packet_number_) {
-    ++num_out_of_order_received_packets_;
-    if (previous_received_packet_size_ < last_received_packet_size_) {
-      ++num_out_of_order_large_received_packets_;
-    }
-    UMA_HISTOGRAM_COUNTS_1M(
-        "Net.QuicSession.OutOfOrderGapReceived",
-        static_cast<base::HistogramBase::Sample32>(
-            last_received_packet_number_ - header.packet_number));
-  } else if (no_packet_received_after_ping_) {
-    if (last_received_packet_number_.IsInitialized()) {
-      UMA_HISTOGRAM_COUNTS_1M(
-          "Net.QuicSession.PacketGapReceivedNearPing",
-          static_cast<base::HistogramBase::Sample32>(
-              header.packet_number - last_received_packet_number_));
-    }
-    no_packet_received_after_ping_ = false;
+  if (sample.has_ping_gap) {
+    UMA_HISTOGRAM_COUNTS_1M("Net.QuicSession.PacketGapReceivedNearPing",
+                            sample.ping_gap);
   }
-  last_received_packet_number_ = header.packet_number;
   event_logger_.OnPacketHeader(header, receive_time, level);
 }
 
@@ -347,14 +315,6 @@ void QuicConnectionLogger::OnIncomingAck(
     quic::QuicPacketNumber largest_observed,
     bool rtt_updated,
     quic::QuicPacketNumber least_unacked_sent_packet) {
-  const size_t kApproximateLargestSoloAckBytes = 100;
-  if (last_received_packet_number_ - first_received_packet_number_ <
-          received_acks_.size() &&
-      last_received_packet_size_ < kApproximateLargestSoloAckBytes) {
-    received_acks_[last_received_packet_number_ -
-                   first_received_packet_number_] = true;
-  }
-
   event_logger_.OnIncomingAck(ack_packet_number, ack_decrypted_level, frame,
                               ack_receive_time, largest_observed, rtt_updated,
                               least_unacked_sent_packet);
@@ -379,7 +339,7 @@ void QuicConnectionLogger::OnWindowUpdateFrame(
 }
 
 void QuicConnectionLogger::OnBlockedFrame(const quic::QuicBlockedFrame& frame) {
-  ++num_blocked_frames_received_;
+  metrics_->count(quic_packet_state::PacketCounter::BlockedReceived);
   event_logger_.OnBlockedFrame(frame);
 }
 
@@ -487,8 +447,7 @@ void QuicConnectionLogger::UpdateReceivedFrameCounts(
     int num_duplicate_frames_received) {
   if (!quic::QuicUtils::IsCryptoStreamId(session_->transport_version(),
                                          stream_id)) {
-    num_frames_received_ += num_frames_received;
-    num_duplicate_frames_received_ += num_duplicate_frames_received;
+    metrics_->frames(num_frames_received, num_duplicate_frames_received);
   }
 }
 
@@ -499,13 +458,7 @@ void QuicConnectionLogger::OnCertificateVerified(
 }
 
 float QuicConnectionLogger::ReceivedPacketLossRate() const {
-  if (!largest_received_packet_number_.IsInitialized()) {
-    return 0.0f;
-  }
-  float num_packets =
-      largest_received_packet_number_ - first_received_packet_number_ + 1;
-  float num_missing = num_packets - num_packets_received_;
-  return num_missing / num_packets;
+  return metrics_->loss_rate();
 }
 
 void QuicConnectionLogger::OnRttChanged(quic::QuicTime::Delta rtt) const {
@@ -552,8 +505,8 @@ void QuicConnectionLogger::RecordAggregatePacketLossRate() const {
   // (e.g., if we only got 5 packets, but lost 1, we'd otherwise
   // record a 20% loss in this histogram!). We may still get some strange data
   // (1 loss in 22 is still high :-/).
-  if (!largest_received_packet_number_.IsInitialized() ||
-      largest_received_packet_number_ - first_received_packet_number_ < 22) {
+  const auto samples = metrics_->samples();
+  if (!samples.record_loss_rate) {
     return;
   }
 
@@ -561,8 +514,8 @@ void QuicConnectionLogger::RecordAggregatePacketLossRate() const {
   base::HistogramBase* histogram = base::Histogram::FactoryGet(
       prefix + connection_description_, 1, 1000, 75,
       base::HistogramBase::kUmaTargetedHistogramFlag);
-  histogram->Add(static_cast<base::HistogramBase::Sample32>(
-      ReceivedPacketLossRate() * 1000));
+  histogram->Add(
+      static_cast<base::HistogramBase::Sample32>(samples.loss_rate * 1000));
 }
 
 }  // namespace net

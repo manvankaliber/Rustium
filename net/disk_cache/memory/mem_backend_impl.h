@@ -14,7 +14,6 @@
 
 #include "base/byte_size.h"
 #include "base/compiler_specific.h"
-#include "base/containers/linked_list.h"
 #include "base/functional/callback_forward.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
@@ -66,7 +65,7 @@ class NET_EXPORT_PRIVATE MemBackendImpl final : public Backend,
 
   // Signals that new entry has been created, and should be placed in
   // |lru_list_| so that it is eligable for eviction.
-  void OnEntryInserted(MemEntryImpl* entry);
+  size_t OnEntryInserted(MemEntryImpl* entry);
 
   // Signals that an entry has been updated, and thus should be moved to the end
   // of |lru_list_|.
@@ -151,17 +150,10 @@ class NET_EXPORT_PRIVATE MemBackendImpl final : public Backend,
 
   EntryMap entries_;
 
-  // Stored in increasing order of last use time, from least recently used to
-  // most recently used.
-  base::UnsafeLinkedList<MemEntryImpl> lru_list_;
-
-  // Maximum data size for this instance, assuming no memory pressure.
-  int32_t max_size_ = 0;
-
-  // Current maximum data size for this instance, based on memory pressure.
-  int32_t current_max_size_ = 0;
-
-  int32_t current_size_ = 0;
+  struct RustBudget;
+  std::unique_ptr<RustBudget> budget_;
+  std::unordered_map<size_t, raw_ptr<MemEntryImpl, CtnExperimental>>
+      entries_by_id_;
 
   raw_ptr<net::NetLog> net_log_;
   base::OnceClosure post_cleanup_callback_;

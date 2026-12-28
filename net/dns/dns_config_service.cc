@@ -19,6 +19,7 @@
 #include "base/threading/scoped_blocking_call.h"
 #include "base/time/time.h"
 #include "net/dns/dns_hosts.h"
+#include "net/dns/dns_network_config.rs.h"
 #include "net/dns/serial_worker.h"
 
 namespace net {
@@ -30,7 +31,8 @@ const base::TimeDelta DnsConfigService::kInvalidationTimeout =
 DnsConfigService::DnsConfigService(
     base::FilePath::StringViewType hosts_file_path,
     std::optional<base::TimeDelta> config_change_delay)
-    : config_change_delay_(config_change_delay),
+    : state_(dns_config_publish::new_state()),
+      config_change_delay_(config_change_delay),
       hosts_file_path_(hosts_file_path) {
   DETACH_FROM_SEQUENCE(sequence_checker_);
 }
@@ -55,7 +57,7 @@ void DnsConfigService::WatchConfig(const CallbackType& callback) {
   DCHECK(!callback.is_null());
   DCHECK(callback_.is_null());
   callback_ = callback;
-  watch_failed_ = !StartWatching();
+  state_->watcher_failed(!StartWatching());
   ReadConfigNow();
   ReadHostsNow();
 }
@@ -159,52 +161,38 @@ void DnsConfigService::ReadHostsNow() {
 
 void DnsConfigService::InvalidateConfig() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (!have_config_)
-    return;
-  have_config_ = false;
-  StartTimer();
+  if (state_->invalidated(/*hosts=*/false)) {
+    StartTimer();
+  }
 }
 
 void DnsConfigService::InvalidateHosts() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (!have_hosts_)
-    return;
-  have_hosts_ = false;
-  StartTimer();
+  if (state_->invalidated(/*hosts=*/true)) {
+    StartTimer();
+  }
 }
 
 void DnsConfigService::OnConfigRead(DnsConfig config) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-
-  if (!config.EqualsIgnoreHosts(dns_config_)) {
+  const bool changed = !config.EqualsIgnoreHosts(dns_config_);
+  if (changed) {
     dns_config_.CopyIgnoreHosts(config);
-    need_update_ = true;
   }
-
-  have_config_ = true;
-  if (have_hosts_ || watch_failed_)
-    OnCompleteConfig();
+  ApplyRead(state_->read(/*hosts=*/false, changed));
 }
 
 void DnsConfigService::OnHostsRead(DnsHosts hosts) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-
-  if (hosts != dns_config_.hosts) {
+  const bool changed = hosts != dns_config_.hosts;
+  if (changed) {
     dns_config_.hosts = std::move(hosts);
-    need_update_ = true;
   }
-
-  have_hosts_ = true;
-  if (have_config_ || watch_failed_)
-    OnCompleteConfig();
+  ApplyRead(state_->read(/*hosts=*/true, changed));
 }
 
 void DnsConfigService::StartTimer() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (last_sent_empty_) {
-    DCHECK(!timer_.IsRunning());
-    return;  // No need to withdraw again.
-  }
   timer_.Stop();
 
   // Give it a short timeout to come up with a valid config. Otherwise withdraw
@@ -218,27 +206,25 @@ void DnsConfigService::StartTimer() {
 
 void DnsConfigService::OnTimeout() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  DCHECK(!last_sent_empty_);
-  // Indicate that even if there is no change in On*Read, we will need to
-  // update the receiver when the config becomes complete.
-  need_update_ = true;
-  // Empty config is considered invalid.
-  last_sent_empty_ = true;
+  state_->timeout();
   callback_.Run(DnsConfig());
 }
 
-void DnsConfigService::OnCompleteConfig() {
-  timer_.Stop();
-  if (!need_update_)
+void DnsConfigService::ApplyRead(dns_config_publish::ReadAction action) {
+  using dns_config_publish::ReadAction;
+  if (action == ReadAction::Wait) {
     return;
-  need_update_ = false;
-  last_sent_empty_ = false;
-  if (watch_failed_) {
-    // If a watch failed, the config may not be accurate, so report empty.
-    callback_.Run(DnsConfig());
-  } else {
-    callback_.Run(dns_config_);
   }
+  timer_.Stop();
+  if (action == ReadAction::Publish) {
+    callback_.Run(dns_config_);
+  } else if (action == ReadAction::Withdraw) {
+    callback_.Run(DnsConfig());
+  }
+}
+
+void DnsConfigService::set_watch_failed_for_testing(bool watch_failed) {
+  state_->watcher_failed(watch_failed);
 }
 
 void DnsConfigService::OnConfigChanged(bool succeeded) {
@@ -260,7 +246,7 @@ void DnsConfigService::OnHostsChanged(bool succeeded) {
     ReadHostsNow();
   } else {
     LOG(ERROR) << "DNS hosts watch failed.";
-    watch_failed_ = true;
+    state_->watcher_failed(true);
   }
 }
 
@@ -270,7 +256,7 @@ void DnsConfigService::OnConfigChangedDelayed(bool succeeded) {
     ReadConfigNow();
   } else {
     LOG(ERROR) << "DNS config watch failed.";
-    watch_failed_ = true;
+    state_->watcher_failed(true);
   }
 }
 

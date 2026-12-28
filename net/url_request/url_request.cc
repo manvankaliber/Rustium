@@ -47,6 +47,7 @@
 #include "net/storage_access_api/status.h"
 #include "net/url_request/redirect_info.h"
 #include "net/url_request/redirect_util.h"
+#include "net/url_request/request_lifecycle.rs.h"
 #include "net/url_request/storage_access_status_cache.h"
 #include "net/url_request/url_request_context.h"
 #include "net/url_request/url_request_error_job.h"
@@ -67,75 +68,56 @@ bool g_url_requests_started = false;
 // True if cookies are accepted by default.
 bool g_default_can_use_cookies = true;
 
-// When the URLRequest first assempts load timing information, it has the times
-// at which each event occurred.  The API requires the time which the request
-// was blocked on each phase.  This function handles the conversion.
-//
-// In the case of reusing a SPDY session, old proxy results may have been
-// reused, so proxy resolution times may be before the request was started.
-//
-// Due to preconnect and late binding, it is also possible for the connection
-// attempt to start before a request has been started, or proxy resolution
-// completed.
-//
-// This functions fixes both those cases.
-void ConvertRealLoadTimesToBlockingTimes(LoadTimingInfo* load_timing_info) {
-  DCHECK(!load_timing_info->request_start.is_null());
+namespace lifecycle = request_lifecycle;
 
-  // Earliest time possible for the request to be blocking on connect events.
-  base::TimeTicks block_on_connect = load_timing_info->request_start;
+static_assert(OK == 0);
+static_assert(ERR_IO_PENDING == -1);
+static_assert(ERR_ABORTED == -3);
 
-  if (!load_timing_info->proxy_resolve_start.is_null()) {
-    DCHECK(!load_timing_info->proxy_resolve_end.is_null());
+void ConvertRealLoadTimesToBlockingTimes(LoadTimingInfo* info) {
+  DCHECK(!info->request_start.is_null());
 
-    // Make sure the proxy times are after request start.
-    if (load_timing_info->proxy_resolve_start < load_timing_info->request_start)
-      load_timing_info->proxy_resolve_start = load_timing_info->request_start;
-    if (load_timing_info->proxy_resolve_end < load_timing_info->request_start)
-      load_timing_info->proxy_resolve_end = load_timing_info->request_start;
+  auto& connect = info->connect_timing;
+  DCHECK(info->proxy_resolve_start.is_null() ||
+         !info->proxy_resolve_end.is_null());
+  DCHECK(connect.domain_lookup_start.is_null() ||
+         !connect.domain_lookup_end.is_null());
+  DCHECK(connect.connect_start.is_null() || !connect.connect_end.is_null());
+  DCHECK(connect.ssl_start.is_null() || !connect.ssl_end.is_null());
 
-    // Connect times must also be after the proxy times.
-    block_on_connect = load_timing_info->proxy_resolve_end;
-  }
+  const auto to_microseconds = [](base::TimeTicks tick) {
+    return tick.since_origin().InMicroseconds();
+  };
+  lifecycle::BlockingTimes times{
+      .proxy_start = to_microseconds(info->proxy_resolve_start),
+      .proxy_end = to_microseconds(info->proxy_resolve_end),
+      .headers_start = to_microseconds(info->receive_headers_start),
+      .final_headers_start =
+          to_microseconds(info->receive_non_informational_headers_start),
+      .dns_start = to_microseconds(connect.domain_lookup_start),
+      .dns_end = to_microseconds(connect.domain_lookup_end),
+      .connect_start = to_microseconds(connect.connect_start),
+      .connect_end = to_microseconds(connect.connect_end),
+      .ssl_start = to_microseconds(connect.ssl_start),
+      .ssl_end = to_microseconds(connect.ssl_end),
+  };
+  lifecycle::normalize_blocking_times(to_microseconds(info->request_start),
+                                      times);
 
-  if (!load_timing_info->receive_headers_start.is_null() &&
-      load_timing_info->receive_headers_start < block_on_connect) {
-    load_timing_info->receive_headers_start = block_on_connect;
-  }
-  if (!load_timing_info->receive_non_informational_headers_start.is_null() &&
-      load_timing_info->receive_non_informational_headers_start <
-          block_on_connect) {
-    load_timing_info->receive_non_informational_headers_start =
-        block_on_connect;
-  }
-
-  // Make sure connection times are after start and proxy times.
-
-  LoadTimingInfo::ConnectTiming* connect_timing =
-      &load_timing_info->connect_timing;
-  if (!connect_timing->domain_lookup_start.is_null()) {
-    DCHECK(!connect_timing->domain_lookup_end.is_null());
-    if (connect_timing->domain_lookup_start < block_on_connect)
-      connect_timing->domain_lookup_start = block_on_connect;
-    if (connect_timing->domain_lookup_end < block_on_connect)
-      connect_timing->domain_lookup_end = block_on_connect;
-  }
-
-  if (!connect_timing->connect_start.is_null()) {
-    DCHECK(!connect_timing->connect_end.is_null());
-    if (connect_timing->connect_start < block_on_connect)
-      connect_timing->connect_start = block_on_connect;
-    if (connect_timing->connect_end < block_on_connect)
-      connect_timing->connect_end = block_on_connect;
-  }
-
-  if (!connect_timing->ssl_start.is_null()) {
-    DCHECK(!connect_timing->ssl_end.is_null());
-    if (connect_timing->ssl_start < block_on_connect)
-      connect_timing->ssl_start = block_on_connect;
-    if (connect_timing->ssl_end < block_on_connect)
-      connect_timing->ssl_end = block_on_connect;
-  }
+  const auto from_microseconds = [](int64_t tick) {
+    return base::TimeTicks() + base::Microseconds(tick);
+  };
+  info->proxy_resolve_start = from_microseconds(times.proxy_start);
+  info->proxy_resolve_end = from_microseconds(times.proxy_end);
+  info->receive_headers_start = from_microseconds(times.headers_start);
+  info->receive_non_informational_headers_start =
+      from_microseconds(times.final_headers_start);
+  connect.domain_lookup_start = from_microseconds(times.dns_start);
+  connect.domain_lookup_end = from_microseconds(times.dns_end);
+  connect.connect_start = from_microseconds(times.connect_start);
+  connect.connect_end = from_microseconds(times.connect_end);
+  connect.ssl_start = from_microseconds(times.ssl_start);
+  connect.ssl_end = from_microseconds(times.ssl_end);
 }
 
 NetLogWithSource CreateNetLogWithSource(
@@ -217,8 +199,9 @@ URLRequest::~URLRequest() {
 
   if (network_delegate()) {
     network_delegate()->NotifyURLRequestDestroyed(this);
-    if (job_.get())
+    if (job_.get()) {
       job_->NotifyURLRequestDestroyed();
+    }
   }
 
   // Delete job before |this|, since subclasses may do weird things, like depend
@@ -228,12 +211,8 @@ URLRequest::~URLRequest() {
   DCHECK_EQ(1u, context_->url_requests()->count(this));
   context_->url_requests()->erase(this);
 
-  int net_error = OK;
-  // Log error only on failure, not cancellation, as even successful requests
-  // are "cancelled" on destruction.
-  if (status_ != ERR_ABORTED)
-    net_error = status_;
-  net_log_.EndEventWithNetErrorCode(NetLogEventType::REQUEST_ALIVE, net_error);
+  net_log_.EndEventWithNetErrorCode(NetLogEventType::REQUEST_ALIVE,
+                                    lifecycle::logged_error(status_));
 }
 
 void URLRequest::set_upload(std::unique_ptr<UploadDataStream> upload) {
@@ -353,8 +332,9 @@ base::DictValue URLRequest::GetStateAsValue(
 
   dict.Set("traffic_annotation", traffic_annotation_.unique_id_hash_code);
 
-  if (status_ != OK)
+  if (status_ != OK) {
     dict.Set("net_error", status_);
+  }
   return dict;
 }
 
@@ -363,8 +343,9 @@ void URLRequest::LogBlockedBy(std::string_view blocked_by) {
 
   // Only log information to NetLog during startup and certain deferring calls
   // to delegates.  For all reads but the first, do nothing.
-  if (!calling_delegate_ && !response_info_.request_time.is_null())
+  if (!calling_delegate_ && !response_info_.request_time.is_null()) {
     return;
+  }
 
   LogUnblocked();
   blocked_by_ = std::string(blocked_by);
@@ -380,8 +361,9 @@ void URLRequest::LogAndReportBlockedBy(std::string_view source) {
 }
 
 void URLRequest::LogUnblocked() {
-  if (blocked_by_.empty())
+  if (blocked_by_.empty()) {
     return;
+  }
 
   net_log_.EndEvent(NetLogEventType::DELEGATE_INFO);
   blocked_by_.clear();
@@ -400,8 +382,9 @@ UploadProgress URLRequest::GetUploadProgress() const {
     return final_upload_progress_;
   }
 
-  if (upload_data_stream_)
+  if (upload_data_stream_) {
     return upload_data_stream_->GetUploadProgress();
+  }
 
   return UploadProgress();
 }
@@ -437,14 +420,16 @@ LoadTimingInternalInfo URLRequest::GetLoadTimingInternalInfo() const {
 }
 
 void URLRequest::PopulateNetErrorDetails(NetErrorDetails* details) const {
-  if (!job_)
+  if (!job_) {
     return;
+  }
   return job_->PopulateNetErrorDetails(details);
 }
 
 bool URLRequest::GetTransactionRemoteEndpoint(IPEndPoint* endpoint) const {
-  if (!job_)
+  if (!job_) {
     return false;
+  }
 
   return job_->GetTransactionRemoteEndpoint(endpoint);
 }
@@ -511,8 +496,9 @@ void URLRequest::SetURLChain(const std::vector<GURL>& url_chain) {
   DCHECK(!is_pending_);
   DCHECK_EQ(url_chain_.size(), 1u);
 
-  if (url_chain.size() < 2)
+  if (url_chain.size() < 2) {
     return;
+  }
 
   // In most cases the current request URL will match the last URL in the
   // explicitly set URL chain.  In some cases, however, a throttle will modify
@@ -605,8 +591,9 @@ void URLRequest::Start() {
             NetworkIsolationPartition::kGeneral ||
         !allow_credentials());
 
-  if (status_ != OK)
+  if (status_ != OK) {
     return;
+  }
 
   if (context_->require_network_anonymization_key()) {
     DCHECK(!isolation_info_.IsEmpty() ||
@@ -637,8 +624,9 @@ void URLRequest::Start() {
         &delegate_redirect_url_);
     // If ERR_IO_PENDING is returned, the delegate will invoke
     // |BeforeRequestComplete| later.
-    if (error != ERR_IO_PENDING)
+    if (error != ERR_IO_PENDING) {
       BeforeRequestComplete(error);
+    }
     return;
   }
 
@@ -687,22 +675,28 @@ void URLRequest::BeforeRequestComplete(int error) {
 
   OnCallToDelegateComplete();
 
-  if (error != OK) {
-    net_log_.AddEventWithStringParams(NetLogEventType::CANCELLED, "source",
-                                      "delegate");
-    StartJob(std::make_unique<URLRequestErrorJob>(this, error));
-  } else if (!delegate_redirect_url_.is_empty()) {
-    GURL new_url;
-    new_url.Swap(&delegate_redirect_url_);
-
-    StartJob(std::make_unique<URLRequestRedirectJob>(
-        this, new_url,
-        // Use status code 307 to preserve the method, so POST requests work.
-        RedirectUtil::ResponseCode::REDIRECT_307_TEMPORARY_REDIRECT,
-        "Delegate"));
-  } else {
-    StartJob(context_->job_factory()->CreateJob(this));
+  switch (lifecycle::before_request_action(
+      error, !delegate_redirect_url_.is_empty())) {
+    case lifecycle::BeforeRequestAction::Error:
+      net_log_.AddEventWithStringParams(NetLogEventType::CANCELLED, "source",
+                                        "delegate");
+      StartJob(std::make_unique<URLRequestErrorJob>(this, error));
+      return;
+    case lifecycle::BeforeRequestAction::Redirect: {
+      GURL new_url;
+      new_url.Swap(&delegate_redirect_url_);
+      StartJob(std::make_unique<URLRequestRedirectJob>(
+          this, new_url,
+          // Use status code 307 to preserve the method, so POST requests work.
+          RedirectUtil::ResponseCode::REDIRECT_307_TEMPORARY_REDIRECT,
+          "Delegate"));
+      return;
+    }
+    case lifecycle::BeforeRequestAction::Start:
+      StartJob(context_->job_factory()->CreateJob(this));
+      return;
   }
+  NOTREACHED();
 }
 
 void URLRequest::StartJob(std::unique_ptr<URLRequestJob> job) {
@@ -737,11 +731,11 @@ void URLRequest::StartJob(std::unique_ptr<URLRequestJob> job) {
     job_->SetSharedDictionaryGetter(shared_dictionary_getter_);
   }
 
-  if (upload_data_stream_.get())
+  if (upload_data_stream_.get()) {
     job_->SetUpload(upload_data_stream_.get());
+  }
 
-  is_pending_ = true;
-  is_redirecting_ = false;
+  lifecycle::begin_job(is_pending_, is_redirecting_);
   deferred_redirect_info_.reset();
 
   response_info_.was_cached = false;
@@ -752,17 +746,20 @@ void URLRequest::StartJob(std::unique_ptr<URLRequestJob> job) {
   GURL referrer_url(referrer_);
   bool same_origin_for_metrics;
 
-  if (referrer_url !=
-      URLRequestJob::ComputeReferrerForPolicy(
-          referrer_policy_, referrer_url, url(), &same_origin_for_metrics)) {
-    if (!network_delegate() ||
-        !network_delegate()->CancelURLRequestWithPolicyViolatingReferrerHeader(
-            *this, url(), referrer_url)) {
-      referrer_.clear();
-    } else {
-      // We need to clear the referrer anyway to avoid an infinite recursion
-      // when starting the error job.
-      referrer_.clear();
+  const bool matches_policy =
+      referrer_url ==
+      URLRequestJob::ComputeReferrerForPolicy(referrer_policy_, referrer_url,
+                                              url(), &same_origin_for_metrics);
+  const auto referrer_action = lifecycle::validate_referrer(
+      matches_policy, !matches_policy && network_delegate() != nullptr);
+  if (referrer_action != lifecycle::ReferrerAction::Keep) {
+    const bool cancel =
+        referrer_action == lifecycle::ReferrerAction::ConsultDelegate &&
+        network_delegate()->CancelURLRequestWithPolicyViolatingReferrerHeader(
+            *this, url(), referrer_url);
+    // Clear before restarting to avoid rejecting the error job's referrer.
+    referrer_.clear();
+    if (cancel) {
       net_log_.AddEventWithStringParams(NetLogEventType::CANCELLED, "source",
                                         "delegate");
       RestartWithJob(
@@ -813,22 +810,19 @@ int URLRequest::DoCancel(int error, const SSLInfo& ssl_info) {
     OnCallToDelegateComplete();
   }
 
-  // If the URL request already has an error status, then canceling is a no-op.
-  // Plus, we don't want to change the error status once it has been set.
-  if (!failed()) {
-    status_ = error;
+  const auto cancellation =
+      lifecycle::cancel_request(status_, error, has_notified_completion_);
+  if (cancellation.replace_ssl_info) {
     response_info_.ssl_info = ssl_info;
-
-    // If the request hasn't already been completed, log a cancellation event.
-    if (!has_notified_completion_) {
-      // Don't log an error code on ERR_ABORTED, since that's redundant.
-      net_log_.AddEventWithNetErrorCode(NetLogEventType::CANCELLED,
-                                        error == ERR_ABORTED ? OK : error);
-    }
+  }
+  if (cancellation.log_event) {
+    net_log_.AddEventWithNetErrorCode(NetLogEventType::CANCELLED,
+                                      cancellation.log_error);
   }
 
-  if (is_pending_ && job_.get())
+  if (is_pending_ && job_.get()) {
     job_->Kill();
+  }
 
   // We need to notify about the end of this job here synchronously. The
   // Job sends an asynchronous notification but by the time this is processed,
@@ -851,14 +845,16 @@ int URLRequest::Read(IOBuffer* dest, int dest_size) {
   OnCallToDelegateComplete();
 
   // If the request has failed, Read() will return actual network error code.
-  if (status_ != OK)
+  if (status_ != OK) {
     return status_;
+  }
 
   // This handles reads after the request already completed successfully.
   // TODO(ahendrickson): DCHECK() that it is not done after
   // http://crbug.com/115705 is fixed.
-  if (job_->is_done())
+  if (job_->is_done()) {
     return status_;
+  }
 
   if (dest_size == 0) {
     // Caller is not too bright.  I guess we've done what they asked.
@@ -869,9 +865,10 @@ int URLRequest::Read(IOBuffer* dest, int dest_size) {
   DCHECK(dest && dest->data());
 
   int rv = job_->Read(dest, dest_size);
-  if (rv == ERR_IO_PENDING) {
+  const auto read_action = lifecycle::synchronous_read_action(rv);
+  if (read_action == lifecycle::ReadAction::Pending) {
     set_status(ERR_IO_PENDING);
-  } else if (rv <= 0) {
+  } else if (read_action == lifecycle::ReadAction::Complete) {
     NotifyRequestCompleted();
   }
 
@@ -887,7 +884,7 @@ void URLRequest::set_status(int status) {
 }
 
 bool URLRequest::failed() const {
-  return (status_ != OK && status_ != ERR_IO_PENDING);
+  return lifecycle::failed(status_);
 }
 
 int URLRequest::NotifyConnected(const TransportInfo& info,
@@ -901,8 +898,9 @@ int URLRequest::NotifyConnected(const TransportInfo& info,
             std::move(callback).Run(result);
           },
           this, std::move(callback)));
-  if (result != ERR_IO_PENDING)
+  if (result != ERR_IO_PENDING) {
     OnCallToDelegateComplete(result);
+  }
   return result;
 }
 
@@ -920,17 +918,20 @@ void URLRequest::ReceivedRedirect(RedirectInfo redirect_info) {
   per_hop_load_flags_ = LOAD_NORMAL;
   delegate_->OnReceivedRedirect(this, redirect_info, &defer_redirect);
 
-  // Ensure that the request wasn't detached, destroyed, or canceled in
-  // NotifyReceivedRedirect.
-  if (!weak_this || failed()) {
+  if (!weak_this) {
     return;
   }
 
-  if (defer_redirect) {
-    deferred_redirect_info_ = std::move(redirect_info);
-  } else {
-    Redirect(redirect_info, /*removed_headers=*/std::nullopt,
-             /*modified_headers=*/std::nullopt);
+  switch (lifecycle::redirect_action(status_, defer_redirect)) {
+    case lifecycle::RedirectAction::Ignore:
+      return;
+    case lifecycle::RedirectAction::Defer:
+      deferred_redirect_info_ = std::move(redirect_info);
+      return;
+    case lifecycle::RedirectAction::Follow:
+      Redirect(redirect_info, /*removed_headers=*/std::nullopt,
+               /*modified_headers=*/std::nullopt);
+      return;
   }
   // |this| may be have been destroyed here.
 }
@@ -939,8 +940,9 @@ void URLRequest::NotifyResponseStarted(int net_error) {
   DCHECK_LE(net_error, 0);
 
   // Change status if there was an error.
-  if (net_error != OK)
+  if (net_error != OK) {
     set_status(net_error);
+  }
 
   // |status_| should not be ERR_IO_PENDING when calling into the
   // URLRequest::Delegate().
@@ -949,16 +951,18 @@ void URLRequest::NotifyResponseStarted(int net_error) {
   net_log_.EndEventWithNetErrorCode(NetLogEventType::URL_REQUEST_START_JOB,
                                     net_error);
 
-  // In some cases (e.g. an event was canceled), we might have sent the
-  // completion event and receive a NotifyResponseStarted() later.
-  if (!has_notified_completion_ && net_error == OK) {
-    if (network_delegate())
-      network_delegate()->NotifyResponseStarted(this, net_error);
+  switch (lifecycle::response_action(net_error, has_notified_completion_)) {
+    case lifecycle::ResponseAction::AlreadyCompleted:
+      break;
+    case lifecycle::ResponseAction::NotifyNetworkDelegate:
+      if (network_delegate()) {
+        network_delegate()->NotifyResponseStarted(this, net_error);
+      }
+      break;
+    case lifecycle::ResponseAction::Complete:
+      NotifyRequestCompleted();
+      break;
   }
-
-  // Notify in case the entire URL Request has been finished.
-  if (!has_notified_completion_ && net_error != OK)
-    NotifyRequestCompleted();
 
   OnCallToDelegate(NetLogEventType::URL_REQUEST_DELEGATE_RESPONSE_STARTED);
   delegate_->OnResponseStarted(this, net_error);
@@ -1076,8 +1080,7 @@ void URLRequest::PrepareToRestart() {
 
   load_timing_internal_info_ = LoadTimingInternalInfo();
 
-  status_ = OK;
-  is_pending_ = false;
+  lifecycle::prepare_restart(status_, is_pending_);
   proxy_chain_ = ProxyChain();
 }
 
@@ -1097,19 +1100,23 @@ void URLRequest::Redirect(
         redirect_info.new_url.possibly_invalid_spec());
   }
 
-  if (network_delegate())
+  if (network_delegate()) {
     network_delegate()->NotifyBeforeRedirect(this, redirect_info.new_url);
+  }
 
-  if (!final_upload_progress_.position() && upload_data_stream_)
+  if (lifecycle::should_save_upload_progress(final_upload_progress_.position(),
+                                             upload_data_stream_ != nullptr)) {
     final_upload_progress_ = upload_data_stream_->GetUploadProgress();
+  }
   PrepareToRestart();
 
   bool clear_body = false;
   net::RedirectUtil::UpdateHttpRequest(url(), method_, redirect_info,
                                        removed_headers, modified_headers,
                                        &extra_request_headers_, &clear_body);
-  if (clear_body)
+  if (clear_body) {
     upload_data_stream_.reset();
+  }
 
   method_ = redirect_info.new_method;
   referrer_ = redirect_info.new_referrer;
@@ -1119,9 +1126,10 @@ void URLRequest::Redirect(
                          url::Origin::Create(redirect_info.new_url)),
                      redirect_info.new_url);
 
-  if ((load_flags() & LOAD_CAN_USE_SHARED_DICTIONARY) &&
-      (load_flags() &
-       LOAD_DISABLE_SHARED_DICTIONARY_AFTER_CROSS_ORIGIN_REDIRECT) &&
+  if (lifecycle::check_redirect_origin(
+          load_flags(),
+          LOAD_CAN_USE_SHARED_DICTIONARY |
+              LOAD_DISABLE_SHARED_DICTIONARY_AFTER_CROSS_ORIGIN_REDIRECT) &&
       !url::Origin::Create(url()).IsSameOriginWith(redirect_info.new_url)) {
     partial_load_flags_ &= ~LOAD_CAN_USE_SHARED_DICTIONARY;
   }
@@ -1159,7 +1167,8 @@ void URLRequest::RetryWithStorageAccess() {
            static_cast<int>(cookie_util::StorageAccessStatus::kActive));
   extra_request_headers_.SetHeader("Sec-Fetch-Storage-Access", "active");
 
-  if (!final_upload_progress_.position() && upload_data_stream_) {
+  if (lifecycle::should_save_upload_progress(final_upload_progress_.position(),
+                                             upload_data_stream_ != nullptr)) {
     final_upload_progress_ = upload_data_stream_->GetUploadProgress();
   }
   PrepareToRestart();
@@ -1187,8 +1196,9 @@ NetworkDelegate* URLRequest::network_delegate() const {
 
 int64_t URLRequest::GetExpectedContentSize() const {
   int64_t expected_content_size = -1;
-  if (job_.get())
+  if (job_.get()) {
     expected_content_size = job_->expected_content_size();
+  }
 
   return expected_content_size;
 }
@@ -1201,15 +1211,17 @@ void URLRequest::SetPriority(RequestPriority priority) {
     NOTREACHED();
   }
 
-  if (priority_ == priority)
+  if (priority_ == priority) {
     return;
+  }
 
   priority_ = priority;
   net_log_.AddEventWithStringParams(NetLogEventType::URL_REQUEST_SET_PRIORITY,
                                     "priority",
                                     RequestPriorityToString(priority_));
-  if (job_.get())
+  if (job_.get()) {
     job_->SetPriority(priority_);
+  }
 }
 
 void URLRequest::SetPriorityIncremental(bool priority_incremental) {
@@ -1251,37 +1263,34 @@ void URLRequest::NotifySSLCertificateError(int net_error,
   delegate_->OnSSLCertificateError(this, net_error, ssl_info, fatal);
 }
 
-bool URLRequest::CanSetCookie(
-    const net::CanonicalCookie& cookie,
-    CookieOptions* options,
-    CookieInclusionStatus* inclusion_status) const {
+bool URLRequest::CanSetCookie(const net::CanonicalCookie& cookie,
+                              CookieOptions* options,
+                              CookieInclusionStatus* inclusion_status) const {
   DCHECK(!(load_flags() & LOAD_DO_NOT_SAVE_COOKIES));
   bool can_set_cookies = g_default_can_use_cookies;
   if (network_delegate()) {
     can_set_cookies = network_delegate()->CanSetCookie(*this, cookie, options,
                                                        inclusion_status);
   }
-  if (!can_set_cookies)
+  if (!can_set_cookies) {
     net_log_.AddEvent(NetLogEventType::COOKIE_SET_BLOCKED_BY_NETWORK_DELEGATE);
+  }
   return can_set_cookies;
 }
 
 void URLRequest::NotifyReadCompleted(int bytes_read) {
-  if (bytes_read > 0)
-    set_status(OK);
-  // Notify in case the entire URL Request has been finished.
-  if (bytes_read <= 0)
-    NotifyRequestCompleted();
-
-  // When URLRequestJob notices there was an error in URLRequest's |status_|,
-  // it calls this method with |bytes_read| set to -1. Set it to a real error
-  // here.
-  // TODO(maksims): NotifyReadCompleted take the error code as an argument on
-  // failure, rather than -1.
-  if (bytes_read == -1) {
-    // |status_| should indicate an error.
-    DCHECK(failed());
-    bytes_read = status_;
+  switch (lifecycle::asynchronous_read_action(bytes_read)) {
+    case lifecycle::AsyncReadAction::Data:
+      set_status(OK);
+      break;
+    case lifecycle::AsyncReadAction::Complete:
+      NotifyRequestCompleted();
+      break;
+    case lifecycle::AsyncReadAction::CompleteWithRequestError:
+      NotifyRequestCompleted();
+      DCHECK(failed());
+      bytes_read = status_;
+      break;
   }
 
   delegate_->OnReadCompleted(this, bytes_read);
@@ -1318,17 +1327,15 @@ void URLRequest::OnHeadersComplete() {
 }
 
 void URLRequest::NotifyRequestCompleted() {
-  // TODO(battre): Get rid of this check, according to willchan it should
-  // not be needed.
-  if (has_notified_completion_)
+  if (!lifecycle::begin_completion(has_notified_completion_, is_pending_,
+                                   is_redirecting_)) {
     return;
-
-  is_pending_ = false;
-  is_redirecting_ = false;
+  }
   deferred_redirect_info_.reset();
   has_notified_completion_ = true;
-  if (network_delegate())
+  if (network_delegate()) {
     network_delegate()->NotifyCompleted(this, job_.get() != nullptr, status_);
+  }
 }
 
 void URLRequest::OnCallToDelegate(NetLogEventType type) {
@@ -1342,8 +1349,9 @@ void URLRequest::OnCallToDelegate(NetLogEventType type) {
 void URLRequest::OnCallToDelegateComplete(int error) {
   // This should have been cleared before resuming the request.
   DCHECK(blocked_by_.empty());
-  if (!calling_delegate_)
+  if (!calling_delegate_) {
     return;
+  }
   calling_delegate_ = false;
   net_log_.EndEventWithNetErrorCode(delegate_event_type_, error);
   delegate_event_type_ = NetLogEventType::FAILED;
@@ -1380,8 +1388,9 @@ IsolationInfo URLRequest::CreateIsolationInfoFromNetworkAnonymizationKey(
 }
 
 ConnectionAttempts URLRequest::GetConnectionAttempts() const {
-  if (job_)
+  if (job_) {
     return job_->GetConnectionAttempts();
+  }
   return {};
 }
 

@@ -16,6 +16,7 @@
 #include "net/quic/quic_context.h"
 #include "net/quic/quic_crypto_client_config_handle.h"
 #include "net/quic/quic_http_stream.h"
+#include "net/quic/quic_pool_state.rs.h"
 #include "net/quic/quic_session_pool.h"
 #include "net/spdy/multiplexed_session_creation_initiator.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_packet_writer.h"
@@ -46,6 +47,7 @@ QuicSessionPool::ProxyJob::ProxyJob(
           NetLogWithSource::Make(
               net_log.net_log(),
               NetLogSourceType::QUIC_SESSION_POOL_PROXY_JOB)),
+      job_state_(quic_pool_state::new_job(STATE_CREATE_PROXY_SESSION)),
       io_callback_(base::BindRepeating(&QuicSessionPool::ProxyJob::OnIOComplete,
                                        base::Unretained(this))),
       target_quic_version_(target_quic_version),
@@ -116,8 +118,7 @@ std::vector<IPEndPoint> QuicSessionPool::ProxyJob::GetResolvedIpEndpoints()
 
 int QuicSessionPool::ProxyJob::DoLoop(int rv) {
   do {
-    IoState state = io_state_;
-    io_state_ = STATE_NONE;
+    const auto state = static_cast<IoState>(job_state_->take_job_phase());
     switch (state) {
       case STATE_CREATE_PROXY_SESSION:
         CHECK_EQ(OK, rv);
@@ -137,9 +138,10 @@ int QuicSessionPool::ProxyJob::DoLoop(int rv) {
         rv = DoAttemptSession();
         break;
       default:
-        NOTREACHED() << "io_state_: " << io_state_;
+        NOTREACHED() << "io_state_: "
+                     << static_cast<int>(job_state_->job_phase());
     }
-  } while (io_state_ != STATE_NONE && rv != ERR_IO_PENDING);
+  } while (job_state_->continue_job(rv));
   return rv;
 }
 
@@ -158,7 +160,7 @@ void QuicSessionPool::ProxyJob::OnIOComplete(int rv) {
 }
 
 int QuicSessionPool::ProxyJob::DoCreateProxySession() {
-  io_state_ = STATE_CREATE_PROXY_SESSION_COMPLETE;
+  job_state_->set_job_phase(STATE_CREATE_PROXY_SESSION_COMPLETE);
 
   net_log().BeginEvent(NetLogEventType::QUIC_SESSION_POOL_PROXY_JOB_CONNECT);
 
@@ -208,22 +210,19 @@ int QuicSessionPool::ProxyJob::DoCreateProxySession() {
 int QuicSessionPool::ProxyJob::DoCreateProxySessionComplete(int rv) {
   net_log().EndEventWithNetErrorCode(
       NetLogEventType::QUIC_SESSION_POOL_PROXY_JOB_CREATE_PROXY_SESSION, rv);
-  if (rv != 0) {
-    proxy_session_request_.reset();
-    return rv;
+  const int result = job_state_->next_on_success(rv, STATE_CREATE_PROXY_STREAM);
+  if (result == OK) {
+    proxy_session_ = proxy_session_request_->ReleaseSessionHandle();
   }
-  io_state_ = STATE_CREATE_PROXY_STREAM;
-  proxy_session_ = proxy_session_request_->ReleaseSessionHandle();
   proxy_session_request_.reset();
-
-  return OK;
+  return result;
 }
 
 int QuicSessionPool::ProxyJob::DoCreateProxyStream() {
   // Requiring confirmation here means more confidence that the underlying
   // connection is working before building the proxy tunnel, at the cost of one
   // more round-trip.
-  io_state_ = STATE_CREATE_PROXY_STREAM_COMPLETE;
+  job_state_->set_job_phase(STATE_CREATE_PROXY_STREAM_COMPLETE);
   return proxy_session_->RequestStream(/*requires_confirmation=*/true,
                                        io_callback_, proxy_annotation_tag_);
 }
@@ -235,12 +234,9 @@ int QuicSessionPool::ProxyJob::DoCreateProxyStreamComplete(int rv) {
   proxy_stream_ = proxy_session_->ReleaseStream();
 
   DCHECK(proxy_stream_);
-  if (!proxy_stream_->IsOpen()) {
-    return ERR_CONNECTION_CLOSED;
-  }
-
-  io_state_ = STATE_ATTEMPT_SESSION;
-  return OK;
+  return job_state_->next_on_success(
+      proxy_stream_->IsOpen() ? OK : ERR_CONNECTION_CLOSED,
+      STATE_ATTEMPT_SESSION);
 }
 
 int QuicSessionPool::ProxyJob::DoAttemptSession() {

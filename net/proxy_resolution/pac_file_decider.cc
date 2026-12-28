@@ -7,13 +7,10 @@
 #include <utility>
 
 #include "base/check_op.h"
-#include "base/compiler_specific.h"
-#include "base/format_macros.h"
+#include "base/containers/span_rust.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/notreached.h"
-#include "base/strings/string_util.h"
-#include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
 #include "base/values.h"
 #include "net/base/completion_repeating_callback.h"
@@ -25,6 +22,7 @@
 #include "net/log/net_log_event_type.h"
 #include "net/log/net_log_source_type.h"
 #include "net/proxy_resolution/dhcp_pac_file_fetcher.h"
+#include "net/proxy_resolution/pac_decider.rs.h"
 #include "net/proxy_resolution/pac_file_fetcher.h"
 #include "net/url_request/url_request_context.h"
 
@@ -32,15 +30,9 @@ namespace net {
 
 namespace {
 
-bool LooksLikePacScript(const std::u16string& script) {
-  // Note: this is only an approximation! It may not always work correctly,
-  // however it is very likely that legitimate scripts have this exact string,
-  // since they must minimally define a function of this name. Conversely, a
-  // file not containing the string is not likely to be a PAC script.
-  //
-  // An exact test would have to load the script in a javascript evaluator.
-  return script.find(u"FindProxyForURL") != std::u16string::npos;
-}
+using pac_decider::Decision;
+using pac_decider::Source;
+using pac_decider::Step;
 
 // This is the hard-coded location used by the DNS portion of web proxy
 // auto-discovery.
@@ -57,6 +49,29 @@ bool LooksLikePacScript(const std::u16string& script) {
 const char kWpadUrl[] = "http://wpad/wpad.dat";
 const int kQuickCheckDelayMs = 1000;
 
+base::DictValue PacSourceNetLogParams(Source type,
+                                      const GURL& effective_pac_url) {
+  base::DictValue dict;
+  std::string source;
+  switch (type) {
+    case Source::WpadDhcp:
+      source = "WPAD DHCP";
+      break;
+    case Source::WpadDns:
+      source = "WPAD DNS: ";
+      source += effective_pac_url.possibly_invalid_spec();
+      break;
+    case Source::Custom:
+      source = "Custom PAC URL: ";
+      source += effective_pac_url.possibly_invalid_spec();
+      break;
+    case Source::None:
+      NOTREACHED();
+  }
+  dict.Set("source", source);
+  return dict;
+}
+
 }  // namespace
 
 PacFileDataWithSource::PacFileDataWithSource() = default;
@@ -66,45 +81,26 @@ PacFileDataWithSource::PacFileDataWithSource(const PacFileDataWithSource&) =
 PacFileDataWithSource& PacFileDataWithSource::operator=(
     const PacFileDataWithSource&) = default;
 
-base::DictValue PacFileDecider::PacSource::NetLogParams(
-    const GURL& effective_pac_url) const {
-  base::DictValue dict;
-  std::string source;
-  switch (type) {
-    case PacSource::WPAD_DHCP:
-      source = "WPAD DHCP";
-      break;
-    case PacSource::WPAD_DNS:
-      source = "WPAD DNS: ";
-      source += effective_pac_url.possibly_invalid_spec();
-      break;
-    case PacSource::CUSTOM:
-      source = "Custom PAC URL: ";
-      source += effective_pac_url.possibly_invalid_spec();
-      break;
-  }
-  dict.Set("source", source);
-  return dict;
-}
-
 PacFileDecider::PacFileDecider(PacFileFetcher* pac_file_fetcher,
                                DhcpPacFileFetcher* dhcp_pac_file_fetcher,
                                NetLog* net_log)
     : pac_file_fetcher_(pac_file_fetcher),
       dhcp_pac_file_fetcher_(dhcp_pac_file_fetcher),
+      pending_operation_(Step::Idle),
       net_log_(NetLogWithSource::Make(net_log,
                                       NetLogSourceType::PAC_FILE_DECIDER)) {}
 
 PacFileDecider::~PacFileDecider() {
-  if (next_state_ != STATE_NONE)
+  if (pending_operation_ != Step::Idle) {
     Cancel();
+  }
 }
 
 int PacFileDecider::Start(const ProxyConfigWithAnnotation& config,
                           const base::TimeDelta wait_delay,
                           bool fetch_pac_bytes,
                           CompletionOnceCallback callback) {
-  DCHECK_EQ(STATE_NONE, next_state_);
+  DCHECK_EQ(Step::Idle, pending_operation_);
   DCHECK(!callback.is_null());
 
   net_log_.BeginEvent(NetLogEventType::PAC_FILE_DECIDER);
@@ -113,124 +109,158 @@ int PacFileDecider::Start(const ProxyConfigWithAnnotation& config,
 
   // Save the |wait_delay| as a non-negative value.
   wait_delay_ = wait_delay;
-  if (wait_delay_.is_negative())
+  if (wait_delay_.is_negative()) {
     wait_delay_ = base::TimeDelta();
+  }
 
   pac_mandatory_ = config.value().pac_mandatory();
-  have_custom_pac_url_ = config.value().has_pac_url();
+  current_pac_source_index_ = 0;
+  auto_detect_ = config.value().auto_detect();
+  custom_pac_url_ =
+      config.value().has_pac_url() ? config.value().pac_url() : GURL();
   proxy_override_rules_ = config.value().proxy_override_rules();
 
-  pac_sources_ = BuildPacSourcesFallbackList(config.value());
-  if (pac_sources_.empty()) {
+  Decision decision = GetDecision(Step::Idle, OK);
+  if (decision.step == Step::RejectScript) {
     DidComplete();
     return ERR_PAC_SCRIPT_FAILED;
   }
 
   traffic_annotation_ =
       net::MutableNetworkTrafficAnnotationTag(config.traffic_annotation());
-  next_state_ = STATE_WAIT;
-
-  int rv = DoLoop(OK);
-  if (rv == ERR_IO_PENDING)
+  int rv = DoLoop(decision, OK);
+  if (rv == ERR_IO_PENDING) {
     callback_ = std::move(callback);
-  else
+  } else {
     DidComplete();
+  }
 
   return rv;
 }
 
 void PacFileDecider::OnShutdown() {
   // Don't do anything if idle.
-  if (next_state_ == STATE_NONE)
+  if (pending_operation_ == Step::Idle) {
     return;
+  }
 
   // Just cancel any pending work.
   Cancel();
 }
 
 const ProxyConfigWithAnnotation& PacFileDecider::effective_config() const {
-  DCHECK_EQ(STATE_NONE, next_state_);
+  DCHECK_EQ(Step::Idle, pending_operation_);
   return effective_config_;
 }
 
 const PacFileDataWithSource& PacFileDecider::script_data() const {
-  DCHECK_EQ(STATE_NONE, next_state_);
+  DCHECK_EQ(Step::Idle, pending_operation_);
   return script_data_;
 }
 
-// Initialize the fallback rules.
-// (1) WPAD (DHCP).
-// (2) WPAD (DNS).
-// (3) Custom PAC URL.
-PacFileDecider::PacSourceList PacFileDecider::BuildPacSourcesFallbackList(
-    const ProxyConfig& config) const {
-  PacSourceList pac_sources;
-  if (config.auto_detect()) {
-    pac_sources.push_back(PacSource(PacSource::WPAD_DHCP, GURL(kWpadUrl)));
-    pac_sources.push_back(PacSource(PacSource::WPAD_DNS, GURL(kWpadUrl)));
-  }
-  if (config.has_pac_url())
-    pac_sources.push_back(PacSource(PacSource::CUSTOM, config.pac_url()));
-  return pac_sources;
-}
-
 void PacFileDecider::OnIOCompletion(int result) {
-  DCHECK_NE(STATE_NONE, next_state_);
-  int rv = DoLoop(result);
+  DCHECK_NE(Step::Idle, pending_operation_);
+  Decision decision = CompleteOperation(result);
+  int rv = DoLoop(decision, result);
   if (rv != ERR_IO_PENDING) {
     DidComplete();
     std::move(callback_).Run(rv);
   }
 }
 
-int PacFileDecider::DoLoop(int result) {
-  DCHECK_NE(next_state_, STATE_NONE);
-  int rv = result;
-  do {
-    State state = next_state_;
-    next_state_ = STATE_NONE;
-    switch (state) {
-      case STATE_WAIT:
-        DCHECK_EQ(OK, rv);
-        rv = DoWait();
+int PacFileDecider::DoLoop(Decision decision, int result) {
+  for (;;) {
+    switch (decision.step) {
+      case Step::Wait:
+        result = DoWait();
         break;
-      case STATE_WAIT_COMPLETE:
-        rv = DoWaitComplete(rv);
+      case Step::QuickCheck:
+        result = DoQuickCheck();
         break;
-      case STATE_QUICK_CHECK:
-        DCHECK_EQ(OK, rv);
-        rv = DoQuickCheck();
+      case Step::Fetch:
+        result = DoFetchPacScript(decision.source);
         break;
-      case STATE_QUICK_CHECK_COMPLETE:
-        rv = DoQuickCheckComplete(rv);
-        break;
-      case STATE_FETCH_PAC_SCRIPT:
-        DCHECK_EQ(OK, rv);
-        rv = DoFetchPacScript();
-        break;
-      case STATE_FETCH_PAC_SCRIPT_COMPLETE:
-        rv = DoFetchPacScriptComplete(rv);
-        break;
-      case STATE_VERIFY_PAC_SCRIPT:
-        DCHECK_EQ(OK, rv);
-        rv = DoVerifyPacScript();
-        break;
-      case STATE_VERIFY_PAC_SCRIPT_COMPLETE:
-        rv = DoVerifyPacScriptComplete(rv);
-        break;
-      default:
-        NOTREACHED() << "bad state";
+      case Step::Fallback:
+        ++current_pac_source_index_;
+        net_log_.AddEvent(
+            NetLogEventType::PAC_FILE_DECIDER_FALLING_BACK_TO_NEXT_PAC_SOURCE);
+        decision = GetDecision(Step::Fallback, OK);
+        continue;
+      case Step::UseFetched:
+      case Step::UseCustomUrl:
+      case Step::UseAutoDetect:
+        AcceptScript(decision);
+        return OK;
+      case Step::ReturnError:
+        return result;
+      case Step::RejectScript:
+        return ERR_PAC_SCRIPT_FAILED;
+      case Step::Idle:
+        NOTREACHED();
     }
-  } while (rv != ERR_IO_PENDING && next_state_ != STATE_NONE);
-  return rv;
+
+    if (result == ERR_IO_PENDING) {
+      return result;
+    }
+    decision = CompleteOperation(result);
+  }
+}
+
+Decision PacFileDecider::GetDecision(Step completed, int result) const {
+  rust::Slice<const uint8_t> script;
+  if (completed == Step::Fetch && result == OK) {
+    script = base::SpanToRustSlice(base::as_byte_span(pac_script_));
+  }
+
+  return pac_decider::decide(completed, current_pac_source_index_,
+                             pac_decider::DecisionInput{
+                                 .auto_detect = auto_detect_,
+                                 .has_custom_url = custom_pac_url_.is_valid(),
+                                 .fetch_bytes = fetch_pac_bytes_,
+                                 .quick_check_enabled = quick_check_enabled_,
+                                 .succeeded = result == OK,
+                             },
+                             script);
+}
+
+Decision PacFileDecider::CompleteOperation(int result) {
+  Step completed = std::exchange(pending_operation_, Step::Idle);
+  switch (completed) {
+    case Step::Wait:
+      DCHECK_EQ(OK, result);
+      if (wait_delay_.ToInternalValue() != 0) {
+        net_log_.EndEventWithNetErrorCode(
+            NetLogEventType::PAC_FILE_DECIDER_WAIT, result);
+      }
+      break;
+    case Step::QuickCheck:
+      DCHECK(quick_check_enabled_);
+      // A quick check without a resolver completes without starting a timer.
+      if (resolve_request_) {
+        resolve_request_.reset();
+        quick_check_timer_.Stop();
+      }
+      DCHECK_LE(result, OK);
+      break;
+    case Step::Fetch:
+      DCHECK(fetch_pac_bytes_);
+      net_log_.EndEventWithNetErrorCode(
+          NetLogEventType::PAC_FILE_DECIDER_FETCH_PAC_SCRIPT, result);
+      DCHECK_LE(result, OK);
+      break;
+    default:
+      NOTREACHED();
+  }
+  return GetDecision(completed, result);
 }
 
 int PacFileDecider::DoWait() {
-  next_state_ = STATE_WAIT_COMPLETE;
+  pending_operation_ = Step::Wait;
 
   // If no waiting is required, continue on to the next state.
-  if (wait_delay_.ToInternalValue() == 0)
+  if (wait_delay_.ToInternalValue() == 0) {
     return OK;
+  }
 
   // Otherwise wait the specified amount of time.
   wait_timer_.Start(FROM_HERE, wait_delay_, this,
@@ -239,29 +269,16 @@ int PacFileDecider::DoWait() {
   return ERR_IO_PENDING;
 }
 
-int PacFileDecider::DoWaitComplete(int result) {
-  DCHECK_EQ(OK, result);
-  if (wait_delay_.ToInternalValue() != 0) {
-    net_log_.EndEventWithNetErrorCode(NetLogEventType::PAC_FILE_DECIDER_WAIT,
-                                      result);
-  }
-  if (quick_check_enabled_ && current_pac_source().type == PacSource::WPAD_DNS)
-    next_state_ = STATE_QUICK_CHECK;
-  else
-    next_state_ = GetStartState();
-  return OK;
-}
-
 int PacFileDecider::DoQuickCheck() {
   DCHECK(quick_check_enabled_);
   if (!pac_file_fetcher_ || !pac_file_fetcher_->GetRequestContext() ||
       !pac_file_fetcher_->GetRequestContext()->host_resolver()) {
     // If we have no resolver, skip QuickCheck altogether.
-    next_state_ = GetStartState();
+    pending_operation_ = Step::QuickCheck;
     return OK;
   }
 
-  std::string host = current_pac_source().url.GetHost();
+  std::string host = GURL(kWpadUrl).GetHost();
 
   HostResolver::ResolveHostParameters parameters;
   // We use HIGHEST here because proxy decision blocks doing any other requests.
@@ -292,38 +309,24 @@ int PacFileDecider::DoQuickCheck() {
   CompletionRepeatingCallback callback = base::BindRepeating(
       &PacFileDecider::OnIOCompletion, base::Unretained(this));
 
-  next_state_ = STATE_QUICK_CHECK_COMPLETE;
+  pending_operation_ = Step::QuickCheck;
   quick_check_timer_.Start(FROM_HERE, base::Milliseconds(kQuickCheckDelayMs),
                            base::BindOnce(callback, ERR_NAME_NOT_RESOLVED));
 
   return resolve_request_->Start(callback);
 }
 
-int PacFileDecider::DoQuickCheckComplete(int result) {
-  DCHECK(quick_check_enabled_);
-  resolve_request_.reset();
-  quick_check_timer_.Stop();
-  if (result != OK)
-    return TryToFallbackPacSource(result);
-  next_state_ = GetStartState();
-  return result;
-}
-
-int PacFileDecider::DoFetchPacScript() {
+int PacFileDecider::DoFetchPacScript(Source source) {
   DCHECK(fetch_pac_bytes_);
 
-  next_state_ = STATE_FETCH_PAC_SCRIPT_COMPLETE;
-
-  const PacSource& pac_source = current_pac_source();
-
-  GURL effective_pac_url;
-  DetermineURL(pac_source, &effective_pac_url);
+  pending_operation_ = Step::Fetch;
+  GURL effective_pac_url = PacUrl(source);
 
   net_log_.BeginEvent(NetLogEventType::PAC_FILE_DECIDER_FETCH_PAC_SCRIPT, [&] {
-    return pac_source.NetLogParams(effective_pac_url);
+    return PacSourceNetLogParams(source, effective_pac_url);
   });
 
-  if (pac_source.type == PacSource::WPAD_DHCP) {
+  if (source == Source::WpadDhcp) {
     if (!dhcp_pac_file_fetcher_) {
       net_log_.AddEvent(NetLogEventType::PAC_FILE_DECIDER_HAS_NO_FETCHER);
       return ERR_UNEXPECTED;
@@ -346,128 +349,52 @@ int PacFileDecider::DoFetchPacScript() {
       NetworkTrafficAnnotationTag(traffic_annotation_));
 }
 
-int PacFileDecider::DoFetchPacScriptComplete(int result) {
-  DCHECK(fetch_pac_bytes_);
+void PacFileDecider::AcceptScript(const Decision& decision) {
+  script_data_.from_auto_detect = decision.source != Source::Custom;
 
-  net_log_.EndEventWithNetErrorCode(
-      NetLogEventType::PAC_FILE_DECIDER_FETCH_PAC_SCRIPT, result);
-  if (result != OK)
-    return TryToFallbackPacSource(result);
-
-  next_state_ = STATE_VERIFY_PAC_SCRIPT;
-  return result;
-}
-
-int PacFileDecider::DoVerifyPacScript() {
-  next_state_ = STATE_VERIFY_PAC_SCRIPT_COMPLETE;
-
-  // This is just a heuristic. Ideally we would try to parse the script.
-  if (fetch_pac_bytes_ && !LooksLikePacScript(pac_script_))
-    return ERR_PAC_SCRIPT_FAILED;
-
-  return OK;
-}
-
-int PacFileDecider::DoVerifyPacScriptComplete(int result) {
-  if (result != OK)
-    return TryToFallbackPacSource(result);
-
-  const PacSource& pac_source = current_pac_source();
-
-  // Extract the current script data.
-  script_data_.from_auto_detect = pac_source.type != PacSource::CUSTOM;
-  if (fetch_pac_bytes_) {
-    script_data_.data = PacFileData::FromUTF16(pac_script_);
-  } else {
-    script_data_.data = pac_source.type == PacSource::CUSTOM
-                            ? PacFileData::FromURL(pac_source.url)
-                            : PacFileData::ForAutoDetect();
-  }
-
-  // Let the caller know which automatic setting we ended up initializing the
-  // resolver for (there may have been multiple fallbacks to choose from.)
   ProxyConfig config;
-  if (current_pac_source().type == PacSource::CUSTOM) {
-    config = ProxyConfig::CreateFromCustomPacURL(current_pac_source().url);
-    config.set_pac_mandatory(pac_mandatory_);
-  } else {
-    if (fetch_pac_bytes_) {
-      GURL auto_detected_url;
-
-      switch (current_pac_source().type) {
-        case PacSource::WPAD_DHCP:
-          auto_detected_url = dhcp_pac_file_fetcher_->GetPacURL();
-          break;
-
-        case PacSource::WPAD_DNS:
-          auto_detected_url = GURL(kWpadUrl);
-          break;
-
-        default:
-          NOTREACHED();
-      }
-
-      config = ProxyConfig::CreateFromCustomPacURL(auto_detected_url);
-    } else {
-      // The resolver does its own resolution so we cannot know the
-      // URL. Just do the best we can and state that the configuration
-      // is to auto-detect proxy settings.
-      config = ProxyConfig::CreateAutoDetect();
+  switch (decision.step) {
+    case Step::UseFetched: {
+      script_data_.data = PacFileData::FromUTF16(pac_script_);
+      GURL pac_url = decision.source == Source::WpadDhcp
+                         ? dhcp_pac_file_fetcher_->GetPacURL()
+                         : PacUrl(decision.source);
+      config = ProxyConfig::CreateFromCustomPacURL(pac_url);
+      break;
     }
+    case Step::UseCustomUrl:
+      script_data_.data = PacFileData::FromURL(custom_pac_url_);
+      config = ProxyConfig::CreateFromCustomPacURL(custom_pac_url_);
+      break;
+    case Step::UseAutoDetect:
+      script_data_.data = PacFileData::ForAutoDetect();
+      config = ProxyConfig::CreateAutoDetect();
+      break;
+    default:
+      NOTREACHED();
   }
 
+  if (!script_data_.from_auto_detect) {
+    config.set_pac_mandatory(pac_mandatory_);
+  }
   config.set_proxy_override_rules(proxy_override_rules_);
 
   effective_config_ = ProxyConfigWithAnnotation(
       config, net::NetworkTrafficAnnotationTag(traffic_annotation_));
-
-  return OK;
 }
 
-int PacFileDecider::TryToFallbackPacSource(int error) {
-  DCHECK_LT(error, 0);
-
-  if (current_pac_source_index_ + 1 >= pac_sources_.size()) {
-    // Nothing left to fall back to.
-    return error;
-  }
-
-  // Advance to next URL in our list.
-  ++current_pac_source_index_;
-
-  net_log_.AddEvent(
-      NetLogEventType::PAC_FILE_DECIDER_FALLING_BACK_TO_NEXT_PAC_SOURCE);
-  if (quick_check_enabled_ && current_pac_source().type == PacSource::WPAD_DNS)
-    next_state_ = STATE_QUICK_CHECK;
-  else
-    next_state_ = GetStartState();
-
-  return OK;
-}
-
-PacFileDecider::State PacFileDecider::GetStartState() const {
-  return fetch_pac_bytes_ ? STATE_FETCH_PAC_SCRIPT : STATE_VERIFY_PAC_SCRIPT;
-}
-
-void PacFileDecider::DetermineURL(const PacSource& pac_source,
-                                  GURL* effective_pac_url) {
-  DCHECK(effective_pac_url);
-
-  switch (pac_source.type) {
-    case PacSource::WPAD_DHCP:
-      break;
-    case PacSource::WPAD_DNS:
-      *effective_pac_url = GURL(kWpadUrl);
-      break;
-    case PacSource::CUSTOM:
-      *effective_pac_url = pac_source.url;
+GURL PacFileDecider::PacUrl(Source source) const {
+  switch (source) {
+    case Source::WpadDhcp:
+      return GURL();
+    case Source::WpadDns:
+      return GURL(kWpadUrl);
+    case Source::Custom:
+      return custom_pac_url_;
+    case Source::None:
       break;
   }
-}
-
-const PacFileDecider::PacSource& PacFileDecider::current_pac_source() const {
-  DCHECK_LT(current_pac_source_index_, pac_sources_.size());
-  return pac_sources_[current_pac_source_index_];
+  NOTREACHED();
 }
 
 void PacFileDecider::OnWaitTimerFired() {
@@ -479,29 +406,34 @@ void PacFileDecider::DidComplete() {
 }
 
 void PacFileDecider::Cancel() {
-  DCHECK_NE(STATE_NONE, next_state_);
+  DCHECK_NE(Step::Idle, pending_operation_);
 
   net_log_.AddEvent(NetLogEventType::CANCELLED);
 
-  switch (next_state_) {
-    case STATE_QUICK_CHECK_COMPLETE:
+  switch (pending_operation_) {
+    case Step::QuickCheck:
+      quick_check_timer_.Stop();
       resolve_request_.reset();
       break;
-    case STATE_WAIT_COMPLETE:
+    case Step::Wait:
       wait_timer_.Stop();
       break;
-    case STATE_FETCH_PAC_SCRIPT_COMPLETE:
-      pac_file_fetcher_->Cancel();
+    case Step::Fetch:
+      // A DHCP fetch can run without a URL fetcher.
+      if (pac_file_fetcher_) {
+        pac_file_fetcher_->Cancel();
+      }
       break;
     default:
       break;
   }
 
-  next_state_ = STATE_NONE;
+  pending_operation_ = Step::Idle;
 
   // This is safe to call in any state.
-  if (dhcp_pac_file_fetcher_)
+  if (dhcp_pac_file_fetcher_) {
     dhcp_pac_file_fetcher_->Cancel();
+  }
 
   DCHECK(!resolve_request_);
 

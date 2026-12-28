@@ -12,20 +12,22 @@
 #include <vector>
 
 #include "base/command_line.h"
+#include "base/containers/span.h"
+#include "base/containers/span_rust.h"
 #include "base/logging.h"
 #include "base/no_destructor.h"
-#include "base/numerics/checked_math.h"
 #include "base/sequence_checker.h"
 #include "base/strings/pattern.h"
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
+#include "base/strings/string_view_util.h"
 #include "base/strings/stringprintf.h"
 #include "build/build_config.h"
 #include "net/base/ip_address.h"
+#include "net/base/origin_pattern.rs.h"
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "net/base/switches.h"
 #include "net/base/url_util.h"
-#include "third_party/abseil-cpp/absl/container/inlined_vector.h"
 #include "url/gurl.h"
 #include "url/origin.h"
 #include "url/scheme_host_port.h"
@@ -39,45 +41,16 @@ namespace net {
 
 namespace {
 
-// Best effort test if the hostname with wildcards can match a raw IPv4 address
-// taken from a GURL (e.g., "1.2.3.4").  This excludes things like
-// "0x1.0x2.0x3.0x4", since GURL will map that to 1.2.3.4. Can potentially
-// incorrectly return true cases with extra 0's (e.g., "*.2.3.00").
-bool PatternCanMatchIpV4Host(std::string_view hostname_pattern) {
-  // This method doesn't expect to receive empty strings, since
-  // IsValidWildcardPattern() ensures there is at least one '*'.
-  DCHECK(!hostname_pattern.empty());
-
-  std::vector<std::string_view> components = base::SplitStringPiece(
-      hostname_pattern, ".", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
-  // If there are more than 4, it can't match an IPv4 IP.
-  if (components.size() > 4) {
+bool PatternCanMatchIpV4Host(std::string_view pattern) {
+  const auto candidate = origin_pattern::ipv4_candidate(
+      base::SpanToRustSlice(base::as_byte_span(pattern)));
+  if (candidate.empty()) {
     return false;
   }
-
-  // Create a copy of the original string, with components exactly matching "*"
-  // replaced with 0. Leave components with *'s and non-*'s alone. They'll be
-  // rejected when trying to parse the resulting string as an IPv4 IP.
-  absl::InlinedVector<std::string_view, 4> string_pieces;
-  for (const std::string_view component : components) {
-    if (component == "*") {
-      string_pieces.push_back("0");
-    } else {
-      string_pieces.push_back(component);
-    }
-  }
-
-  // If there are fewer than 4 components, add components until there are, as a
-  // wildcard can match multiple components.
-  for (size_t i = components.size(); i < 4; ++i) {
-    string_pieces.push_back("0");
-  }
-
-  std::string wildcards_replaced = base::JoinString(string_pieces, ".");
-
-  IPAddress ip_address;
-  return ip_address.AssignFromIPLiteral(wildcards_replaced) &&
-         ip_address.IsIPv4();
+  IPAddress address;
+  return address.AssignFromIPLiteral(base::as_string_view(
+             base::span(candidate.data(), candidate.size()))) &&
+         address.IsIPv4();
 }
 
 // Given a hostname pattern with a wildcard such as "*.foo.com", returns
@@ -114,37 +87,9 @@ bool IsValidWildcardPattern(std::string_view hostname_pattern) {
           // std::nullopt should only be returned for empty inputs, which should
           // be filtered out by the IsValid() check above.
           .value();
-  // If there is no registrar portion, the pattern is considered invalid.
-  if (registry.empty()) {
-    return false;
-  }
-  // If the registrar portion contains a wildcard, the pattern is considered
-  // invalid.
-  if (registry.contains('*')) {
-    return false;
-  }
-  // If there is no component before the registrar portion, or if the component
-  // immediately preceding the registrar portion contains a wildcard, the
-  // pattern is not considered valid.
-  std::string_view host_before_registrar =
-      hostname_pattern.substr(0, hostname_pattern.size() - registry.size());
-  std::vector<std::string_view> components =
-      base::SplitStringPiece(host_before_registrar, ".", base::KEEP_WHITESPACE,
-                             base::SPLIT_WANT_NONEMPTY);
-  if (components.size() == 0) {
-    return false;
-  }
-  if (components.back().find("*") != std::string::npos) {
-    return false;
-  }
-  // If a wildcard is a part of a component or there is adjacent wildcards, the
-  // pattern is not considered valid.
-  for (const std::string_view component : components) {
-    if (component.find('*') != std::string::npos && component != "*") {
-      return false;
-    }
-  }
-  return true;
+  return origin_pattern::valid_wildcard_labels(
+      base::SpanToRustSlice(base::as_byte_span(hostname_pattern)),
+      base::SpanToRustSlice(base::as_byte_span(registry)));
 }
 
 // Canonicalizes each component of |hostname_pattern|, making no changes to

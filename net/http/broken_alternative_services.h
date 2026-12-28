@@ -6,6 +6,7 @@
 #define NET_HTTP_BROKEN_ALTERNATIVE_SERVICES_H_
 
 #include <list>
+#include <memory>
 #include <set>
 
 #include "base/containers/lru_cache.h"
@@ -199,6 +200,8 @@ class NET_EXPORT_PRIVATE BrokenAlternativeServices {
       base::TimeTicks expiration,
       BrokenAlternativeServiceList::iterator* it);
 
+  void EraseBrokenListEntry(BrokenMap::iterator map_it);
+
   void ExpireBrokenAlternateProtocolMappings();
   void ScheduleBrokenAlternateProtocolMappingsExpiration();
 
@@ -210,6 +213,11 @@ class NET_EXPORT_PRIVATE BrokenAlternativeServices {
   // A map from broken alt-svcs to their iterator pointing to that alt-svc's
   // position in |broken_alternative_service_list_|.
   BrokenMap broken_alternative_service_map_;
+
+  // Indexes expiration order without moving native service objects.
+  struct ExpirationIndex;
+  std::unique_ptr<ExpirationIndex> expiration_index_;
+
   // A set of broken alternative services on the current default
   // network. This will be cleared every time the default network changes.
   std::set<BrokenAlternativeService>

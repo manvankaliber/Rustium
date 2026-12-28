@@ -14,6 +14,7 @@
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "net/reporting/reporting_cache.h"
+#include "net/reporting/reporting_cache_impl.rs.h"
 #include "net/reporting/reporting_cache_observer.h"
 #include "net/reporting/reporting_context.h"
 #include "net/reporting/reporting_policy.h"
@@ -55,38 +56,57 @@ class ReportingGarbageCollectorImpl : public ReportingGarbageCollector,
     base::TimeTicks now = context_->tick_clock().NowTicks();
     const ReportingPolicy& policy = context_->policy();
 
-    base::flat_set<base::UnguessableToken> sources_to_remove =
+    const base::flat_set<base::UnguessableToken> expired_sources =
         context_->cache()->GetExpiredSources();
 
     std::vector<raw_ptr<const ReportingReport, VectorExperimental>> all_reports;
     context_->cache()->GetReports(&all_reports);
 
-    std::vector<raw_ptr<const ReportingReport, VectorExperimental>>
-        failed_reports;
-    std::vector<raw_ptr<const ReportingReport, VectorExperimental>>
-        expired_reports;
+    std::vector<reporting_cache_impl::GarbageReport> reports;
+    reports.reserve(all_reports.size());
     for (const ReportingReport* report : all_reports) {
-      if (report->attempts >= policy.max_report_attempts)
-        failed_reports.push_back(report);
-      else if (now - report->queued >= policy.max_report_age)
-        expired_reports.push_back(report);
-      else
-        sources_to_remove.erase(report->reporting_source);
+      size_t source = expired_sources.size();
+      if (report->reporting_source) {
+        auto it = expired_sources.find(*report->reporting_source);
+        if (it != expired_sources.end()) {
+          source = it - expired_sources.begin();
+        }
+      }
+      reports.push_back(
+          {report->attempts, (now - report->queued).InMicroseconds(), source});
     }
+
+    const auto plan = reporting_cache_impl::plan_garbage_collection(
+        rust::Slice<const reporting_cache_impl::GarbageReport>(reports.data(),
+                                                               reports.size()),
+        expired_sources.size(), policy.max_report_attempts,
+        policy.max_report_age.InMicroseconds());
+    auto reports_at = [&all_reports](const rust::Vec<size_t>& indices) {
+      std::vector<raw_ptr<const ReportingReport, VectorExperimental>> selected;
+      selected.reserve(indices.size());
+      for (size_t index : indices) {
+        selected.push_back(all_reports[index]);
+      }
+      return selected;
+    };
+    const auto failed_reports = reports_at(plan.failed);
+    const auto expired_reports = reports_at(plan.expired);
 
     // Don't restart the timer on the garbage collector's own updates.
     context_->RemoveCacheObserver(this);
     context_->cache()->RemoveReports(failed_reports);
     context_->cache()->RemoveReports(expired_reports);
-    for (const base::UnguessableToken& reporting_source : sources_to_remove) {
-      context_->cache()->RemoveSourceAndEndpoints(reporting_source);
+    for (size_t source : plan.sources) {
+      context_->cache()->RemoveSourceAndEndpoints(
+          *(expired_sources.begin() + source));
     }
     context_->AddCacheObserver(this);
   }
 
   void EnsureTimerIsRunning() {
-    if (timer_->IsRunning())
+    if (timer_->IsRunning()) {
       return;
+    }
 
     timer_->Start(FROM_HERE, context_->policy().garbage_collection_interval,
                   base::BindOnce(&ReportingGarbageCollectorImpl::CollectGarbage,

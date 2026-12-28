@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "base/functional/bind.h"
+#include "base/test/bind.h"
 #include "base/time/time.h"
 #include "net/dns/dns_response.h"
 #include "net/dns/dns_test_util.h"
@@ -412,6 +413,32 @@ TEST_F(MDnsCacheTest, ClearOnOverfilledCleanup) {
   cache_.FindDnsRecords(dns_protocol::kTypeAAAA, "ghs.l.google.com", &results,
                         default_time_);
   EXPECT_TRUE(results.empty());
+}
+
+TEST_F(MDnsCacheTest, CleanupCallbackCanReplaceTheCurrentRecord) {
+  DnsRecordParser parser(kTestResponsesDifferentAnswers, 0, /*num_records=*/2);
+  auto original = RecordParsed::CreateFrom(&parser, default_time_);
+  auto replacement =
+      RecordParsed::CreateFrom(&parser, default_time_ + base::Seconds(60));
+  ASSERT_TRUE(original);
+  ASSERT_TRUE(replacement);
+  const auto key = MDnsCache::Key::CreateFor(original.get());
+  const auto* original_ptr = original.get();
+  const auto* replacement_ptr = replacement.get();
+  ASSERT_EQ(cache_.UpdateDnsRecord(std::move(original)),
+            MDnsCache::RecordAdded);
+
+  cache_.CleanupRecords(
+      default_time_ + base::Seconds(53),
+      base::BindLambdaForTesting([&](const RecordParsed* expired) {
+        EXPECT_EQ(expired, original_ptr);
+        EXPECT_EQ(cache_.LookupKey(key), original_ptr);
+        EXPECT_EQ(cache_.UpdateDnsRecord(std::move(replacement)),
+                  MDnsCache::RecordChanged);
+      }));
+
+  EXPECT_EQ(cache_.LookupKey(key), replacement_ptr);
+  EXPECT_EQ(cache_.next_expiration(), default_time_ + base::Seconds(113));
 }
 
 TEST_F(MDnsCacheTest, CaseInsensitive) {

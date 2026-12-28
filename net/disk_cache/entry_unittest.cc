@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <algorithm>
+#include <string_view>
 #include <utility>
 
 #include "base/feature_list.h"
@@ -14,6 +16,7 @@
 #include "base/run_loop.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
+#include "base/strings/string_view_util.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
@@ -213,6 +216,43 @@ void DiskCacheEntryTest::InternalSyncIO() {
 TEST_F(DiskCacheEntryTest, InternalSyncIO) {
   InitCache();
   InternalSyncIO();
+}
+
+TEST_F(DiskCacheEntryTest, MemoryGrowthFailureKeepsInPlaceOverwrite) {
+  SetBackendToTest(BackendToTest::kMemory);
+  SetMaxSize(4096);
+  InitCache();
+
+  disk_cache::Entry* entry = nullptr;
+  ASSERT_THAT(CreateEntry("a", &entry), IsOk());
+  disk_cache::ScopedEntryPtr a(entry);
+  ASSERT_THAT(CreateEntry("b", &entry), IsOk());
+  disk_cache::ScopedEntryPtr b(entry);
+  ASSERT_THAT(CreateEntry("c", &entry), IsOk());
+  disk_cache::ScopedEntryPtr c(entry);
+
+  auto contents = base::MakeRefCounted<net::IOBufferWithSize>(512);
+  std::ranges::fill(contents->span(), 0);
+  contents->span().copy_prefix_from(
+      base::as_byte_span(std::string_view("abcd")));
+  ASSERT_EQ(4, WriteData(a.get(), 0, 0, contents.get(), 4, false));
+  // Eight further streams fill the storage budget, including the three keys.
+  for (int stream = 1; stream < 3; ++stream) {
+    ASSERT_EQ(512, WriteData(a.get(), stream, 0, contents.get(), 512, false));
+  }
+  for (int stream = 0; stream < 3; ++stream) {
+    ASSERT_EQ(512, WriteData(b.get(), stream, 0, contents.get(), 512, false));
+    const int size = stream == 2 ? 505 : 512;
+    ASSERT_EQ(size, WriteData(c.get(), stream, 0, contents.get(), size, false));
+  }
+
+  contents->span().copy_prefix_from(
+      base::as_byte_span(std::string_view("WXYZ")));
+  EXPECT_EQ(net::ERR_INSUFFICIENT_RESOURCES,
+            WriteData(a.get(), 0, 2, contents.get(), 4, false));
+  EXPECT_EQ(4, a->GetDataSize(0));
+  ASSERT_EQ(4, ReadData(a.get(), 0, 0, contents.get(), 4));
+  EXPECT_EQ("abWX", base::as_string_view(contents->first(4)));
 }
 
 TEST_F(DiskCacheEntryTest, MemoryOnlyInternalSyncIO) {
@@ -2547,6 +2587,30 @@ TEST_F(DiskCacheEntryTest, SparseClipEnd2) {
   entry->Close();
 }
 
+TEST_F(DiskCacheEntryTest, BlockfileSparseHoleAfterCrossChildWrite) {
+  InitCache();
+  disk_cache::Entry* entry = nullptr;
+  ASSERT_THAT(CreateEntry("cross-child", &entry), IsOk());
+  disk_cache::ScopedEntryPtr closer(entry);
+  constexpr int64_t kChild = 1024 * 1024;
+  constexpr int kBytes = 1024 + 64;
+  auto source = CacheTestCreateAndFillBuffer(kBytes, false);
+  ASSERT_EQ(kBytes,
+            WriteSparseData(entry, kChild - 1024, source.get(), kBytes));
+  ASSERT_EQ(20, WriteSparseData(entry, kChild + 128, source.get(), 20));
+
+  TestRangeResultCompletionCallback callback;
+  const auto available = callback.GetResult(
+      entry->GetAvailableRange(kChild, 256, callback.callback()));
+  EXPECT_EQ(net::OK, available.net_error);
+  EXPECT_EQ(kChild, available.start);
+  EXPECT_EQ(64, available.available_len);
+
+  auto result = base::MakeRefCounted<net::IOBufferWithSize>(256);
+  ASSERT_EQ(64, ReadSparseData(entry, kChild, result.get(), 256));
+  EXPECT_EQ(source->span().subspan(1024), result->first(64));
+}
+
 // Tests that corrupt sparse children are removed automatically.
 TEST_F(DiskCacheEntryTest, CleanupSparseEntry) {
   InitCache();
@@ -3270,6 +3334,32 @@ TEST_F(DiskCacheEntryTest,
   helper.WaitUntilCacheIoFinished(expected_callback_runs);
   ASSERT_EQ(read_buffer->size(), write_buffer->size());
   EXPECT_EQ(read_buffer->span(), write_buffer->span());
+}
+
+TEST_F(DiskCacheEntryTest, SimpleQueuedReadAndLastClosePreserveWriteOrder) {
+  SetCacheType(net::APP_CACHE);
+  SetBackendToTest(BackendToTest::kSimple);
+  InitCache();
+  disk_cache::Entry* entry = nullptr;
+  ASSERT_THAT(CreateEntry("queued", &entry), IsOk());
+  disk_cache::ScopedEntryPtr closer(entry);
+  auto source = CacheTestCreateAndFillBuffer(16, false);
+  auto received = base::MakeRefCounted<net::IOBufferWithSize>(16);
+  net::TestCompletionCallback write;
+  net::TestCompletionCallback read;
+  ASSERT_EQ(net::ERR_IO_PENDING,
+            entry->WriteData(1, 0, source.get(), 16, write.callback(), false));
+  ASSERT_EQ(net::ERR_IO_PENDING,
+            entry->ReadData(1, 0, received.get(), 16, read.callback()));
+  closer.reset();
+  EXPECT_EQ(16, write.WaitForResult());
+  ASSERT_EQ(16, read.WaitForResult());
+  EXPECT_EQ(source->span(), received->span());
+
+  ASSERT_THAT(OpenEntry("queued", &entry), IsOk());
+  closer.reset(entry);
+  ASSERT_EQ(16, ReadData(entry, 1, 0, received.get(), 16));
+  EXPECT_EQ(source->span(), received->span());
 }
 
 TEST_F(DiskCacheEntryTest, SimpleCacheOptimistic) {

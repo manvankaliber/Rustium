@@ -230,6 +230,7 @@ class NET_EXPORT TCPSocketWin : public base::win::ObjectWatcher::Delegate {
   int AcceptInternal(std::unique_ptr<TCPSocketWin>* socket,
                      IPEndPoint* address);
 
+  bool CheckConnected(bool idle) const;
   int DoConnect();
   void DoConnectComplete(int result);
 

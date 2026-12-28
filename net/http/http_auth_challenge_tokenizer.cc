@@ -13,7 +13,8 @@ HttpAuthChallengeTokenizer::HttpAuthChallengeTokenizer(
   Init(challenge);
 }
 HttpAuthChallengeTokenizer::~HttpAuthChallengeTokenizer() = default;
-// The shared name/value iterator remains a C++ metadata/iteration seam.
+// The iterator exposes offsets into the original challenge. The HTTP field
+// parser handles delimiters, escaping and quote recovery in Rust.
 HttpUtil::NameValuePairsIterator HttpAuthChallengeTokenizer::param_pairs()
     const {
   return HttpUtil::NameValuePairsIterator(params_, /*delimiter=*/',');

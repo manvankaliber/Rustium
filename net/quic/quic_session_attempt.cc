@@ -22,6 +22,7 @@
 #include "net/log/net_log_with_source.h"
 #include "net/quic/address_utils.h"
 #include "net/quic/quic_http_stream.h"
+#include "net/quic/quic_pool_state.rs.h"
 #include "net/quic/quic_session_pool.h"
 #include "net/spdy/multiplexed_session_creation_initiator.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_versions.h"
@@ -74,7 +75,8 @@ QuicSessionAttempt::QuicSessionAttempt(
     QuicConnectionReuseDetails quic_connection_reuse_details,
     std::optional<ConnectionManagementConfig> connection_management_config,
     bool is_stale)
-    : delegate_(delegate),
+    : attempt_state_(quic_pool_state::new_attempt()),
+      delegate_(delegate),
       start_time_(base::TimeTicks::Now()),
       ip_endpoint_(std::move(ip_endpoint)),
       metadata_(std::move(metadata)),
@@ -110,7 +112,8 @@ QuicSessionAttempt::QuicSessionAttempt(
     QuicConnectionReuseDetails quic_connection_reuse_details,
     std::optional<ConnectionManagementConfig> connection_management_config,
     bool is_stale)
-    : delegate_(delegate),
+    : attempt_state_(quic_pool_state::new_attempt()),
+      delegate_(delegate),
       ip_endpoint_(std::move(proxy_peer_endpoint)),
       quic_version_(std::move(quic_version)),
       cert_verify_flags_(cert_verify_flags),
@@ -132,9 +135,10 @@ QuicSessionAttempt::QuicSessionAttempt(
 QuicSessionAttempt::~QuicSessionAttempt() = default;
 
 int QuicSessionAttempt::Start(CompletionOnceCallback callback) {
-  CHECK_EQ(next_state_, State::kNone);
+  CHECK_EQ(next_state(), State::kNone);
 
-  next_state_ = State::kCreateSession;
+  attempt_state_->set_attempt_phase(
+      static_cast<uint8_t>(State::kCreateSession));
   int rv = DoLoop(OK);
   if (rv != ERR_IO_PENDING) {
     return rv;
@@ -145,9 +149,9 @@ int QuicSessionAttempt::Start(CompletionOnceCallback callback) {
 }
 
 void QuicSessionAttempt::Cancel() {
-  CHECK_NE(next_state_, State::kNone);
+  CHECK_NE(next_state(), State::kNone);
 
-  next_state_ = State::kNone;
+  attempt_state_->set_attempt_phase(static_cast<uint8_t>(State::kNone));
   callback_.Reset();
   weak_ptr_factory_.InvalidateWeakPtrs();
   net_log().EndEventWithNetErrorCode(
@@ -195,15 +199,23 @@ void QuicSessionAttempt::HandleCreateSessionResult(
   }
 }
 
+QuicSessionAttempt::State QuicSessionAttempt::next_state() const {
+  static_assert(static_cast<int>(State::kNone) == 0);
+  return static_cast<State>(attempt_state_->attempt_phase());
+}
+
+bool QuicSessionAttempt::session_creation_finished() const {
+  return attempt_state_->session_created();
+}
+
 int QuicSessionAttempt::DoLoop(int rv) {
   CHECK(!in_loop_);
-  CHECK_NE(next_state_, State::kNone);
+  CHECK_NE(next_state(), State::kNone);
   CHECK_NE(rv, ERR_IO_PENDING);
 
   base::AutoReset<bool> auto_reset(&in_loop_, true);
   do {
-    State state = next_state_;
-    next_state_ = State::kNone;
+    const auto state = static_cast<State>(attempt_state_->take_attempt_phase());
     switch (state) {
       case State::kNone:
         NOTREACHED() << "Invalid state";
@@ -220,13 +232,14 @@ int QuicSessionAttempt::DoLoop(int rv) {
         rv = DoConfirmConnection(rv);
         break;
     }
-  } while (next_state_ != State::kNone && rv != ERR_IO_PENDING);
+  } while (attempt_state_->continue_attempt(rv));
   return rv;
 }
 
 int QuicSessionAttempt::DoCreateSession() {
   quic_connection_start_time_ = base::TimeTicks::Now();
-  next_state_ = State::kCreateSessionComplete;
+  attempt_state_->set_attempt_phase(
+      static_cast<uint8_t>(State::kCreateSessionComplete));
 
   const bool require_confirmation =
       was_alternative_service_recently_broken_ || is_stale_;
@@ -278,7 +291,7 @@ int QuicSessionAttempt::DoCreateSession() {
 }
 
 int QuicSessionAttempt::DoCreateSessionComplete(int rv) {
-  session_creation_finished_ = true;
+  attempt_state_->finish_session_creation();
   if (rv != OK) {
     CHECK(!session_);
     // Log end event with error since we're skipping DoConfirmConnection().
@@ -287,7 +300,8 @@ int QuicSessionAttempt::DoCreateSessionComplete(int rv) {
     return rv;
   }
 
-  next_state_ = State::kCryptoConnect;
+  attempt_state_->set_attempt_phase(
+      static_cast<uint8_t>(State::kCryptoConnect));
   if (!session_->connection()->connected()) {
     return ERR_CONNECTION_CLOSED;
   }
@@ -318,7 +332,8 @@ int QuicSessionAttempt::DoCryptoConnect(int rv) {
   }
 
   DCHECK(session_);
-  next_state_ = State::kConfirmConnection;
+  attempt_state_->set_attempt_phase(
+      static_cast<uint8_t>(State::kConfirmConnection));
   rv = session_->CryptoConnect(
       base::BindOnce(&QuicSessionAttempt::OnCryptoConnectComplete,
                      weak_ptr_factory_.GetWeakPtr()));
@@ -351,43 +366,44 @@ int QuicSessionAttempt::DoConfirmConnection(int rv) {
   }
 
   if (retry_on_alternate_network_before_handshake_ && session_ &&
-      !session_->OneRttKeysAvailable() &&
-      network_ == pool()->default_network()) {
-    if (session_->error() == quic::QUIC_NETWORK_IDLE_TIMEOUT ||
-        session_->error() == quic::QUIC_HANDSHAKE_TIMEOUT ||
-        session_->error() == quic::QUIC_PACKET_WRITE_ERROR) {
-      // Retry the connection on an alternate network if crypto handshake failed
-      // with network idle time out or handshake time out.
-      DCHECK(network_ != handles::kInvalidNetworkHandle);
-      network_ = pool()->FindAlternateNetwork(network_);
-      connection_retried_ = network_ != handles::kInvalidNetworkHandle;
-      UMA_HISTOGRAM_BOOLEAN(
-          "Net.QuicStreamFactory.AttemptMigrationBeforeHandshake",
-          connection_retried_);
+      quic_pool_state::should_search_alternate(
+          true, session_->OneRttKeysAvailable(),
+          network_ == pool()->default_network(),
+          session_->error() == quic::QUIC_NETWORK_IDLE_TIMEOUT ||
+              session_->error() == quic::QUIC_HANDSHAKE_TIMEOUT ||
+              session_->error() == quic::QUIC_PACKET_WRITE_ERROR)) {
+    // Retry the connection on an alternate network if crypto handshake failed
+    // with network idle time out or handshake time out.
+    DCHECK(network_ != handles::kInvalidNetworkHandle);
+    network_ = pool()->FindAlternateNetwork(network_);
+    attempt_state_->record_retry(network_ != handles::kInvalidNetworkHandle);
+    UMA_HISTOGRAM_BOOLEAN(
+        "Net.QuicStreamFactory.AttemptMigrationBeforeHandshake",
+        attempt_state_->retried());
+    UMA_HISTOGRAM_ENUMERATION(
+        "Net.QuicStreamFactory.AttemptMigrationBeforeHandshake."
+        "FailedConnectionType",
+        NetworkChangeNotifier::GetNetworkConnectionType(
+            pool()->default_network()),
+        NetworkChangeNotifier::ConnectionType::CONNECTION_LAST + 1);
+    if (attempt_state_->retried()) {
       UMA_HISTOGRAM_ENUMERATION(
-          "Net.QuicStreamFactory.AttemptMigrationBeforeHandshake."
-          "FailedConnectionType",
-          NetworkChangeNotifier::GetNetworkConnectionType(
-              pool()->default_network()),
+          "Net.QuicStreamFactory.MigrationBeforeHandshake.NewConnectionType",
+          NetworkChangeNotifier::GetNetworkConnectionType(network_),
           NetworkChangeNotifier::ConnectionType::CONNECTION_LAST + 1);
-      if (connection_retried_) {
-        UMA_HISTOGRAM_ENUMERATION(
-            "Net.QuicStreamFactory.MigrationBeforeHandshake.NewConnectionType",
-            NetworkChangeNotifier::GetNetworkConnectionType(network_),
-            NetworkChangeNotifier::ConnectionType::CONNECTION_LAST + 1);
-        net_log().AddEvent(
-            NetLogEventType::QUIC_SESSION_POOL_JOB_RETRY_ON_ALTERNATE_NETWORK);
-        // Notify requests that connection on the default network failed.
-        delegate_->OnConnectionFailedOnDefaultNetwork();
-        DVLOG(1) << "Retry connection on alternate network: " << network_;
-        session_ = nullptr;
-        next_state_ = State::kCreateSession;
-        return OK;
-      }
+      net_log().AddEvent(
+          NetLogEventType::QUIC_SESSION_POOL_JOB_RETRY_ON_ALTERNATE_NETWORK);
+      // Notify requests that connection on the default network failed.
+      delegate_->OnConnectionFailedOnDefaultNetwork();
+      DVLOG(1) << "Retry connection on alternate network: " << network_;
+      session_ = nullptr;
+      attempt_state_->set_attempt_phase(
+          static_cast<uint8_t>(State::kCreateSession));
+      return OK;
     }
   }
 
-  if (connection_retried_) {
+  if (attempt_state_->retried()) {
     UMA_HISTOGRAM_BOOLEAN("Net.QuicStreamFactory.MigrationBeforeHandshake2",
                           rv == OK);
     if (rv == OK) {
@@ -467,7 +483,7 @@ int QuicSessionAttempt::DoConfirmConnection(int rv) {
 
 void QuicSessionAttempt::OnCreateSessionComplete(
     base::expected<CreateSessionResult, int> result) {
-  CHECK_EQ(next_state_, State::kCreateSessionComplete);
+  CHECK_EQ(next_state(), State::kCreateSessionComplete);
   base::UmaHistogramTimes(
       base::StrCat({"Net.QuicSessionAttempt.CreateSessionTime.",
                     result.has_value() ? "Success" : "Failure"}),
@@ -491,7 +507,7 @@ void QuicSessionAttempt::OnCreateSessionComplete(
 }
 
 void QuicSessionAttempt::OnCryptoConnectComplete(int rv) {
-  CHECK_EQ(next_state_, State::kConfirmConnection);
+  CHECK_EQ(next_state(), State::kConfirmConnection);
 
   base::UmaHistogramTimes(
       base::StrCat({"Net.QuicSessionAttempt.CryptoConnectTime.",

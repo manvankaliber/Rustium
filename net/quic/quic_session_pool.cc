@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "base/containers/flat_set.h"
+#include "base/containers/span_rust.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
@@ -69,6 +70,7 @@
 #include "net/quic/quic_chromium_packet_writer.h"
 #include "net/quic/quic_context.h"
 #include "net/quic/quic_crypto_client_stream_factory.h"
+#include "net/quic/quic_pool_state.rs.h"
 #include "net/quic/quic_server_info.h"
 #include "net/quic/quic_session_attempt_manager.h"
 #include "net/quic/quic_session_key.h"
@@ -98,7 +100,6 @@
 #include "url/gurl.h"
 #include "url/scheme_host_port.h"
 #include "url/url_constants.h"
-
 
 namespace net {
 
@@ -1261,61 +1262,9 @@ void QuicSessionPool::FinishConnectAndConfigureSocket(
     DatagramClientSocket* socket,
     const SocketTag& socket_tag,
     int rv) {
-  if (rv != OK) {
-    OnFinishConnectAndConfigureSocketError(std::move(callback),
-                                           QuicSocketConfigStep::kConnect, rv);
+  if (auto step = ConfigureConnectedSocket(socket, socket_tag, rv); step) {
+    OnFinishConnectAndConfigureSocketError(std::move(callback), *step, rv);
     return;
-  }
-
-  socket->ApplySocketTag(socket_tag);
-
-  rv = socket->SetReceiveBufferSize(kQuicSocketReceiveBufferSize);
-  if (rv != OK) {
-    OnFinishConnectAndConfigureSocketError(
-        std::move(callback), QuicSocketConfigStep::kSetReceiveBufferSize, rv);
-    return;
-  }
-
-  rv = socket->SetDoNotFragment();
-  // SetDoNotFragment is not implemented on all platforms, so ignore errors.
-  if (rv != OK && rv != ERR_NOT_IMPLEMENTED) {
-    OnFinishConnectAndConfigureSocketError(
-        std::move(callback), QuicSocketConfigStep::kSetDoNotFragment, rv);
-    return;
-  }
-
-  rv = socket->SetRecvTos();
-  if (rv != OK) {
-    OnFinishConnectAndConfigureSocketError(
-        std::move(callback), QuicSocketConfigStep::kSetReceiveEcn, rv);
-    return;
-  }
-
-  std::optional<int> send_buffer_size = GetQuicSocketSendBufferSize();
-  if (send_buffer_size.has_value()) {
-    rv = socket->SetSendBufferSize(send_buffer_size.value());
-    if (rv != OK) {
-      OnFinishConnectAndConfigureSocketError(
-          std::move(callback), QuicSocketConfigStep::kSetSendBufferSize, rv);
-      return;
-    }
-  }
-
-  if (params_.ios_network_service_type > 0) {
-    socket->SetIOSNetworkServiceType(params_.ios_network_service_type);
-  }
-
-  socket->GetLocalAddress(&local_address_);
-  if (need_to_check_persisted_supports_quic_) {
-    need_to_check_persisted_supports_quic_ = false;
-    if (http_server_properties_->WasLastLocalAddressWhenQuicWorked(
-            local_address_.address())) {
-      has_quic_ever_worked_on_current_network_ = true;
-      // Clear the persisted IP address, in case the network no longer supports
-      // QUIC so the next restart will require confirmation. It will be
-      // re-persisted when the first job completes successfully.
-      http_server_properties_->ClearLastLocalAddressWhenQuicWorked();
-    }
   }
 
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
@@ -1323,6 +1272,57 @@ void QuicSessionPool::FinishConnectAndConfigureSocket(
       base::BindOnce(&QuicSessionPool::DoConnectAndConfigureCallback,
                      weak_factory_.GetWeakPtr(), std::move(callback), rv,
                      /*error_step=*/std::nullopt));
+}
+
+std::optional<QuicSocketConfigStep> QuicSessionPool::ConfigureConnectedSocket(
+    DatagramClientSocket* socket,
+    const SocketTag& socket_tag,
+    int& result) {
+  using quic_pool_state::SocketAction;
+  auto flow = quic_pool_state::new_socket_config();
+  for (;;) {
+    switch (quic_pool_state::socket_step(flow, result)) {
+      case SocketAction::Tag:
+        socket->ApplySocketTag(socket_tag);
+        break;
+      case SocketAction::ReceiveBuffer:
+        result = socket->SetReceiveBufferSize(kQuicSocketReceiveBufferSize);
+        break;
+      case SocketAction::Fragment:
+        result = socket->SetDoNotFragment();
+        break;
+      case SocketAction::ReceiveEcn:
+        result = socket->SetRecvTos();
+        break;
+      case SocketAction::SendBuffer:
+        if (const auto size = GetQuicSocketSendBufferSize(); size) {
+          result = socket->SetSendBufferSize(*size);
+        }
+        break;
+      case SocketAction::Error:
+        return static_cast<QuicSocketConfigStep>(
+            quic_pool_state::socket_error_step(flow));
+      case SocketAction::Finish:
+        if (params_.ios_network_service_type > 0) {
+          socket->SetIOSNetworkServiceType(params_.ios_network_service_type);
+        }
+
+        socket->GetLocalAddress(&local_address_);
+        if (need_to_check_persisted_supports_quic_) {
+          need_to_check_persisted_supports_quic_ = false;
+          if (http_server_properties_->WasLastLocalAddressWhenQuicWorked(
+                  local_address_.address())) {
+            has_quic_ever_worked_on_current_network_ = true;
+            // Clear the persisted IP address, in case the network no longer
+            // supports QUIC so the next restart will require confirmation. It
+            // will be re-persisted when the first job completes successfully.
+            http_server_properties_->ClearLastLocalAddressWhenQuicWorked();
+          }
+        }
+
+        return std::nullopt;
+    }
+  }
 }
 
 bool QuicSessionPool::CanWaiveIpMatching(
@@ -1347,11 +1347,9 @@ bool QuicSessionPool::CanWaiveIpMatching(
   return false;
 }
 
-void QuicSessionPool::OnFinishConnectAndConfigureSocketError(
-    ConnectAndConfigureCallback callback,
-    QuicSocketConfigStep step,
-    int rv) {
-  DCHECK(callback);
+namespace {
+
+void RecordSocketConfigFailure(QuicSocketConfigStep step) {
   // TODO(crbug.com/557126867): Remove this switch once `CreateSessionFailure`
   // and its related UMA logging are deprecated.
   switch (step) {
@@ -1371,6 +1369,16 @@ void QuicSessionPool::OnFinishConnectAndConfigureSocketError(
       HistogramCreateSessionFailure(CREATION_ERROR_SETTING_SEND_BUFFER);
       break;
   }
+}
+
+}  // namespace
+
+void QuicSessionPool::OnFinishConnectAndConfigureSocketError(
+    ConnectAndConfigureCallback callback,
+    QuicSocketConfigStep step,
+    int rv) {
+  DCHECK(callback);
+  RecordSocketConfigFailure(step);
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE, base::BindOnce(&QuicSessionPool::DoConnectAndConfigureCallback,
                                 weak_factory_.GetWeakPtr(), std::move(callback),
@@ -1399,58 +1407,10 @@ int QuicSessionPool::ConfigureSocket(DatagramClientSocket* socket,
   } else {
     rv = socket->ConnectUsingNetwork(network, addr);
   }
-  if (rv != OK) {
-    HistogramCreateSessionFailure(CREATION_ERROR_CONNECTING_SOCKET);
+  if (auto step = ConfigureConnectedSocket(socket, socket_tag, rv); step) {
+    RecordSocketConfigFailure(*step);
     return rv;
   }
-
-  socket->ApplySocketTag(socket_tag);
-
-  rv = socket->SetReceiveBufferSize(kQuicSocketReceiveBufferSize);
-  if (rv != OK) {
-    HistogramCreateSessionFailure(CREATION_ERROR_SETTING_RECEIVE_BUFFER);
-    return rv;
-  }
-
-  rv = socket->SetDoNotFragment();
-  // SetDoNotFragment is not implemented on all platforms, so ignore errors.
-  if (rv != OK && rv != ERR_NOT_IMPLEMENTED) {
-    HistogramCreateSessionFailure(CREATION_ERROR_SETTING_DO_NOT_FRAGMENT);
-    return rv;
-  }
-
-  rv = socket->SetRecvTos();
-  if (rv != OK) {
-    HistogramCreateSessionFailure(CREATION_ERROR_SETTING_RECEIVE_ECN);
-    return rv;
-  }
-
-  std::optional<int> send_buffer_size = GetQuicSocketSendBufferSize();
-  if (send_buffer_size.has_value()) {
-    rv = socket->SetSendBufferSize(send_buffer_size.value());
-    if (rv != OK) {
-      HistogramCreateSessionFailure(CREATION_ERROR_SETTING_SEND_BUFFER);
-      return rv;
-    }
-  }
-
-  if (params_.ios_network_service_type > 0) {
-    socket->SetIOSNetworkServiceType(params_.ios_network_service_type);
-  }
-
-  socket->GetLocalAddress(&local_address_);
-  if (need_to_check_persisted_supports_quic_) {
-    need_to_check_persisted_supports_quic_ = false;
-    if (http_server_properties_->WasLastLocalAddressWhenQuicWorked(
-            local_address_.address())) {
-      has_quic_ever_worked_on_current_network_ = true;
-      // Clear the persisted IP address, in case the network no longer supports
-      // QUIC so the next restart will require confirmation. It will be
-      // re-persisted when the first job completes successfully.
-      http_server_properties_->ClearLastLocalAddressWhenQuicWorked();
-    }
-  }
-
   return OK;
 }
 
@@ -1459,12 +1419,9 @@ handles::NetworkHandle QuicSessionPool::FindAlternateNetwork(
   // Find a new network that sessions bound to |old_network| can be migrated to.
   NetworkChangeNotifier::NetworkList network_list;
   NetworkChangeNotifier::GetConnectedNetworks(&network_list);
-  for (handles::NetworkHandle new_network : network_list) {
-    if (new_network != old_network) {
-      return new_network;
-    }
-  }
-  return handles::kInvalidNetworkHandle;
+  return quic_pool_state::select_network(
+      rust::Slice<const int64_t>(network_list), old_network,
+      handles::kInvalidNetworkHandle);
 }
 
 std::unique_ptr<DatagramClientSocket> QuicSessionPool::CreateSocket(
@@ -1719,37 +1676,27 @@ quic::ParsedQuicVersion QuicSessionPool::SelectQuicVersion(
     const quic::ParsedQuicVersion& known_quic_version,
     const ConnectionEndpointMetadata& metadata,
     bool svcb_optional) const {
-  if (metadata.supported_protocol_alpns.empty()) {
-    // `metadata` doesn't contain QUIC ALPN. If we know the QUIC ALPN to use
-    // externally, i.e. via Alt-Svc, use it in SVCB-optional mode. Otherwise,
-    // the endpoint associated with `metadata` is not eligible for QUIC.
-    return svcb_optional ? known_quic_version
-                         : quic::ParsedQuicVersion::Unsupported();
-  }
-
-  // Otherwise, `metadata` came from an HTTPS/SVCB record. We can use
-  // QUIC if a suitable match is found in the record's ALPN list.
-  // Additionally, if this connection attempt came from Alt-Svc, the DNS
-  // result must be consistent with it. See
-  // https://datatracker.ietf.org/doc/html/rfc9460#name-interaction-with-alt-svc
-  if (known_quic_version.IsKnown()) {
-    std::string expected_alpn = quic::AlpnForVersion(known_quic_version);
-    if (std::ranges::contains(metadata.supported_protocol_alpns,
-                              quic::AlpnForVersion(known_quic_version))) {
-      return known_quic_version;
+  const bool has_known = known_quic_version.IsKnown();
+  const std::string known =
+      has_known ? quic::AlpnForVersion(known_quic_version) : std::string();
+  std::vector<std::string> supported;
+  if (!metadata.supported_protocol_alpns.empty() && !has_known) {
+    supported.reserve(supported_versions().size());
+    for (const auto& version : supported_versions()) {
+      supported.push_back(quic::AlpnForVersion(version));
     }
+  }
+  const size_t selected = quic_pool_state::select_version(
+      metadata.supported_protocol_alpns, supported,
+      base::SpanToRustSlice(base::as_byte_span(known)), has_known,
+      svcb_optional);
+  if (selected == std::numeric_limits<size_t>::max()) {
     return quic::ParsedQuicVersion::Unsupported();
   }
-
-  for (const auto& alpn : metadata.supported_protocol_alpns) {
-    for (const auto& supported_version : supported_versions()) {
-      if (alpn == AlpnForVersion(supported_version)) {
-        return supported_version;
-      }
-    }
+  if (selected == std::numeric_limits<size_t>::max() - 1) {
+    return known_quic_version;
   }
-
-  return quic::ParsedQuicVersion::Unsupported();
+  return supported_versions()[selected];
 }
 
 // static
@@ -2764,50 +2711,33 @@ void QuicSessionPool::InitializeMigrationOptions() {
     NetworkChangeNotifier::AddIPAddressObserver(this);
   }
 
-  if (allow_port_migration) {
-    params_.allow_port_migration = true;
-    if (migrate_idle_sessions) {
-      params_.migrate_idle_sessions = true;
-    }
-  }
-
-  if (!NetworkChangeNotifier::AreNetworkHandlesSupported()) {
+  const bool supports_network =
+      NetworkChangeNotifier::AreNetworkHandlesSupported();
+  const auto migration = quic_pool_state::migration_options(
+      supports_network, allow_port_migration,
+      migrate_sessions_on_network_change, migrate_sessions_early,
+      retry_on_alternate_network_before_handshake, migrate_idle_sessions);
+  params_.allow_port_migration = migration.port;
+  params_.migrate_idle_sessions = migration.idle;
+  if (!supports_network) {
     return;
   }
-
   NetworkChangeNotifier::AddNetworkObserver(this);
-  // Perform checks on the connection migration options.
-  if (!migrate_sessions_on_network_change) {
+  if (!migration.network) {
     DCHECK(!migrate_sessions_early);
     return;
   }
-
-  // Enable migration on platform notifications.
   params_.migrate_sessions_on_network_change_v2 = true;
-
-  if (!migrate_sessions_early) {
+  if (!migration.early) {
     DCHECK(!retry_on_alternate_network_before_handshake);
     return;
   }
-
-  // Enable migration on path degrading.
   params_.migrate_sessions_early_v2 = true;
-  // Set retransmittable on wire timeout for migration on path degrading if no
-  // value is specified.
   if (retransmittable_on_wire_timeout_.IsZero()) {
     retransmittable_on_wire_timeout_ = quic::QuicTime::Delta::FromMicroseconds(
         kDefaultRetransmittableOnWireTimeout.InMicroseconds());
   }
-
-  // Enable retry on alternate network before handshake.
-  if (retry_on_alternate_network_before_handshake) {
-    params_.retry_on_alternate_network_before_handshake = true;
-  }
-
-  // Enable migration for idle sessions.
-  if (migrate_idle_sessions) {
-    params_.migrate_idle_sessions = true;
-  }
+  params_.retry_on_alternate_network_before_handshake = migration.retry;
 }
 
 void QuicSessionPool::InitializeCachedStateInCryptoConfig(

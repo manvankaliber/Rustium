@@ -19,6 +19,7 @@
 #include "net/base/request_priority.h"
 #include "net/dns/public/resolve_error_info.h"
 #include "net/http/http_network_session.h"
+#include "net/http/http_pool_jobs.rs.h"
 #include "net/http/http_stream_pool.h"
 #include "net/http/http_stream_pool_attempt_manager.h"
 #include "net/http/http_stream_pool_group.h"
@@ -45,11 +46,11 @@ NextProtoSet CalculateAllowedAlpns(HttpStreamPool::Job::Delegate* delegate,
     return NextProtoSet({NextProto::kProtoQUIC});
   }
 
-  NextProtoSet allowed_alpns = expected_protocol == NextProto::kProtoUnknown
-                                   ? HttpStreamPool::kAllProtocols
-                                   : NextProtoSet({expected_protocol});
-
-  allowed_alpns = Intersection(allowed_alpns, delegate->allowed_alpns());
+  static_assert(static_cast<uint8_t>(NextProto::kProtoUnknown) == 0);
+  static_assert(static_cast<uint8_t>(NextProto::kProtoHTTP11) == 1);
+  static_assert(static_cast<uint8_t>(NextProto::kProtoHTTP2) == 2);
+  static_assert(static_cast<uint8_t>(NextProto::kProtoQUIC) == 3);
+  const auto delegated = delegate->allowed_alpns().ToEnumBitmask();
 
   // Remove QUIC from the list if QUIC cannot be used for some reason.
   //
@@ -62,16 +63,17 @@ NextProtoSet CalculateAllowedAlpns(HttpStreamPool::Job::Delegate* delegate,
   // Note that IsQuicBroken() takes the hostname that we're establishing a UDP
   // connection to, rather than the origin we're establishing a secure session
   // with.
-  if (!group->http_network_session()->IsQuicEnabled() ||
-      !group->quic_session_alias_key().destination().IsValid() ||
-      !delegate->enable_alternative_services() ||
-      !GURL::SchemeIsCryptographic(
-          group->stream_key().destination().scheme()) ||
-      group->pool()->IsQuicBroken(
+  const bool can_quic =
+      group->http_network_session()->IsQuicEnabled() &&
+      group->quic_session_alias_key().destination().IsValid() &&
+      delegate->enable_alternative_services() &&
+      GURL::SchemeIsCryptographic(group->stream_key().destination().scheme()) &&
+      !group->pool()->IsQuicBroken(
           group->quic_session_alias_key().destination(),
-          group->stream_key().network_anonymization_key())) {
-    allowed_alpns.RemoveAll(HttpStreamPool::kQuicBasedProtocols);
-  }
+          group->stream_key().network_anonymization_key());
+  const NextProtoSet allowed_alpns =
+      NextProtoSet::FromEnumBitmask(stream_pool::allowed_protocols(
+          static_cast<uint8_t>(expected_protocol), delegated, can_quic));
 
   // TODO(crbug.com/473856758): This can trigger for QUIC alt-service jobs when
   // QUIC is marked a broken. Fix that.
@@ -184,14 +186,9 @@ void HttpStreamPool::Job::OnStreamReady(
   CHECK(!negotiated_protocol_);
   CHECK(attempt_manager_);
 
-  // `allowed_alpns_` never includes kProtoUnknown, which when making a request,
-  // can mean "any protocol", but when receiving a response means "not H2 and
-  // not H3", thus implying H1 (or some other protocol), so when comparing the
-  // protocol of the received stream, replace kProtoUnknown with kProtoHTTP11.
-  NextProto logical_protocol = (negotiated_protocol != NextProto::kProtoUnknown
-                                    ? negotiated_protocol
-                                    : NextProto::kProtoHTTP11);
-  if (!allowed_alpns_.Has(logical_protocol)) {
+  if (!stream_pool::negotiated_protocol_allowed(
+          static_cast<uint8_t>(negotiated_protocol),
+          allowed_alpns_.ToEnumBitmask())) {
     OnStreamFailed(ERR_ALPN_NEGOTIATION_FAILED, NetErrorDetails(),
                    ResolveErrorInfo());
     return;
@@ -238,28 +235,6 @@ void HttpStreamPool::Job::OnPreconnectComplete(int status) {
   CHECK(!result_.has_value());
   OnDone(status);
   delegate_->OnPreconnectComplete(this, status);
-}
-
-void HttpStreamPool::Job::SetPreconnectTcpAttemptRemaining(size_t remaining) {
-  CHECK(is_preconnect());
-  CHECK(!preconnect_tcp_attempts_remaining_.has_value());
-  preconnect_tcp_attempts_remaining_ = remaining;
-}
-
-void HttpStreamPool::Job::OnPreconnectTcpAttemptComplete() {
-  CHECK(is_preconnect());
-  CHECK(preconnect_tcp_attempts_remaining_.has_value() &&
-        *preconnect_tcp_attempts_remaining_ > 0);
-  --*preconnect_tcp_attempts_remaining_;
-}
-
-bool HttpStreamPool::Job::IsPreconnectTcpAttemptComplete() const {
-  return preconnect_tcp_attempts_remaining_.has_value() &&
-         *preconnect_tcp_attempts_remaining_ == 0;
-}
-
-size_t HttpStreamPool::Job::NumRequiredTcpAttempts() const {
-  return preconnect_tcp_attempts_remaining_.value_or(0);
 }
 
 void HttpStreamPool::Job::OnDone(std::optional<int> result) {

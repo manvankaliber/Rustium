@@ -5,6 +5,8 @@
 #ifndef NET_HTTP_HTTP_STREAM_FACTORY_JOB_CONTROLLER_H_
 #define NET_HTTP_HTTP_STREAM_FACTORY_JOB_CONTROLLER_H_
 
+#include <stdint.h>
+
 #include <memory>
 #include <string>
 #include <vector>
@@ -23,8 +25,15 @@
 #include "net/spdy/spdy_session_pool.h"
 #include "net/ssl/ssl_config.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_versions.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace stream_factory {
+struct MainJobRace;
+enum class JobRole : uint8_t;
+enum class WaitAction : uint8_t;
+}  // namespace stream_factory
 
 class ProxyResolutionRequest;
 
@@ -169,9 +178,7 @@ class HttpStreamFactory::JobController
   // Returns true if |this| has a pending alternative job that is not completed.
   bool HasPendingAltJob() const;
 
-  base::TimeDelta get_main_job_wait_time_for_tests() {
-    return main_job_wait_time_;
-  }
+  base::TimeDelta get_main_job_wait_time_for_tests();
 
  private:
   friend class test::JobControllerPeer;
@@ -237,8 +244,12 @@ class HttpStreamFactory::JobController
   void NotifyRequestFailed(int rv);
 
   // Called to resume the main job with delay. Main job is resumed only when
-  // |alternative_job_| has failed or |main_job_wait_time_| elapsed.
-  void MaybeResumeMainJob(Job* job, const base::TimeDelta& delay);
+  // |alternative_job_| has failed or the fallback delay elapsed.
+  void MaybeResumeMainJob(Job* job);
+  stream_factory::JobRole RoleOf(const Job* job) const;
+  void ApplyWaitAction(stream_factory::WaitAction action);
+  bool main_job_is_blocked_for_tests() const;
+  bool main_job_is_resumed_for_tests() const;
 
   // Posts a task to resume the main job after |delay|.
   void ResumeMainJobLater(const base::TimeDelta& delay);
@@ -246,11 +257,7 @@ class HttpStreamFactory::JobController
   // Resumes the main job immediately.
   void ResumeMainJob();
 
-  // Reset error status to default value for Jobs:
-  // - reset |main_job_net_error_| and |alternative_job_net_error_| and
-  //   |dns_alpn_h3_job_net_error_| to OK;
-  // - reset |alternative_job_failed_on_default_network_| and
-  //   |dns_alpn_h3_job_failed_on_default_network_| to false.
+  // Reset error status for brokenness reporting.
   void ResetErrorStatusForJobs();
 
   AdvertisedAlternativeService GetAdvertisedAltSvcFor(
@@ -275,11 +282,6 @@ class HttpStreamFactory::JobController
 
   // Returns whether |job| is an orphaned job.
   bool IsJobOrphaned(Job* job) const;
-
-  // Returns true if `job` is the QUIC job whose progress gates `main_job_`.
-  // `dns_alpn_h3_job_` gates it only while `alternative_job_` does not exist,
-  // matching MaybeResumeMainJob().
-  bool IsQuicJobGatingMainJob(const Job* job) const;
 
   // Calculates why Chrome uses a specific transport protocol for HTTP semantics
   // and returns it as an enum.
@@ -362,47 +364,17 @@ class HttpStreamFactory::JobController
   // (or by `main_job_` if `is_preconnect_`.)
   AdvertisedAlternativeService advertised_alt_svc_;
 
-  // Error status used for alternative service brokenness reporting.
-  // Net error code of the main job. Set to OK by default.
-  int main_job_net_error_ = OK;
-  // Net error code of the alternative job. Set to OK by default.
-  int alternative_job_net_error_ = OK;
-  // Set to true if the alternative job failed on the default network.
-  bool alternative_job_failed_on_default_network_ = false;
-  // Net error code of the DNS HTTPS ALPN job. Set to OK by default.
-  int dns_alpn_h3_job_net_error_ = OK;
-  // Set to true if the DNS HTTPS ALPN job failed on the default network.
-  bool dns_alpn_h3_job_failed_on_default_network_ = false;
-
   // True if a Job has ever been bound to the |request_|.
   bool job_bound_ = false;
 
-  // True if the main job has to wait for the alternative job: i.e., the main
-  // job must not create a connection until it is resumed.
-  bool main_job_is_blocked_ = false;
+  rust::Box<stream_factory::MainJobRace> race_;
 
   // Handle for cancelling any posted delayed ResumeMainJob() task.
   base::CancelableOnceClosure resume_main_job_callback_;
-  // True if the main job was blocked and has been resumed in ResumeMainJob().
-  bool main_job_is_resumed_ = false;
-
-  // True once OnConnectionInitialized() reported a failure of the QUIC job
-  // that gates the main job. Later attempt failures of that job are ignored.
-  bool quic_job_initialization_failed_ = false;
-
-  // True once OnQuicAttemptFailed() recorded the main job's remaining wait.
-  bool main_job_wait_remaining_recorded_ = false;
-
-  // If true, delay main job even the request can be sent immediately on an
-  // available SPDY session.
-  bool delay_main_job_with_available_spdy_session_;
 
   // Set to true when `this` asked the request to use HttpStreamPool instead
   // of `this`.
   bool switched_to_http_stream_pool_ = false;
-
-  // Waiting time for the main job before it is resumed.
-  base::TimeDelta main_job_wait_time_;
 
   // When the most recently posted ResumeMainJob() task is scheduled to run.
   base::TimeTicks main_job_resume_time_;

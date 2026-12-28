@@ -24,8 +24,13 @@
 #include "net/log/net_log_with_source.h"
 #include "net/socket/stream_socket.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace dns_tcp_flow {
+struct Flow;
+}
 
 // An implementation of DnsAttempt over a TCP transport.
 class DnsTCPAttempt : public DnsAttempt {
@@ -48,40 +53,15 @@ class DnsTCPAttempt : public DnsAttempt {
   bool IsPending() const override;
 
  private:
-  enum State {
-    STATE_CONNECT_COMPLETE,
-    STATE_SEND_LENGTH,
-    STATE_SEND_QUERY,
-    STATE_READ_LENGTH,
-    STATE_READ_LENGTH_COMPLETE,
-    STATE_READ_RESPONSE,
-    STATE_READ_RESPONSE_COMPLETE,
-    STATE_NONE,
-  };
-
   int DoLoop(int result);
-
-  int DoConnectComplete(int rv);
-  int DoSendLength(int rv);
-  int DoSendQuery(int rv);
-  int DoReadLength(int rv);
-  int DoReadLengthComplete(int rv);
-  int DoReadResponse(int rv);
-
-  int DoReadResponseComplete(int rv);
-
   void OnIOComplete(int rv);
-  int ReadIntoBuffer();
 
-  State next_state_ = STATE_NONE;
-  base::TimeTicks start_time_;
-
+  rust::Box<dns_tcp_flow::Flow> flow_;
   std::unique_ptr<StreamSocket> socket_;
   std::unique_ptr<DnsQuery> query_;
   scoped_refptr<IOBufferWithSize> length_buffer_;
   scoped_refptr<DrainableIOBuffer> buffer_;
 
-  uint16_t response_length_ = 0;
   std::unique_ptr<DnsResponse> response_;
 
   CompletionOnceCallback callback_;

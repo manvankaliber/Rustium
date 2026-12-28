@@ -161,6 +161,25 @@ TEST(HttpAuthTest, ChooseBestChallenge) {
   }
 }
 
+TEST(HttpAuthTest, ChooseFirstEqualScoreWhenHigherSchemeDisabled) {
+  auto factory = HttpAuthHandlerFactory::CreateDefault();
+  auto resolver = std::make_unique<MockHostResolver>();
+  auto headers = HeadersFromResponseText(
+      "HTTP/1.1 407 Proxy Authentication Required\r\n"
+      "Proxy-Authenticate: Basic realm=first\r\n"
+      "Proxy-Authenticate: Digest realm=disabled, nonce=n\r\n"
+      "Proxy-Authenticate: Basic realm=second\r\n\r\n");
+  std::unique_ptr<HttpAuthHandler> handler;
+  HttpAuth::ChooseBestChallenge(factory.get(), *headers, SSLInfo(),
+                                NetworkAnonymizationKey(), HttpAuth::AUTH_PROXY,
+                                url::SchemeHostPort(GURL("http://proxy.test")),
+                                {HttpAuth::AUTH_SCHEME_DIGEST},
+                                NetLogWithSource(), resolver.get(), &handler);
+  ASSERT_TRUE(handler);
+  EXPECT_EQ(HttpAuth::AUTH_SCHEME_BASIC, handler->auth_scheme());
+  EXPECT_EQ("first", handler->realm());
+}
+
 TEST(HttpAuthTest, HandleChallengeResponse) {
   std::string challenge_used;
   const char* const kMockChallenge =
@@ -250,6 +269,38 @@ TEST(HttpAuthTest, HandleChallengeResponse) {
       HttpAuth::AUTHORIZATION_RESULT_ACCEPT,
       HandleChallengeResponse(true, kTwoMockChallenges, &challenge_used));
   EXPECT_EQ("Mock token_a", challenge_used);
+}
+
+TEST(HttpAuthTest, MatchingInvalidChallengeDoesNotHideLaterValidChallenge) {
+  class MultiRoundHandler : public HttpAuthHandlerMock {
+   public:
+    int calls = 0;
+
+   protected:
+    HttpAuth::AuthorizationResult HandleAnotherChallengeImpl(
+        HttpAuthChallengeTokenizer* challenge) override {
+      ++calls;
+      return challenge->params() == "bad"
+                 ? HttpAuth::AUTHORIZATION_RESULT_INVALID
+                 : HttpAuth::AUTHORIZATION_RESULT_ACCEPT;
+    }
+  } handler;
+  HttpAuthChallengeTokenizer initial("Mock initial");
+  ASSERT_TRUE(handler.InitFromChallenge(
+      &initial, HttpAuth::AUTH_PROXY, SSLInfo(), NetworkAnonymizationKey(),
+      url::SchemeHostPort(GURL("http://proxy.test")), NetLogWithSource()));
+  auto headers = HeadersFromResponseText(
+      "HTTP/1.1 407 Proxy Authentication Required\r\n"
+      "Proxy-Authenticate: Basic realm=ignored\r\n"
+      "Proxy-Authenticate: Mock bad\r\n"
+      "Proxy-Authenticate: Mock good\r\n"
+      "Proxy-Authenticate: Mock later\r\n\r\n");
+  std::string used;
+  EXPECT_EQ(HttpAuth::AUTHORIZATION_RESULT_ACCEPT,
+            HttpAuth::HandleChallengeResponse(&handler, *headers,
+                                              HttpAuth::AUTH_PROXY, {}, &used));
+  EXPECT_EQ("Mock good", used);
+  EXPECT_EQ(2, handler.calls);
 }
 
 TEST(HttpAuthTest, GetChallengeHeaderName) {

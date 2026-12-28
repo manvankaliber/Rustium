@@ -27,6 +27,7 @@
 #include "net/log/net_log_event_type.h"
 #include "net/log/net_log_with_source.h"
 #include "net/socket/socket_bio_adapter.h"
+#include "net/socket/socket_tls.rs.h"
 #include "net/ssl/openssl_ssl_util.h"
 #include "net/ssl/ssl_connection_status_flags.h"
 #include "net/ssl/ssl_info.h"
@@ -36,7 +37,6 @@
 #include "third_party/boringssl/src/include/openssl/pool.h"
 #include "third_party/boringssl/src/include/openssl/ssl.h"
 
-#define GotoState(s) next_handshake_state_ = s
 
 namespace net {
 
@@ -109,17 +109,12 @@ class SSLServerContextImpl::SocketImpl : public SSLServerSocket,
   void OnWriteReady() override;
 
  private:
-  enum State {
-    STATE_NONE,
-    STATE_HANDSHAKE,
-  };
-
-  void OnHandshakeIOComplete(int result);
+  void OnHandshakeIOComplete();
 
   [[nodiscard]] int DoPayloadRead(IOBuffer* buf, int buf_len);
   [[nodiscard]] int DoPayloadWrite();
 
-  [[nodiscard]] int DoHandshakeLoop(int last_io_result);
+  [[nodiscard]] int RunHandshake();
   [[nodiscard]] int DoHandshake();
   void DoHandshakeCallback(int result);
   void DoReadCallback(int result);
@@ -157,8 +152,7 @@ class SSLServerContextImpl::SocketImpl : public SSLServerSocket,
   // Certificate for the client.
   scoped_refptr<X509Certificate> client_cert_;
 
-  State next_handshake_state_ = STATE_NONE;
-  bool completed_handshake_ = false;
+  rust::Box<socket_tls::Session> session_ = socket_tls::new_session();
 
   NextProto negotiated_protocol_ = NextProto::kProtoUnknown;
 
@@ -251,8 +245,8 @@ int SSLServerContextImpl::SocketImpl::Handshake(
   // Set SSL to server mode. Handshake happens in the loop below.
   SSL_set_accept_state(ssl_.get());
 
-  GotoState(STATE_HANDSHAKE);
-  rv = DoHandshakeLoop(OK);
+  session_->begin(false);
+  rv = RunHandshake();
   if (rv == ERR_IO_PENDING) {
     user_handshake_callback_ = std::move(callback);
   } else {
@@ -306,7 +300,7 @@ int SSLServerContextImpl::SocketImpl::ReadIfReady(
   DCHECK(user_handshake_callback_.is_null());
   DCHECK(!user_read_buf_);
   DCHECK(!callback.is_null());
-  DCHECK(completed_handshake_);
+  DCHECK(session_->connected());
 
   int rv = DoPayloadRead(buf, buf_len);
 
@@ -376,11 +370,11 @@ void SSLServerContextImpl::SocketImpl::Disconnect() {
 bool SSLServerContextImpl::SocketImpl::IsConnected() const {
   // TODO(wtc): Find out if we should check transport_socket_->IsConnected()
   // as well.
-  return completed_handshake_;
+  return session_->connected();
 }
 
 bool SSLServerContextImpl::SocketImpl::IsConnectedAndIdle() const {
-  return completed_handshake_ && transport_socket_->IsConnectedAndIdle();
+  return session_->connected() && transport_socket_->IsConnectedAndIdle();
 }
 
 int SSLServerContextImpl::SocketImpl::GetPeerAddress(
@@ -423,8 +417,9 @@ SSLServerContextImpl::SocketImpl::GetPeerApplicationSettings() const {
 
 bool SSLServerContextImpl::SocketImpl::GetSSLInfo(SSLInfo* ssl_info) {
   *ssl_info = SSLInfo();
-  if (!completed_handshake_)
+  if (!session_->connected()) {
     return false;
+  }
 
   ssl_info->cert = client_cert_;
 
@@ -457,45 +452,35 @@ void SSLServerContextImpl::SocketImpl::ApplySocketTag(const SocketTag& tag) {
 }
 
 void SSLServerContextImpl::SocketImpl::OnReadReady() {
-  if (next_handshake_state_ == STATE_HANDSHAKE) {
-    // In handshake phase. The parameter to OnHandshakeIOComplete is unused.
-    OnHandshakeIOComplete(OK);
-    return;
-  }
-
-  // BoringSSL does not support renegotiation as a server, so the only other
-  // operation blocked on Read is DoPayloadRead.
-  if (!user_read_buf_) {
-    if (!user_read_callback_.is_null()) {
-      DoReadCallback(OK);
+  using socket_tls::Ready;
+  const auto action =
+      session_->server_ready(false, !!user_read_buf_, !!user_read_callback_);
+  if (action == Ready::Handshake) {
+    OnHandshakeIOComplete();
+  } else if (action == Ready::Notify) {
+    DoReadCallback(OK);
+  } else if (action == Ready::Read) {
+    const int rv = DoPayloadRead(user_read_buf_.get(), user_read_buf_len_);
+    if (rv != ERR_IO_PENDING) {
+      DoReadCallback(rv);
     }
-    return;
   }
-
-  int rv = DoPayloadRead(user_read_buf_.get(), user_read_buf_len_);
-  if (rv != ERR_IO_PENDING)
-    DoReadCallback(rv);
 }
 
 void SSLServerContextImpl::SocketImpl::OnWriteReady() {
-  if (next_handshake_state_ == STATE_HANDSHAKE) {
-    // In handshake phase. The parameter to OnHandshakeIOComplete is unused.
-    OnHandshakeIOComplete(OK);
-    return;
+  const auto action = session_->server_ready(true, !!user_write_buf_, false);
+  if (action == socket_tls::Ready::Handshake) {
+    OnHandshakeIOComplete();
+  } else if (action == socket_tls::Ready::Write) {
+    const int rv = DoPayloadWrite();
+    if (rv != ERR_IO_PENDING) {
+      DoWriteCallback(rv);
+    }
   }
-
-  // BoringSSL does not support renegotiation as a server, so the only other
-  // operation blocked on Read is DoPayloadWrite.
-  if (!user_write_buf_)
-    return;
-
-  int rv = DoPayloadWrite();
-  if (rv != ERR_IO_PENDING)
-    DoWriteCallback(rv);
 }
 
-void SSLServerContextImpl::SocketImpl::OnHandshakeIOComplete(int result) {
-  int rv = DoHandshakeLoop(result);
+void SSLServerContextImpl::SocketImpl::OnHandshakeIOComplete() {
+  int rv = RunHandshake();
   if (rv == ERR_IO_PENDING)
     return;
 
@@ -506,8 +491,8 @@ void SSLServerContextImpl::SocketImpl::OnHandshakeIOComplete(int result) {
 
 int SSLServerContextImpl::SocketImpl::DoPayloadRead(IOBuffer* buf,
                                                     int buf_len) {
-  DCHECK(completed_handshake_);
-  DCHECK_EQ(STATE_NONE, next_handshake_state_);
+  DCHECK(session_->connected());
+  DCHECK(!session_->awaiting_handshake());
   DCHECK(buf);
   DCHECK_GT(buf_len, 0);
 
@@ -530,8 +515,8 @@ int SSLServerContextImpl::SocketImpl::DoPayloadRead(IOBuffer* buf,
 }
 
 int SSLServerContextImpl::SocketImpl::DoPayloadWrite() {
-  DCHECK(completed_handshake_);
-  DCHECK_EQ(STATE_NONE, next_handshake_state_);
+  DCHECK(session_->connected());
+  DCHECK(!session_->awaiting_handshake());
   DCHECK(user_write_buf_);
 
   crypto::OpenSSLErrStackTracer err_tracer(FROM_HERE);
@@ -549,28 +534,11 @@ int SSLServerContextImpl::SocketImpl::DoPayloadWrite() {
   return net_error;
 }
 
-int SSLServerContextImpl::SocketImpl::DoHandshakeLoop(int last_io_result) {
-  int rv = last_io_result;
-  do {
-    // Default to STATE_NONE for next state.
-    // (This is a quirk carried over from the windows
-    // implementation.  It makes reading the logs a bit harder.)
-    // State handlers can and often do call GotoState just
-    // to stay in the current state.
-    State state = next_handshake_state_;
-    GotoState(STATE_NONE);
-    switch (state) {
-      case STATE_HANDSHAKE:
-        rv = DoHandshake();
-        break;
-      case STATE_NONE:
-      default:
-        rv = ERR_UNEXPECTED;
-        LOG(DFATAL) << "unexpected state " << state;
-        break;
-    }
-  } while (rv != ERR_IO_PENDING && next_handshake_state_ != STATE_NONE);
-  return rv;
+int SSLServerContextImpl::SocketImpl::RunHandshake() {
+  session_->enter_handshake();
+  const int result = DoHandshake();
+  session_->handshake_result(result, true);
+  return result;
 }
 
 int SSLServerContextImpl::SocketImpl::DoHandshake() {
@@ -602,7 +570,7 @@ int SSLServerContextImpl::SocketImpl::DoHandshake() {
       return ERR_FAILED;
     }
 
-    completed_handshake_ = true;
+    session_->established();
   } else {
     int ssl_error = SSL_get_error(ssl_.get(), rv);
 
@@ -618,9 +586,7 @@ int SSLServerContextImpl::SocketImpl::DoHandshake() {
     }
 
     // If not done, stay in this state
-    if (net_error == ERR_IO_PENDING) {
-      GotoState(STATE_HANDSHAKE);
-    } else {
+    if (net_error != ERR_IO_PENDING) {
       LOG(ERROR) << "handshake failed; returned " << rv << ", SSL error code "
                  << ssl_error << ", net_error " << net_error;
       NetLogOpenSSLError(net_log_, NetLogEventType::SSL_HANDSHAKE_ERROR,

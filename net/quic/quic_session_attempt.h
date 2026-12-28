@@ -26,7 +26,13 @@
 #ifndef NET_QUIC_QUIC_SESSION_ATTEMPT_H_
 #define NET_QUIC_QUIC_SESSION_ATTEMPT_H_
 
+#include "third_party/rust/cxx/v1/cxx.h"
+
 namespace net {
+
+namespace quic_pool_state {
+struct Attempt;
+}
 
 class QuicSessionPool;
 
@@ -129,7 +135,7 @@ class NET_EXPORT_PRIVATE QuicSessionAttempt {
   // closes any session it creates instead of handing it to this attempt.
   void Cancel();
 
-  bool session_creation_finished() const { return session_creation_finished_; }
+  bool session_creation_finished() const;
 
   const quic::ParsedQuicVersion& quic_version() const { return quic_version_; }
 
@@ -142,6 +148,8 @@ class NET_EXPORT_PRIVATE QuicSessionAttempt {
   void PopulateNetErrorDetails(NetErrorDetails* details) const;
 
  private:
+  rust::Box<quic_pool_state::Attempt> attempt_state_;
+
   enum class State {
     kNone,
     kCreateSession,
@@ -201,12 +209,10 @@ class NET_EXPORT_PRIVATE QuicSessionAttempt {
   const QuicConnectionReuseDetails quic_connection_reuse_details_;
   std::optional<ConnectionManagementConfig> connection_management_config_;
 
-  State next_state_ = State::kNone;
+  State next_state() const;
   bool in_loop_ = false;
 
   raw_ptr<QuicChromiumClientSession> session_ = nullptr;
-  bool session_creation_finished_ = false;
-  bool connection_retried_ = false;
 
   // Used to populate NetErrorDetails after we reset `session_`.
   HttpConnectionInfo connection_info_ = HttpConnectionInfo::kUNKNOWN;

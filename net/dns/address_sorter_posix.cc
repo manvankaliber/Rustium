@@ -11,7 +11,9 @@
 #include <utility>
 #include <vector>
 
+#include "base/containers/span_rust.h"
 #include "build/build_config.h"
+#include "net/dns/dns_network_address_order.rs.h"
 
 #if BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_BSD)
 #include <sys/socket.h>  // Must be included before ifaddrs.h.
@@ -48,153 +50,10 @@
 
 namespace net {
 namespace {
-// Address sorting is performed according to RFC3484 with revisions.
-// http://tools.ietf.org/html/draft-ietf-6man-rfc3484bis-06
-// Precedence and label are separate to support override through
-// /etc/gai.conf.
-
-// Returns true if |p1| should precede |p2| in the table.
-// Sorts table by decreasing prefix size to allow longest prefix matching.
-bool ComparePolicy(const AddressSorterPosix::PolicyEntry& p1,
-                   const AddressSorterPosix::PolicyEntry& p2) {
-  return p1.prefix_length > p2.prefix_length;
+dns_address_order::Policy PolicyFor(const IPAddress& address) {
+  return dns_address_order::policy(
+      base::SpanToRustSlice(address.bytes().span()));
 }
-
-// Creates sorted PolicyTable from |table|.
-AddressSorterPosix::PolicyTable LoadPolicy(
-    base::span<const AddressSorterPosix::PolicyEntry> table) {
-  AddressSorterPosix::PolicyTable result(table.begin(), table.end());
-  std::sort(result.begin(), result.end(), ComparePolicy);
-  return result;
-}
-
-// Search |table| for matching prefix of |address|. |table| must be sorted by
-// descending prefix (prefix of another prefix must be later in table).
-unsigned GetPolicyValue(const AddressSorterPosix::PolicyTable& table,
-                        const IPAddress& address) {
-  if (address.IsIPv4())
-    return GetPolicyValue(table, ConvertIPv4ToIPv4MappedIPv6(address));
-  for (const auto& entry : table) {
-    IPAddress prefix(entry.prefix);
-    if (IPAddressMatchesPrefix(address, prefix, entry.prefix_length))
-      return entry.value;
-  }
-  NOTREACHED();
-}
-
-bool IsIPv6Multicast(const IPAddress& address) {
-  DCHECK(address.IsIPv6());
-  return address.bytes()[0] == 0xFF;
-}
-
-AddressSorterPosix::AddressScope GetIPv6MulticastScope(
-    const IPAddress& address) {
-  DCHECK(address.IsIPv6());
-  return static_cast<AddressSorterPosix::AddressScope>(address.bytes()[1] &
-                                                       0x0F);
-}
-
-bool IsIPv6Loopback(const IPAddress& address) {
-  DCHECK(address.IsIPv6());
-  return address == IPAddress::IPv6Localhost();
-}
-
-bool IsIPv6LinkLocal(const IPAddress& address) {
-  DCHECK(address.IsIPv6());
-  // IN6_IS_ADDR_LINKLOCAL
-  return (address.bytes()[0] == 0xFE) && ((address.bytes()[1] & 0xC0) == 0x80);
-}
-
-bool IsIPv6SiteLocal(const IPAddress& address) {
-  DCHECK(address.IsIPv6());
-  // IN6_IS_ADDR_SITELOCAL
-  return (address.bytes()[0] == 0xFE) && ((address.bytes()[1] & 0xC0) == 0xC0);
-}
-
-AddressSorterPosix::AddressScope GetScope(
-    const AddressSorterPosix::PolicyTable& ipv4_scope_table,
-    const IPAddress& address) {
-  if (address.IsIPv6()) {
-    if (IsIPv6Multicast(address)) {
-      return GetIPv6MulticastScope(address);
-    } else if (IsIPv6Loopback(address) || IsIPv6LinkLocal(address)) {
-      return AddressSorterPosix::SCOPE_LINKLOCAL;
-    } else if (IsIPv6SiteLocal(address)) {
-      return AddressSorterPosix::SCOPE_SITELOCAL;
-    } else {
-      return AddressSorterPosix::SCOPE_GLOBAL;
-    }
-  } else if (address.IsIPv4()) {
-    return static_cast<AddressSorterPosix::AddressScope>(
-        GetPolicyValue(ipv4_scope_table, address));
-  } else {
-    NOTREACHED();
-  }
-}
-
-// Default policy table. RFC 3484, Section 2.1.
-const AddressSorterPosix::PolicyEntry kDefaultPrecedenceTable[] = {
-    // ::1/128 -- loopback
-    {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, 128, 50},
-    // ::/0 -- any
-    {{}, 0, 40},
-    // ::ffff:0:0/96 -- IPv4 mapped
-    {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF}, 96, 35},
-    // 2002::/16 -- 6to4
-    {{
-         0x20,
-         0x02,
-     },
-     16,
-     30},
-    // 2001::/32 -- Teredo
-    {{0x20, 0x01, 0, 0}, 32, 5},
-    // fc00::/7 -- unique local address
-    {{0xFC}, 7, 3},
-    // ::/96 -- IPv4 compatible
-    {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 96, 1},
-    // fec0::/10 -- site-local expanded scope
-    {{0xFE, 0xC0}, 10, 1},
-    // 3ffe::/16 -- 6bone
-    {{0x3F, 0xFE}, 16, 1},
-};
-
-const AddressSorterPosix::PolicyEntry kDefaultLabelTable[] = {
-    // ::1/128 -- loopback
-    {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, 128, 0},
-    // ::/0 -- any
-    {{}, 0, 1},
-    // ::ffff:0:0/96 -- IPv4 mapped
-    {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF}, 96, 4},
-    // 2002::/16 -- 6to4
-    {{
-         0x20,
-         0x02,
-     },
-     16,
-     2},
-    // 2001::/32 -- Teredo
-    {{0x20, 0x01, 0, 0}, 32, 5},
-    // fc00::/7 -- unique local address
-    {{0xFC}, 7, 13},
-    // ::/96 -- IPv4 compatible
-    {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 96, 3},
-    // fec0::/10 -- site-local expanded scope
-    {{0xFE, 0xC0}, 10, 11},
-    // 3ffe::/16 -- 6bone
-    {{0x3F, 0xFE}, 16, 12},
-};
-
-// Default mapping of IPv4 addresses to scope.
-const AddressSorterPosix::PolicyEntry kDefaultIPv4ScopeTable[] = {
-    {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0x7F},
-     104,
-     AddressSorterPosix::SCOPE_LINKLOCAL},
-    {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xA9, 0xFE},
-     112,
-     AddressSorterPosix::SCOPE_LINKLOCAL},
-    {{}, 0, AddressSorterPosix::SCOPE_GLOBAL},
-};
 
 struct DestinationInfo {
   IPEndPoint endpoint;
@@ -203,62 +62,23 @@ struct DestinationInfo {
   unsigned label;
   AddressSorterPosix::SourceAddressInfo src;
   std::unique_ptr<DatagramClientSocket> socket;
-  size_t common_prefix_length;
+  size_t common_prefix_length = 0;
   bool failed = false;
   std::optional<IPAddress> source_address;
 };
 
-// Returns true iff |dst_a| should precede |dst_b| in the address list.
-// RFC 3484, section 6.
-bool CompareDestinations(const DestinationInfo& dst_a,
-                         const DestinationInfo& dst_b) {
-  // Rule 1: Avoid unusable destinations.
-  // Nothing to do here because unusable destinations are already filtered out.
-
-  // Rule 2: Prefer matching scope.
-  bool scope_match1 = (dst_a.src.scope == dst_a.scope);
-  bool scope_match2 = (dst_b.src.scope == dst_b.scope);
-  if (scope_match1 != scope_match2)
-    return scope_match1;
-
-  // Rule 3: Avoid deprecated addresses.
-  if (dst_a.src.deprecated != dst_b.src.deprecated) {
-    return !dst_a.src.deprecated;
-  }
-
-  // Rule 4: Prefer home addresses.
-  if (dst_a.src.home != dst_b.src.home) {
-    return dst_a.src.home;
-  }
-
-  // Rule 5: Prefer matching label.
-  bool label_match1 = (dst_a.src.label == dst_a.label);
-  bool label_match2 = (dst_b.src.label == dst_b.label);
-  if (label_match1 != label_match2)
-    return label_match1;
-
-  // Rule 6: Prefer higher precedence.
-  if (dst_a.precedence != dst_b.precedence)
-    return dst_a.precedence > dst_b.precedence;
-
-  // Rule 7: Prefer native transport.
-  if (dst_a.src.native != dst_b.src.native) {
-    return dst_a.src.native;
-  }
-
-  // Rule 8: Prefer smaller scope.
-  if (dst_a.scope != dst_b.scope)
-    return dst_a.scope < dst_b.scope;
-
-  // Rule 9: Use longest matching prefix. Only for matching address families.
-  if (dst_a.endpoint.address().size() == dst_b.endpoint.address().size()) {
-    if (dst_a.common_prefix_length != dst_b.common_prefix_length)
-      return dst_a.common_prefix_length > dst_b.common_prefix_length;
-  }
-
-  // Rule 10: Leave the order unchanged.
-  // stable_sort takes care of that.
-  return false;
+dns_address_order::Rank Rank(const DestinationInfo& destination) {
+  return {
+      .scope_match = destination.src.scope == destination.scope,
+      .deprecated = destination.src.deprecated,
+      .home = destination.src.home,
+      .label_match = destination.src.label == destination.label,
+      .precedence = destination.precedence,
+      .native = destination.src.native,
+      .scope = static_cast<uint32_t>(destination.scope),
+      .family_size = destination.endpoint.address().size(),
+      .prefix = destination.common_prefix_length,
+  };
 }
 
 base::WeakPtr<ConnectPredictor::Partition> GetPartition(
@@ -281,7 +101,7 @@ class AddressSorterPosix::SortContext {
               const AddressSorterPosix* sorter,
               base::WeakPtr<ConnectPredictor::Partition> partition,
               base::TimeTicks start_time)
-      : num_endpoints_(in_num_endpoints),
+      : progress_(dns_address_order::new_probe_batch(in_num_endpoints)),
         anonymization_key_(anonymization_key),
         target_network_(target_network),
         callback_(std::move(callback)),
@@ -312,7 +132,7 @@ class AddressSorterPosix::SortContext {
         dest,
         base::BindOnce(&AddressSorterPosix::SortContext::RecordConnectResult,
                        base::Unretained(this), dest, info_index));
-    ++connect_calls_made_;
+    progress_->record_socket_call();
     if (rv != ERR_IO_PENDING) {
       RecordConnectResultWithInfo(dest, rv, sort_list_.back());
     }
@@ -339,7 +159,7 @@ class AddressSorterPosix::SortContext {
   void RecordConnectResultWithInfo(IPEndPoint dest,
                                    int rv,
                                    DestinationInfo& info) {
-    ++num_completed_;
+    const bool ready = progress_->complete_probe();
     if (rv == OK) {
       if (!info.source_address.has_value()) {
         IPEndPoint src;
@@ -367,17 +187,14 @@ class AddressSorterPosix::SortContext {
               rv, info.source_address.value_or(IPAddress())});
     }
 
-    MaybeFinishSort();
+    if (ready) {
+      FinishSort();
+    }
   }
 
-  void MaybeFinishSort() {
-    // Sort the list of endpoints only after each Connect call has been made.
-    if (num_completed_ != num_endpoints_) {
-      return;
-    }
-
+  void FinishSort() {
     base::UmaHistogramCounts100("Net.DNS.AddressSorterPosix.ConnectCalls",
-                                connect_calls_made_);
+                                progress_->socket_calls());
 
     for (auto& info : sort_list_) {
       if (info.failed) {
@@ -401,14 +218,18 @@ class AddressSorterPosix::SortContext {
         sorter_->FillPolicy(src_address, &info.src);
       }
 
-      if (info.endpoint.address().size() == src_address.size()) {
-        info.common_prefix_length =
-            std::min(CommonPrefixLength(info.endpoint.address(), src_address),
-                     info.src.prefix_length);
-      }
+      info.common_prefix_length = dns_address_order::common_prefix(
+          base::SpanToRustSlice(info.endpoint.address().bytes().span()),
+          base::SpanToRustSlice(src_address.bytes().span()),
+          info.src.prefix_length);
     }
     std::erase_if(sort_list_, [](auto& element) { return element.failed; });
-    std::stable_sort(sort_list_.begin(), sort_list_.end(), CompareDestinations);
+    // Keep the existing stable sort for cross-family ties. Rule 9 applies
+    // only when the two candidates belong to the same address family.
+    std::stable_sort(sort_list_.begin(), sort_list_.end(),
+                     [](const DestinationInfo& a, const DestinationInfo& b) {
+                       return dns_address_order::precedes(Rank(a), Rank(b));
+                     });
 
     std::vector<IPEndPoint> sorted_result = base::ToVector(
         sort_list_, [](const DestinationInfo& info) { return info.endpoint; });
@@ -423,9 +244,7 @@ class AddressSorterPosix::SortContext {
     std::move(callback).Run(true, std::move(sorted_result));
   }
 
-  const size_t num_endpoints_;
-  size_t num_completed_ = 0;
-  size_t connect_calls_made_ = 0;
+  rust::Box<dns_address_order::ProbeBatch> progress_;
   std::vector<DestinationInfo> sort_list_;
   NetworkAnonymizationKey anonymization_key_;
   handles::NetworkHandle target_network_ = handles::kInvalidNetworkHandle;
@@ -438,9 +257,6 @@ class AddressSorterPosix::SortContext {
 
 AddressSorterPosix::AddressSorterPosix(ClientSocketFactory* socket_factory)
     : socket_factory_(socket_factory),
-      precedence_table_(LoadPolicy(kDefaultPrecedenceTable)),
-      label_table_(LoadPolicy(kDefaultLabelTable)),
-      ipv4_scope_table_(LoadPolicy(kDefaultIPv4ScopeTable)),
       connect_predictor_(ConnectPredictor::Create()) {
   NetworkChangeNotifier::AddIPAddressObserver(this);
   OnIPAddressChanged(NetworkChangeNotifier::IP_ADDRESS_CHANGE_NORMAL);
@@ -469,10 +285,10 @@ void AddressSorterPosix::Sort(const std::vector<IPEndPoint>& endpoints,
   for (const IPEndPoint& endpoint : endpoints) {
     DestinationInfo info;
     info.endpoint = endpoint;
-    info.scope = GetScope(ipv4_scope_table_, info.endpoint.address());
-    info.precedence =
-        GetPolicyValue(precedence_table_, info.endpoint.address());
-    info.label = GetPolicyValue(label_table_, info.endpoint.address());
+    const auto policy = PolicyFor(info.endpoint.address());
+    info.scope = static_cast<AddressScope>(policy.scope);
+    info.precedence = policy.precedence;
+    info.label = policy.label;
 
     if (partition) {
       if (auto maybe_connect_result =
@@ -561,8 +377,9 @@ void AddressSorterPosix::OnIPAddressChanged(
 void AddressSorterPosix::FillPolicy(const IPAddress& address,
                                     SourceAddressInfo* info) const {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-  info->scope = GetScope(ipv4_scope_table_, address);
-  info->label = GetPolicyValue(label_table_, address);
+  const auto policy = PolicyFor(address);
+  info->scope = static_cast<AddressScope>(policy.scope);
+  info->label = policy.label;
 }
 
 void AddressSorterPosix::FinishedSort(SortContext* sort_context) const {

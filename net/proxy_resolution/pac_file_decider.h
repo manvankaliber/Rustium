@@ -6,6 +6,7 @@
 #define NET_PROXY_RESOLUTION_PAC_FILE_DECIDER_H_
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include <memory>
 #include <string>
@@ -26,6 +27,12 @@
 #include "url/gurl.h"
 
 namespace net {
+
+namespace pac_decider {
+struct Decision;
+enum class Source : uint8_t;
+enum class Step : uint8_t;
+}  // namespace pac_decider
 
 class DhcpPacFileFetcher;
 class NetLog;
@@ -112,68 +119,16 @@ class NET_EXPORT_PRIVATE PacFileDecider {
   bool quick_check_enabled() const { return quick_check_enabled_; }
 
  private:
-  // Represents the sources from which we can get PAC files; two types of
-  // auto-detect or a custom URL.
-  struct PacSource {
-    enum Type { WPAD_DHCP, WPAD_DNS, CUSTOM };
-
-    PacSource(Type type, const GURL& url) : type(type), url(url) {}
-
-    // Returns a Value representing the PacSource.  |effective_pac_url| is the
-    // URL derived from information contained in
-    // |this|, if Type is not WPAD_DHCP.
-    base::DictValue NetLogParams(const GURL& effective_pac_url) const;
-
-    Type type;
-    GURL url;  // Empty unless |type == PAC_SOURCE_CUSTOM|.
-  };
-
-  typedef std::vector<PacSource> PacSourceList;
-
-  enum State {
-    STATE_NONE,
-    STATE_WAIT,
-    STATE_WAIT_COMPLETE,
-    STATE_QUICK_CHECK,
-    STATE_QUICK_CHECK_COMPLETE,
-    STATE_FETCH_PAC_SCRIPT,
-    STATE_FETCH_PAC_SCRIPT_COMPLETE,
-    STATE_VERIFY_PAC_SCRIPT,
-    STATE_VERIFY_PAC_SCRIPT_COMPLETE,
-  };
-
-  // Returns ordered list of PAC urls to try for |config|.
-  PacSourceList BuildPacSourcesFallbackList(const ProxyConfig& config) const;
-
   void OnIOCompletion(int result);
-  int DoLoop(int result);
-
+  int DoLoop(pac_decider::Decision decision, int result);
+  pac_decider::Decision GetDecision(pac_decider::Step completed,
+                                    int result) const;
+  pac_decider::Decision CompleteOperation(int result);
   int DoWait();
-  int DoWaitComplete(int result);
-
   int DoQuickCheck();
-  int DoQuickCheckComplete(int result);
-
-  int DoFetchPacScript();
-  int DoFetchPacScriptComplete(int result);
-
-  int DoVerifyPacScript();
-  int DoVerifyPacScriptComplete(int result);
-
-  // Tries restarting using the next fallback PAC URL:
-  // |pac_sources_[++current_pac_source_index]|.
-  // Returns OK and rewinds the state machine when there
-  // is something to try, otherwise returns |error|.
-  int TryToFallbackPacSource(int error);
-
-  // Gets the initial state (we skip fetching when the
-  // ProxyResolver doesn't |expect_pac_bytes()|.
-  State GetStartState() const;
-
-  void DetermineURL(const PacSource& pac_source, GURL* effective_pac_url);
-
-  // Returns the current PAC URL we are fetching/testing.
-  const PacSource& current_pac_source() const;
+  int DoFetchPacScript(pac_decider::Source source);
+  void AcceptScript(const pac_decider::Decision& decision);
+  GURL PacUrl(pac_decider::Source source) const;
 
   void OnWaitTimerFired();
   void DidComplete();
@@ -193,14 +148,14 @@ class NET_EXPORT_PRIVATE PacFileDecider {
   // (i.e. fallback to direct connections are prohibited).
   bool pac_mandatory_ = false;
 
-  // Whether we have an existing custom PAC URL.
-  bool have_custom_pac_url_;
+  bool auto_detect_ = false;
+  GURL custom_pac_url_;
 
   // Override rules from the original config.
   std::vector<ProxyConfig::ProxyOverrideRule> proxy_override_rules_;
 
-  PacSourceList pac_sources_;
-  State next_state_ = STATE_NONE;
+  // Only wait, quick check and fetch can be pending.
+  pac_decider::Step pending_operation_;
 
   NetLogWithSource net_log_;
 

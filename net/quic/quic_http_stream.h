@@ -29,8 +29,13 @@
 #include "net/spdy/multiplexed_http_stream.h"
 #include "net/third_party/quiche/src/quiche/common/http/http_header_block.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_packets.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace quic_stream_state {
+struct HttpStream;
+}
 
 namespace test {
 class QuicHttpStreamPeer;
@@ -87,6 +92,8 @@ class NET_EXPORT_PRIVATE QuicHttpStream : public MultiplexedHttpStream {
 
  private:
   friend class test::QuicHttpStreamPeer;
+
+  rust::Box<quic_stream_state::HttpStream> stream_state_;
 
   enum State {
     STATE_NONE,
@@ -152,7 +159,8 @@ class NET_EXPORT_PRIVATE QuicHttpStream : public MultiplexedHttpStream {
     return static_cast<const QuicChromiumClientSession::Handle*>(session());
   }
 
-  State next_state_ = STATE_NONE;
+  State next_state() const;
+  void SetNextState(State state);
 
   std::unique_ptr<QuicChromiumClientStream::Handle> stream_;
 

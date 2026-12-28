@@ -4,9 +4,9 @@
 
 #include "net/quic/quic_session_attempt_manager.h"
 
+#include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -24,6 +24,7 @@
 #include "net/log/net_log_with_source.h"
 #include "net/quic/quic_chromium_client_session.h"
 #include "net/quic/quic_endpoint.h"
+#include "net/quic/quic_pool_state.rs.h"
 #include "net/quic/quic_session_alias_key.h"
 #include "net/quic/quic_session_attempt.h"
 #include "net/quic/quic_session_attempt_request.h"
@@ -48,7 +49,10 @@ class QuicSessionAttemptManager::Job : public QuicSessionAttempt::Delegate {
   Job(QuicSessionAttemptManager* manager,
       QuicSessionAliasKey key,
       const NetLogWithSource& net_log)
-      : manager_(manager), key_(std::move(key)), net_log_(net_log) {}
+      : manager_(manager),
+        key_(std::move(key)),
+        net_log_(net_log),
+        request_order_(quic_pool_state::new_attempt_group()) {}
 
   ~Job() override { Abort(); }
 
@@ -57,7 +61,7 @@ class QuicSessionAttemptManager::Job : public QuicSessionAttempt::Delegate {
 
   void Abort() {
     // Notify all pending requests that the job is aborted.
-    if (!requests_.empty()) {
+    if (request_order_->has_requests()) {
       NotifyRequests(ERR_ABORTED, /*session=*/nullptr, NetErrorDetails());
     }
     CancelAttempts();
@@ -102,7 +106,7 @@ class QuicSessionAttemptManager::Job : public QuicSessionAttempt::Delegate {
     if (rv != ERR_IO_PENDING) {
       // If the attempt failed synchronously but there are other attempts, wait
       // for them to complete.
-      if (rv != OK && attempts_.size() > 1) {
+      if (quic_pool_state::should_wait_for_attempts(rv, attempts_.size() - 1)) {
         attempts_.erase(it);
         return ERR_IO_PENDING;
       }
@@ -113,18 +117,18 @@ class QuicSessionAttemptManager::Job : public QuicSessionAttempt::Delegate {
 
   // Called by QuicSessionAttemptRequest to remove itself from the job.
   void RemoveRequest(QuicSessionAttemptRequest* request) {
-    auto it = requests_.find(request);
-    CHECK(it != requests_.end());
-    requests_.erase(it);
+    const uintptr_t id = reinterpret_cast<uintptr_t>(request);
+    CHECK(request_order_->remove_request(id));
+    CHECK_EQ(requests_.erase(id), 1u);
 
-    if (requests_.empty() && !notifying_requests_) {
+    if (request_order_->should_drop()) {
       manager_->OnJobComplete(this);
       // `this` is deleted.
     }
   }
 
   bool HasRequest(QuicSessionAttemptRequest* request) const {
-    return requests_.contains(request);
+    return request_order_->has_request(reinterpret_cast<uintptr_t>(request));
   }
 
   void OnOriginFrameMatched(QuicChromiumClientSession* session) {
@@ -163,7 +167,7 @@ class QuicSessionAttemptManager::Job : public QuicSessionAttempt::Delegate {
 
     raw_attempt->PopulateNetErrorDetails(&error_details);
     attempts_.erase(it);
-    if (!attempts_.empty()) {
+    if (quic_pool_state::should_wait_for_attempts(rv, attempts_.size())) {
       // Wait for other attempts to complete.
       return;
     }
@@ -173,8 +177,9 @@ class QuicSessionAttemptManager::Job : public QuicSessionAttempt::Delegate {
   }
 
   void AddRequest(QuicSessionAttemptRequest* request) {
-    auto [_, inserted] = requests_.insert(request);
-    CHECK(inserted);
+    const uintptr_t id = reinterpret_cast<uintptr_t>(request);
+    CHECK(request_order_->add_request(id));
+    CHECK(requests_.emplace(id, request).second);
   }
 
   QuicSessionAttempt* FindAttempt(const QuicEndpoint& endpoint) {
@@ -190,14 +195,15 @@ class QuicSessionAttemptManager::Job : public QuicSessionAttempt::Delegate {
   void NotifyRequests(int rv,
                       QuicChromiumClientSession* session,
                       NetErrorDetails error_details) {
-    notifying_requests_ = true;
+    request_order_->begin_notifications();
     // Cancel other attempts.
     CancelAttempts();
 
     base::WeakPtr<Job> weak_this = GetWeakPtr();
-    while (!requests_.empty()) {
-      raw_ptr<QuicSessionAttemptRequest> request =
-          requests_.extract(requests_.begin()).value();
+    while (const uintptr_t id = request_order_->take_next_request()) {
+      auto entry = requests_.extract(id);
+      CHECK(!entry.empty());
+      raw_ptr<QuicSessionAttemptRequest> request = std::move(entry.mapped());
       // Use ExtractAsDangling() because `request` may delete itself.
       request.ExtractAsDangling()->Complete(rv, session, error_details);
       if (!weak_this) {
@@ -238,8 +244,8 @@ class QuicSessionAttemptManager::Job : public QuicSessionAttempt::Delegate {
   // a `Job` is always destroyed right after `NotifyRequests()` returns.
   // Deliberately not a `base::AutoReset`, which would write to `this` if a
   // callback destroys the `Job`.
-  bool notifying_requests_ = false;
-  std::set<raw_ptr<QuicSessionAttemptRequest>> requests_;
+  rust::Box<quic_pool_state::AttemptGroup> request_order_;
+  std::map<uintptr_t, raw_ptr<QuicSessionAttemptRequest>> requests_;
 
   base::flat_set<std::unique_ptr<QuicSessionAttempt>, base::UniquePtrComparator>
       attempts_;

@@ -123,6 +123,8 @@ class NET_EXPORT_PRIVATE ProxyList {
                 const NetLogWithSource& net_log);
 
  private:
+  void SetFromString(const std::string& input, bool pac);
+
   // List of proxy chains.
   std::vector<ProxyChain> proxy_chains_;
 };

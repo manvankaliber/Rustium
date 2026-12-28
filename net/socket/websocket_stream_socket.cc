@@ -74,13 +74,16 @@ const base::flat_set<std::string>& WebSocketStreamSocket::GetDnsAliases()
 }
 
 int WebSocketStreamSocket::Connect(CompletionOnceCallback callback) {
+  if (wrapped_socket_->IsConnected()) {
+    return OK;
+  }
   auto [callback1, callback2] = base::SplitOnceCallback(std::move(callback));
   // Unretained is safe here because destroying the EndpointLock will abort any
   // pending lock request, and thus prevent the callback from being invoked.
   int rv = endpoint_lock_.LockEndpoint(
       base::BindOnce(&WebSocketStreamSocket::OnWebSocketEndpointLockObtained,
                      base::Unretained(this), std::move(callback1)));
-  if (rv == ERR_IO_PENDING) {
+  if (rv != OK) {
     return rv;
   }
   return wrapped_socket_->Connect(std::move(callback2));
@@ -88,6 +91,7 @@ int WebSocketStreamSocket::Connect(CompletionOnceCallback callback) {
 
 void WebSocketStreamSocket::Disconnect() {
   wrapped_socket_->Disconnect();
+  endpoint_lock_.Reset();
 }
 
 bool WebSocketStreamSocket::IsConnected() const {

@@ -14,8 +14,6 @@
 
 #include "base/debug/alias.h"
 #include "base/files/file_util.h"
-#include "base/functional/bind.h"
-#include "base/functional/callback_helpers.h"
 #include "base/logging.h"
 #include "base/metrics/histogram_macros.h"
 #include "base/posix/eintr_wrapper.h"
@@ -28,6 +26,7 @@
 #include "net/base/net_errors.h"
 #include "net/base/sockaddr_storage.h"
 #include "net/base/trace_constants.h"
+#include "net/socket/socket_io.rs.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 
 #if BUILDFLAG(IS_APPLE)
@@ -75,6 +74,7 @@ int MapConnectError(int os_error, SocketDescriptor fd) {
 
 SocketPosix::SocketPosix()
     : socket_fd_(kInvalidSocket),
+      descriptor_(socket_io::new_descriptor()),
       accept_socket_watcher_(FROM_HERE),
       read_socket_watcher_(FROM_HERE),
       write_socket_watcher_(FROM_HERE) {}
@@ -188,6 +188,7 @@ int SocketPosix::Accept(std::unique_ptr<SocketPosix>* socket,
     return MapSystemError(errno);
   }
 
+  descriptor_->watch_accept();
   accept_socket_ = socket;
   accept_callback_ = std::move(callback);
   return ERR_IO_PENDING;
@@ -197,7 +198,7 @@ int SocketPosix::Connect(const SockaddrStorage& address,
                          CompletionOnceCallback callback) {
   DCHECK(thread_checker_.CalledOnValidThread());
   DCHECK_NE(kInvalidSocket, socket_fd_);
-  DCHECK(!waiting_connect_);
+  DCHECK(!descriptor_->connecting());
   DCHECK(!callback.is_null());
 
   SetPeerAddress(address);
@@ -214,120 +215,89 @@ int SocketPosix::Connect(const SockaddrStorage& address,
     return MapSystemError(errno);
   }
 
-  // There is a race-condition in the above code if the kernel receive a RST
-  // packet for the "connect" call before the registration of the socket file
-  // descriptor to the message loop pump. On most platform it is benign as the
-  // message loop pump is awakened for that socket in an error state, but on
-  // iOS this does not happens. Check the status of the socket at this point
-  // and if in error, consider the connection as failed.
-  int os_error = 0;
-  socklen_t len = sizeof(os_error);
-  if (getsockopt(socket_fd_, SOL_SOCKET, SO_ERROR, &os_error, &len) == 0) {
-    // TCPSocketPosix expects errno to be set.
-    errno = os_error;
-  }
-
-  rv = MapConnectError(errno, socket_fd_);
-  if (rv != OK && rv != ERR_IO_PENDING) {
+  // A reset can arrive between connect() and registering the watch. Some
+  // platforms do not deliver a second notification for that error.
+  rv = ConnectStatus();
+  if (!descriptor_->watch_connect(rv)) {
     write_socket_watcher_.StopWatchingFileDescriptor();
     return rv;
   }
-
   write_callback_ = std::move(callback);
-  waiting_connect_ = true;
   return ERR_IO_PENDING;
 }
 
 bool SocketPosix::IsConnected() const {
-  DCHECK(thread_checker_.CalledOnValidThread());
-
-  if (socket_fd_ == kInvalidSocket || waiting_connect_) {
-    return false;
-  }
-
-  // Checks if connection is alive.
-  char c;
-  int rv = HANDLE_EINTR(recv(socket_fd_, &c, 1, MSG_PEEK));
-  if (rv == 0) {
-    return false;
-  }
-  if (rv == -1 && errno != EAGAIN && errno != EWOULDBLOCK) {
-    return false;
-  }
-
-  return true;
+  return CheckConnected(false);
+}
+bool SocketPosix::IsConnectedAndIdle() const {
+  return CheckConnected(true);
 }
 
-bool SocketPosix::IsConnectedAndIdle() const {
+bool SocketPosix::CheckConnected(bool idle) const {
   DCHECK(thread_checker_.CalledOnValidThread());
-
-  if (socket_fd_ == kInvalidSocket || waiting_connect_) {
+  if (socket_fd_ == kInvalidSocket || descriptor_->connecting()) {
     return false;
   }
-
-  // Check if connection is alive and we haven't received any data
-  // unexpectedly.
   char c;
-  int rv = HANDLE_EINTR(recv(socket_fd_, &c, 1, MSG_PEEK));
-  if (rv >= 0) {
-    return false;
-  }
-  if (errno != EAGAIN && errno != EWOULDBLOCK) {
-    return false;
-  }
-
-  return true;
+  const int rv = HANDLE_EINTR(recv(socket_fd_, &c, 1, MSG_PEEK));
+  return socket_io::connected_after_peek(
+      idle, rv, rv < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
 }
 
 int SocketPosix::Read(IOBuffer* buf,
                       int buf_len,
                       CompletionOnceCallback callback) {
-  // Use base::Unretained() is safe here because OnFileCanReadWithoutBlocking()
-  // won't be called if |this| is gone.
-  int rv = ReadIfReady(
-      buf, buf_len,
-      base::BindOnce(&SocketPosix::RetryRead, base::Unretained(this)));
-  if (rv == ERR_IO_PENDING) {
-    read_buf_ = buf;
-    read_buf_len_ = buf_len;
-    read_callback_ = std::move(callback);
-  }
-  return rv;
+  return StartRead(buf, buf_len, std::move(callback), false);
 }
 
 int SocketPosix::ReadIfReady(IOBuffer* buf,
                              int buf_len,
                              CompletionOnceCallback callback) {
+  return StartRead(buf, buf_len, std::move(callback), true);
+}
+
+int SocketPosix::StartRead(IOBuffer* buffer,
+                           int length,
+                           CompletionOnceCallback callback,
+                           bool notify) {
   DCHECK(thread_checker_.CalledOnValidThread());
   DCHECK_NE(kInvalidSocket, socket_fd_);
-  DCHECK(!waiting_connect_);
-  CHECK(read_if_ready_callback_.is_null());
+  DCHECK(!descriptor_->connecting());
+  CHECK(read_callback_.is_null());
   DCHECK(!callback.is_null());
-  DCHECK_LT(0, buf_len);
+  DCHECK_LT(0, length);
+  const int rv = ReadOrWatch(buffer, length);
+  if (rv == ERR_IO_PENDING) {
+    descriptor_->watch_read(length, notify);
+    if (!notify) {
+      read_buf_ = buffer;
+    }
+    read_callback_ = std::move(callback);
+  }
+  return rv;
+}
 
-  int rv = DoRead(buf, buf_len);
+int SocketPosix::ReadOrWatch(IOBuffer* buffer, int length) {
+  const int rv = DoRead(buffer, length);
   if (rv != ERR_IO_PENDING) {
     return rv;
   }
-
   if (!base::CurrentIOThread::Get()->WatchFileDescriptor(
           socket_fd_, true, base::MessagePumpForIO::WATCH_READ,
           &read_socket_watcher_, this)) {
     PLOG(ERROR) << "WatchFileDescriptor failed on read";
     return MapSystemError(errno);
   }
-
-  read_if_ready_callback_ = std::move(callback);
   return ERR_IO_PENDING;
 }
 
 int SocketPosix::CancelReadIfReady() {
-  DCHECK(read_if_ready_callback_);
-
+  DCHECK(read_callback_);
+  DCHECK(descriptor_->readable().work == socket_io::Work::Notify);
   bool ok = read_socket_watcher_.StopWatchingFileDescriptor();
   DCHECK(ok);
-
-  read_if_ready_callback_.Reset();
+  descriptor_->finish(socket_io::Work::Notify, OK);
+  read_callback_.Reset();
   return net::OK;
 }
 
@@ -338,7 +308,7 @@ int SocketPosix::Write(
     const NetworkTrafficAnnotationTag& /* traffic_annotation */) {
   DCHECK(thread_checker_.CalledOnValidThread());
   CHECK_NE(kInvalidSocket, socket_fd_);
-  CHECK(!waiting_connect_);
+  CHECK(!descriptor_->connecting());
   CHECK(write_callback_.is_null());
   // Synchronous operation not supported
   CHECK(!callback.is_null());
@@ -369,7 +339,7 @@ int SocketPosix::WaitForWrite(IOBuffer* buf,
   }
 
   write_buf_ = buf;
-  write_buf_len_ = buf_len;
+  descriptor_->watch_write(buf_len);
   write_callback_ = std::move(callback);
   return ERR_IO_PENDING;
 }
@@ -427,20 +397,50 @@ void SocketPosix::DetachFromThread() {
 void SocketPosix::OnFileCanReadWithoutBlocking(int fd) {
   TRACE_EVENT0(NetTracingCategory(),
                "SocketPosix::OnFileCanReadWithoutBlocking");
-  if (!accept_callback_.is_null()) {
-    AcceptCompleted();
-  } else {
-    DCHECK(!read_if_ready_callback_.is_null());
-    ReadCompleted();
+  using socket_io::Work;
+  const auto op = descriptor_->readable();
+  if (op.work == Work::Ignore) {
+    return;
+  }
+  if (op.work == Work::Accept) {
+    DCHECK(accept_socket_);
+    const int rv = DoAccept(accept_socket_);
+    if (descriptor_->finish(op.work, rv)) {
+      bool ok = accept_socket_watcher_.StopWatchingFileDescriptor();
+      DCHECK(ok);
+      accept_socket_ = nullptr;
+      std::move(accept_callback_).Run(rv);
+    }
+    return;
+  }
+  DCHECK(read_callback_);
+  bool ok = read_socket_watcher_.StopWatchingFileDescriptor();
+  DCHECK(ok);
+  // A normal Read retries and can re-arm the descriptor. ReadIfReady
+  // reports readiness without consuming any bytes.
+  const int rv =
+      op.work == Work::Read ? ReadOrWatch(read_buf_.get(), op.length) : OK;
+  if (descriptor_->finish(op.work, rv)) {
+    read_buf_.reset();
+    std::move(read_callback_).Run(rv);
   }
 }
 
 void SocketPosix::OnFileCanWriteWithoutBlocking(int fd) {
-  DCHECK(!write_callback_.is_null());
-  if (waiting_connect_) {
-    ConnectCompleted();
-  } else {
-    WriteCompleted();
+  using socket_io::Work;
+  const auto op = descriptor_->writable();
+  if (op.work == Work::Ignore) {
+    return;
+  }
+  DCHECK(write_callback_);
+  const int rv = op.work == Work::Connect
+                     ? ConnectStatus()
+                     : DoWrite(write_buf_.get(), op.length);
+  if (descriptor_->finish(op.work, rv)) {
+    bool ok = write_socket_watcher_.StopWatchingFileDescriptor();
+    DCHECK(ok);
+    write_buf_.reset();
+    std::move(write_callback_).Run(rv);
   }
 }
 
@@ -462,19 +462,6 @@ int SocketPosix::DoAccept(std::unique_ptr<SocketPosix>* socket) {
   return OK;
 }
 
-void SocketPosix::AcceptCompleted() {
-  DCHECK(accept_socket_);
-  int rv = DoAccept(accept_socket_);
-  if (rv == ERR_IO_PENDING) {
-    return;
-  }
-
-  bool ok = accept_socket_watcher_.StopWatchingFileDescriptor();
-  DCHECK(ok);
-  accept_socket_ = nullptr;
-  std::move(accept_callback_).Run(rv);
-}
-
 int SocketPosix::DoConnect() {
   int rv = HANDLE_EINTR(
       connect(socket_fd_, peer_address_->addr(), peer_address_->addr_len));
@@ -482,24 +469,14 @@ int SocketPosix::DoConnect() {
   return rv == 0 ? OK : MapConnectError(errno, socket_fd_);
 }
 
-void SocketPosix::ConnectCompleted() {
-  // Get the error that connect() completed with.
+int SocketPosix::ConnectStatus() const {
   int os_error = 0;
   socklen_t len = sizeof(os_error);
   if (getsockopt(socket_fd_, SOL_SOCKET, SO_ERROR, &os_error, &len) == 0) {
     // TCPSocketPosix expects errno to be set.
     errno = os_error;
   }
-
-  int rv = MapConnectError(errno, socket_fd_);
-  if (rv == ERR_IO_PENDING) {
-    return;
-  }
-
-  bool ok = write_socket_watcher_.StopWatchingFileDescriptor();
-  DCHECK(ok);
-  waiting_connect_ = false;
-  std::move(write_callback_).Run(rv);
+  return MapConnectError(errno, socket_fd_);
 }
 
 int SocketPosix::DoRead(IOBuffer* buf, int buf_len) {
@@ -508,32 +485,6 @@ int SocketPosix::DoRead(IOBuffer* buf, int buf_len) {
       base::ShouldRecordSubsampledMetric(0.001));
   int rv = HANDLE_EINTR(read(socket_fd_, buf->data(), buf_len));
   return rv >= 0 ? rv : MapSystemError(errno);
-}
-
-void SocketPosix::RetryRead(int rv) {
-  DCHECK(read_callback_);
-  DCHECK(read_buf_);
-  DCHECK_LT(0, read_buf_len_);
-
-  if (rv == OK) {
-    rv = ReadIfReady(
-        read_buf_.get(), read_buf_len_,
-        base::BindOnce(&SocketPosix::RetryRead, base::Unretained(this)));
-    if (rv == ERR_IO_PENDING) {
-      return;
-    }
-  }
-  read_buf_ = nullptr;
-  read_buf_len_ = 0;
-  std::move(read_callback_).Run(rv);
-}
-
-void SocketPosix::ReadCompleted() {
-  DCHECK(read_if_ready_callback_);
-
-  bool ok = read_socket_watcher_.StopWatchingFileDescriptor();
-  DCHECK(ok);
-  std::move(read_if_ready_callback_).Run(OK);
 }
 
 int SocketPosix::DoWrite(IOBuffer* buf, int buf_len) {
@@ -558,19 +509,6 @@ int SocketPosix::DoWrite(IOBuffer* buf, int buf_len) {
   return send_rv;
 }
 
-void SocketPosix::WriteCompleted() {
-  int rv = DoWrite(write_buf_.get(), write_buf_len_);
-  if (rv == ERR_IO_PENDING) {
-    return;
-  }
-
-  bool ok = write_socket_watcher_.StopWatchingFileDescriptor();
-  DCHECK(ok);
-  write_buf_.reset();
-  write_buf_len_ = 0;
-  std::move(write_callback_).Run(rv);
-}
-
 void SocketPosix::StopWatchingAndCleanUp(bool close_socket) {
   bool ok = accept_socket_watcher_.StopWatchingFileDescriptor();
   DCHECK(ok);
@@ -590,26 +528,13 @@ void SocketPosix::StopWatchingAndCleanUp(bool close_socket) {
     }
   }
 
-  if (!accept_callback_.is_null()) {
-    accept_socket_ = nullptr;
-    accept_callback_.Reset();
-  }
-
-  if (!read_callback_.is_null()) {
-    read_buf_.reset();
-    read_buf_len_ = 0;
-    read_callback_.Reset();
-  }
-
-  read_if_ready_callback_.Reset();
-
-  if (!write_callback_.is_null()) {
-    write_buf_.reset();
-    write_buf_len_ = 0;
-    write_callback_.Reset();
-  }
-
-  waiting_connect_ = false;
+  descriptor_->reset();
+  accept_socket_ = nullptr;
+  accept_callback_.Reset();
+  read_buf_.reset();
+  read_callback_.Reset();
+  write_buf_.reset();
+  write_callback_.Reset();
   peer_address_.reset();
 }
 

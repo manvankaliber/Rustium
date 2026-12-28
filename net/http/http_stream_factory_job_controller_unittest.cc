@@ -288,12 +288,12 @@ class JobControllerPeer {
  public:
   static bool main_job_is_blocked(
       HttpStreamFactory::JobController* job_controller) {
-    return job_controller->main_job_is_blocked_;
+    return job_controller->main_job_is_blocked_for_tests();
   }
 
   static bool main_job_is_resumed(
       HttpStreamFactory::JobController* job_controller) {
-    return job_controller->main_job_is_resumed_;
+    return job_controller->main_job_is_resumed_for_tests();
   }
 
   static void InitializeProxyInfo(
@@ -5369,6 +5369,8 @@ TEST_F(HttpStreamFactoryJobControllerTest,
   EXPECT_TRUE(job_controller_->main_job());
   EXPECT_TRUE(job_controller_->alternative_job());
   FastForwardBy(base::TimeDelta());
+  EXPECT_EQ(base::Microseconds(15),
+            job_controller_->get_main_job_wait_time_for_tests());
   // Main job is not blocked but hasn't resumed yet; it's scheduled to resume
   // in 15us.
   EXPECT_FALSE(JobControllerPeer::main_job_is_blocked(job_controller_));
@@ -5389,6 +5391,8 @@ TEST_F(HttpStreamFactoryJobControllerTest,
   EXPECT_TRUE(job_controller_->main_job());
   EXPECT_FALSE(job_controller_->alternative_job());
   EXPECT_TRUE(JobControllerPeer::main_job_is_resumed(job_controller_));
+
+  EXPECT_TRUE(job_controller_->get_main_job_wait_time_for_tests().is_zero());
 
   // The previously posted delayed task was canceled when ResumeMainJobLater()
   // reset `resume_main_job_callback_` to post the immediate task, so no

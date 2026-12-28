@@ -135,17 +135,10 @@ class NET_EXPORT_PRIVATE WebSocketHttp3HandshakeStream final
   // Applies the current `priority_` to the underlying QUIC stream.
   void ApplyPriorityToStream();
 
+  struct RustState;
+  std::unique_ptr<RustState> handshake_state_;
+
   HandshakeResult result_ = HandshakeResult::HTTP3_INCOMPLETE;
-
-  // True if `stream_` has been created then closed.
-  bool stream_closed_ = false;
-
-  // The error code corresponding to the reason for closing the stream.
-  // Only meaningful if `stream_closed_` is true.
-  int stream_error_ = OK;
-
-  // True if complete response headers have been received.
-  bool response_headers_complete_ = false;
 
   // Time the request was issued.
   base::Time request_time_;

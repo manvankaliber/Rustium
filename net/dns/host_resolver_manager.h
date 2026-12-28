@@ -48,6 +48,8 @@
 #include "net/socket/datagram_client_socket.h"
 #include "url/scheme_host_port.h"
 
+namespace net { class DnsResolutionFamilyRustPeer; }
+
 namespace base {
 class TickClock;
 }  // namespace base
@@ -307,6 +309,7 @@ class NET_EXPORT HostResolverManager
   void SetHaveOnlyLoopbackAddresses(bool result);
 
  private:
+  friend class ::net::DnsResolutionFamilyRustPeer;
   friend class HostResolverManagerTest;
   friend class HostResolverManagerDnsTest;
   class LoopbackProbeJob;
@@ -432,7 +435,8 @@ class NET_EXPORT HostResolverManager
       std::string_view hostname,
       DnsQueryTypeSet query_types,
       bool default_family_due_to_no_ipv6,
-      const std::deque<TaskType>& tasks);
+      size_t task_count,
+      std::optional<TaskType> first_task);
 
   // Iff |key| is for a localhost name (RFC 6761) and address DNS query type,
   // returns a results entry with the loopback IP.

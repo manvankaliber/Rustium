@@ -6,6 +6,7 @@
 
 #include <string>
 
+#include "base/pickle.h"
 #include "net/base/host_port_pair.h"
 #include "net/base/net_errors.h"
 #include "net/base/privacy_mode.h"
@@ -96,6 +97,38 @@ TEST_F(PropertiesBasedQuicServerInfoTest, Update) {
   VerifyInitialData(state3);
   EXPECT_EQ(2U, state3.certs.size());
   EXPECT_EQ(kCertB, state3.certs[1]);
+}
+
+TEST_F(PropertiesBasedQuicServerInfoTest, LegacyPicklePreservesBinaryFields) {
+  class Accessor : public QuicServerInfo {
+   public:
+    explicit Accessor(const quic::QuicServerId& id) : QuicServerInfo(id) {}
+    using QuicServerInfo::Parse;
+    using QuicServerInfo::Serialize;
+    bool Load() override { return false; }
+    void Persist() override {}
+  };
+  Accessor info(server_id_);
+  const std::string binary("a\0\xff", 3);
+  base::Pickle pickle;
+  pickle.WriteInt(2);
+  pickle.WriteString(binary);
+  pickle.WriteString("");
+  pickle.WriteString(binary);
+  pickle.WriteString("");
+  pickle.WriteString(binary);
+  pickle.WriteUInt32(2);
+  pickle.WriteString("");
+  pickle.WriteString(binary);
+  const std::string encoded(pickle.AsStringView());
+
+  ASSERT_TRUE(info.Parse(encoded));
+  ASSERT_EQ(info.state().certs.size(), 2u);
+  EXPECT_EQ(info.state().certs.back(), binary);
+  EXPECT_EQ(info.Serialize(), encoded);
+  EXPECT_FALSE(info.Parse(encoded.substr(0, encoded.size() - 3)));
+  EXPECT_TRUE(info.state().server_config.empty());
+  EXPECT_TRUE(info.state().certs.empty());
 }
 
 }  // namespace net::test

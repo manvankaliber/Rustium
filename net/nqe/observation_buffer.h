@@ -37,8 +37,6 @@ using DeletedObservationSources =
 
 namespace nqe::internal {
 
-struct WeightedObservation;
-
 // Stores observations sorted by time and provides utility functions for
 // computing weighted and non-weighted summary statistics.
 class NET_EXPORT_PRIVATE ObservationBuffer {
@@ -97,27 +95,6 @@ class NET_EXPORT_PRIVATE ObservationBuffer {
       const DeletedObservationSources& deleted_observation_sources);
 
  private:
-  // Adds `observation` to `observations_`, maintaining the invariant that
-  // Observations are stored in non-decreasing order of their timestamps.
-  // This operation is O(n) in time and space, so this should only be called
-  // when `observation` has arrived asynchronously and would violate the
-  // invariant if naively added to the back of the deque. Assumes that
-  // `observations_` is in non-decreasing order before adding `observation`.
-  void AddObservationOutOfOrder(const Observation& observation);
-
-  // Computes the weighted observations and stores them in
-  // `weighted_observations` sorted by ascending `WeightedObservation.value`.
-  // Only the observations with timestamp later than `begin_timestamp` are
-  // considered. `current_signal_strength` is the current signal strength
-  // when the observation was taken. This method also sets `total_weight` to
-  // the total weight of all observations. Should be called only when there is
-  // at least one observation in the buffer.
-  void ComputeWeightedObservations(
-      const base::TimeTicks& begin_timestamp,
-      int32_t current_signal_strength,
-      std::vector<WeightedObservation>* weighted_observations,
-      double* total_weight) const;
-
   raw_ptr<const NetworkQualityEstimatorParams> params_;
 
   // Holds observations sorted by time, with the oldest observation at the

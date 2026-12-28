@@ -37,6 +37,7 @@
 #include "net/log/net_log_source.h"
 #include "net/log/net_log_source_type.h"
 #include "net/socket/socket_descriptor.h"
+#include "net/socket/socket_io.rs.h"
 #include "net/socket/socket_options.h"
 #include "net/socket/socket_tag.h"
 #include "net/socket/udp_net_log_parameters.h"
@@ -303,7 +304,7 @@ UDPSocketWin::UDPSocketWin(DatagramSocket::BindType bind_type,
                            net::NetLog* net_log,
                            const net::NetLogSource& source)
     : socket_(INVALID_SOCKET),
-      socket_options_(SOCKET_OPTION_MULTICAST_LOOP),
+      datagram_(socket_io::new_datagram()),
       net_log_(NetLogWithSource::Make(net_log, NetLogSourceType::UDP_SOCKET)) {
   EnsureWinsockInit();
   net_log_.BeginEventReferencingSource(NetLogEventType::SOCKET_ALIVE, source);
@@ -312,7 +313,7 @@ UDPSocketWin::UDPSocketWin(DatagramSocket::BindType bind_type,
 UDPSocketWin::UDPSocketWin(DatagramSocket::BindType bind_type,
                            NetLogWithSource source_net_log)
     : socket_(INVALID_SOCKET),
-      socket_options_(SOCKET_OPTION_MULTICAST_LOOP),
+      datagram_(socket_io::new_datagram()),
       net_log_(source_net_log) {
   EnsureWinsockInit();
   net_log_.BeginEventReferencingSource(NetLogEventType::SOCKET_ALIVE,
@@ -388,13 +389,12 @@ void UDPSocketWin::Close() {
   closesocket(socket_);
   socket_ = INVALID_SOCKET;
   addr_family_ = 0;
-  is_connected_ = false;
+  datagram_->close();
+  send_to_address_.reset();
 
   // Release buffers to free up memory.
   read_iobuffer_ = nullptr;
-  read_iobuffer_len_ = 0;
   write_iobuffer_ = nullptr;
-  write_iobuffer_len_ = 0;
 
   read_write_watcher_.StopWatching();
   read_write_event_.Close();
@@ -549,7 +549,7 @@ int UDPSocketWin::Connect(const IPEndPoint& address) {
     return rv;
   rv = InternalConnect(address);
   net_log_.EndEventWithNetErrorCode(NetLogEventType::UDP_CONNECT, rv);
-  is_connected_ = (rv == OK);
+  datagram_->set_bound(rv == OK);
   return rv;
 }
 
@@ -594,7 +594,7 @@ int UDPSocketWin::Bind(const IPEndPoint& address) {
     return rv;
 
   local_address_.reset();
-  is_connected_ = true;
+  datagram_->set_bound(true);
   return rv;
 }
 
@@ -830,76 +830,51 @@ void UDPSocketWin::DidCompleteWrite() {
 
 void UDPSocketWin::OnObjectSignaled(HANDLE object) {
   DCHECK(object == read_write_event_.Get());
-  WSANETWORKEVENTS network_events;
-  int os_error = 0;
-  int rv =
-      WSAEnumNetworkEvents(socket_, read_write_event_.Get(), &network_events);
-  // Protects against trying to call the write callback if the read callback
-  // either closes or destroys |this|.
-  base::WeakPtr<UDPSocketWin> event_pending = event_pending_.GetWeakPtr();
-  if (rv == SOCKET_ERROR) {
-    os_error = WSAGetLastError();
-    rv = MapSystemError(os_error);
-
-    if (read_iobuffer_) {
-      read_iobuffer_ = nullptr;
-      read_iobuffer_len_ = 0;
-      recv_from_address_ = nullptr;
-      DoReadCallback(rv);
+  using socket_io::Action;
+  WSANETWORKEVENTS events{};
+  const bool failed = WSAEnumNetworkEvents(socket_, read_write_event_.Get(),
+                                           &events) == SOCKET_ERROR;
+  const int error = failed ? MapSystemError(WSAGetLastError()) : OK;
+  auto signals =
+      socket_io::ready(failed, (events.lNetworkEvents & FD_READ) != 0,
+                       (events.lNetworkEvents & FD_WRITE) != 0);
+  // Check lifetime after each callback, including on error. Keep this
+  // dispatch's remaining signals local across a nested event loop.
+  auto alive = event_pending_.GetWeakPtr();
+  while (alive) {
+    const auto action = datagram_->next_action(signals);
+    if (action == Action::Done) {
+      return;
     }
-
-    // Socket may have been closed or destroyed here.
-    if (event_pending && write_iobuffer_) {
-      write_iobuffer_ = nullptr;
-      write_iobuffer_len_ = 0;
-      send_to_address_.reset();
-      DoWriteCallback(rv);
+    if (action == Action::Rearm) {
+      WatchForReadWrite();
+      return;
     }
-    return;
+    if (action == Action::StartRead || action == Action::FailRead) {
+      const int rv = failed ? error
+                            : InternalRecvFromNonBlocking(
+                                  read_iobuffer_.get(),
+                                  datagram_->read_length(), recv_from_address_);
+      if (failed || rv != ERR_IO_PENDING) {
+        datagram_->wait_read(0);
+        read_iobuffer_ = nullptr;
+        recv_from_address_ = nullptr;
+        DoReadCallback(rv);
+      }
+    } else {
+      const int rv = failed
+                         ? error
+                         : InternalSendToNonBlocking(write_iobuffer_.get(),
+                                                     datagram_->write_length(),
+                                                     send_to_address_.get());
+      if (failed || rv != ERR_IO_PENDING) {
+        datagram_->wait_write(0);
+        write_iobuffer_ = nullptr;
+        send_to_address_.reset();
+        DoWriteCallback(rv);
+      }
+    }
   }
-
-  if ((network_events.lNetworkEvents & FD_READ) && read_iobuffer_) {
-    OnReadSignaled();
-  }
-  if (!event_pending) {
-    return;
-  }
-
-  if ((network_events.lNetworkEvents & FD_WRITE) && write_iobuffer_) {
-    OnWriteSignaled();
-  }
-  if (!event_pending) {
-    return;
-  }
-
-  // There's still pending read / write. Watch for further events.
-  if (read_iobuffer_ || write_iobuffer_) {
-    WatchForReadWrite();
-  }
-}
-
-void UDPSocketWin::OnReadSignaled() {
-  int rv = InternalRecvFromNonBlocking(read_iobuffer_.get(), read_iobuffer_len_,
-                                       recv_from_address_);
-  if (rv == ERR_IO_PENDING) {
-    return;
-  }
-  read_iobuffer_ = nullptr;
-  read_iobuffer_len_ = 0;
-  recv_from_address_ = nullptr;
-  DoReadCallback(rv);
-}
-
-void UDPSocketWin::OnWriteSignaled() {
-  int rv = InternalSendToNonBlocking(write_iobuffer_.get(), write_iobuffer_len_,
-                                     send_to_address_.get());
-  if (rv == ERR_IO_PENDING) {
-    return;
-  }
-  write_iobuffer_ = nullptr;
-  write_iobuffer_len_ = 0;
-  send_to_address_.reset();
-  DoWriteCallback(rv);
 }
 
 void UDPSocketWin::WatchForReadWrite() {
@@ -1173,7 +1148,7 @@ int UDPSocketWin::InternalRecvFromNonBlocking(IOBuffer* buf,
     int os_error = WSAGetLastError();
     if (os_error == WSAEWOULDBLOCK) {
       read_iobuffer_ = buf;
-      read_iobuffer_len_ = buf_len;
+      datagram_->wait_read(buf_len);
       WatchForReadWrite();
       return ERR_IO_PENDING;
     }
@@ -1238,7 +1213,7 @@ int UDPSocketWin::InternalSendToNonBlocking(IOBuffer* buf,
     int os_error = WSAGetLastError();
     if (os_error == WSAEWOULDBLOCK) {
       write_iobuffer_ = buf;
-      write_iobuffer_len_ = buf_len;
+      datagram_->wait_write(buf_len);
       WatchForReadWrite();
       return ERR_IO_PENDING;
     }
@@ -1251,7 +1226,8 @@ int UDPSocketWin::InternalSendToNonBlocking(IOBuffer* buf,
 }
 
 int UDPSocketWin::SetMulticastOptions() {
-  if (!(socket_options_ & SOCKET_OPTION_MULTICAST_LOOP)) {
+  const auto options = datagram_->options();
+  if (!options.loopback) {
     DWORD loop = 0;
     int protocol_level = addr_family_ == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
     int option =
@@ -1262,8 +1238,8 @@ int UDPSocketWin::SetMulticastOptions() {
       return MapSystemError(WSAGetLastError());
     }
   }
-  if (multicast_time_to_live_ != 1) {
-    DWORD hops = multicast_time_to_live_;
+  if (options.ttl != 1) {
+    DWORD hops = options.ttl;
     int protocol_level = addr_family_ == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
     int option =
         addr_family_ == AF_INET ? IP_MULTICAST_TTL : IPV6_MULTICAST_HOPS;
@@ -1273,11 +1249,11 @@ int UDPSocketWin::SetMulticastOptions() {
       return MapSystemError(WSAGetLastError());
     }
   }
-  if (multicast_interface_ != 0) {
+  if (options.interface_index != 0) {
     switch (addr_family_) {
       case AF_INET: {
         in_addr address;
-        address.s_addr = htonl(multicast_interface_);
+        address.s_addr = htonl(options.interface_index);
         int rv = setsockopt(socket_, IPPROTO_IP, IP_MULTICAST_IF,
                             reinterpret_cast<const char*>(&address),
                             sizeof(address));
@@ -1287,7 +1263,7 @@ int UDPSocketWin::SetMulticastOptions() {
         break;
       }
       case AF_INET6: {
-        uint32_t interface_index = multicast_interface_;
+        uint32_t interface_index = options.interface_index;
         int rv = setsockopt(socket_, IPPROTO_IPV6, IPV6_MULTICAST_IF,
                             reinterpret_cast<const char*>(&interface_index),
                             sizeof(interface_index));
@@ -1329,169 +1305,98 @@ QwaveApi* UDPSocketWin::GetQwaveApi() const {
   return QwaveApi::GetDefault();
 }
 
-int UDPSocketWin::JoinGroup(const IPAddress& group_address) const {
-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-  if (!is_connected()) {
-    return ERR_SOCKET_NOT_CONNECTED;
-  }
+bool UDPSocketWin::is_connected() const {
+  return datagram_->bound();
+}
 
-  switch (group_address.size()) {
-    case IPAddress::kIPv4AddressSize: {
-      if (addr_family_ != AF_INET) {
-        return ERR_ADDRESS_INVALID;
-      }
-      ip_mreq mreq;
-      mreq.imr_interface.s_addr = htonl(multicast_interface_);
-      mreq.imr_multiaddr = ToInAddr(group_address);
-      int rv = setsockopt(socket_, IPPROTO_IP, IP_ADD_MEMBERSHIP,
-                          reinterpret_cast<const char*>(&mreq), sizeof(mreq));
-      if (rv) {
-        return MapSystemError(WSAGetLastError());
-      }
-      return OK;
-    }
-    case IPAddress::kIPv6AddressSize: {
-      if (addr_family_ != AF_INET6) {
-        return ERR_ADDRESS_INVALID;
-      }
-      ipv6_mreq mreq;
-      mreq.ipv6mr_interface = multicast_interface_;
-      mreq.ipv6mr_multiaddr = ToIn6Addr(group_address);
-      int rv = setsockopt(socket_, IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP,
-                          reinterpret_cast<const char*>(&mreq), sizeof(mreq));
-      if (rv) {
-        return MapSystemError(WSAGetLastError());
-      }
-      return OK;
-    }
-    default:
-      NOTREACHED() << "Invalid address family";
+uint32_t UDPSocketWin::get_multicast_interface_for_testing() {
+  return datagram_->options().interface_index;
+}
+
+size_t UDPSocketWin::FamilyLength() const {
+  if (addr_family_ == AF_INET) {
+    return IPAddress::kIPv4AddressSize;
   }
+  return addr_family_ == AF_INET6 ? IPAddress::kIPv6AddressSize : 0;
+}
+
+int UDPSocketWin::JoinGroup(const IPAddress& group_address) const {
+  return SetGroupMembership(group_address, true);
 }
 
 int UDPSocketWin::LeaveGroup(const IPAddress& group_address) const {
-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-  if (!is_connected()) {
-    return ERR_SOCKET_NOT_CONNECTED;
-  }
+  return SetGroupMembership(group_address, false);
+}
 
-  switch (group_address.size()) {
-    case IPAddress::kIPv4AddressSize: {
-      if (addr_family_ != AF_INET) {
-        return ERR_ADDRESS_INVALID;
-      }
-      ip_mreq mreq;
-      mreq.imr_interface.s_addr = htonl(multicast_interface_);
-      mreq.imr_multiaddr = ToInAddr(group_address);
-      int rv = setsockopt(socket_, IPPROTO_IP, IP_DROP_MEMBERSHIP,
-                          reinterpret_cast<const char*>(&mreq), sizeof(mreq));
-      if (rv) {
-        return MapSystemError(WSAGetLastError());
-      }
-      return OK;
-    }
-    case IPAddress::kIPv6AddressSize: {
-      if (addr_family_ != AF_INET6) {
-        return ERR_ADDRESS_INVALID;
-      }
-      ipv6_mreq mreq;
-      mreq.ipv6mr_interface = multicast_interface_;
-      mreq.ipv6mr_multiaddr = ToIn6Addr(group_address);
-      int rv = setsockopt(socket_, IPPROTO_IPV6, IP_DROP_MEMBERSHIP,
-                          reinterpret_cast<const char*>(&mreq), sizeof(mreq));
-      if (rv) {
-        return MapSystemError(WSAGetLastError());
-      }
-      return OK;
-    }
-    default:
-      NOTREACHED() << "Invalid address family";
+int UDPSocketWin::SetGroupMembership(const IPAddress& group_address,
+                                     bool join) const {
+  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+  int rv =
+      datagram_->membership(FamilyLength(), group_address.size(), 0, false);
+  if (rv != OK) {
+    return rv;
   }
+  const uint32_t index = datagram_->options().interface_index;
+  if (group_address.IsIPv4()) {
+    ip_mreq request;
+    request.imr_interface.s_addr = htonl(index);
+    request.imr_multiaddr = ToInAddr(group_address);
+    rv = setsockopt(socket_, IPPROTO_IP,
+                    join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP,
+                    reinterpret_cast<const char*>(&request), sizeof(request));
+  } else {
+    ipv6_mreq request;
+    request.ipv6mr_interface = index;
+    request.ipv6mr_multiaddr = ToIn6Addr(group_address);
+    rv = setsockopt(socket_, IPPROTO_IPV6,
+                    join ? IPV6_ADD_MEMBERSHIP : IPV6_DROP_MEMBERSHIP,
+                    reinterpret_cast<const char*>(&request), sizeof(request));
+  }
+  return rv ? MapSystemError(WSAGetLastError()) : OK;
 }
 
 int UDPSocketWin::SetSourceGroupMembership(const IPAddress& group_address,
                                            const IPAddress& source_address,
                                            int option) const {
-  int expected_family = group_address.IsIPv4() ? AF_INET : AF_INET6;
-  if (addr_family_ != expected_family) {
-    return ERR_ADDRESS_INVALID;
+  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+  int rv = datagram_->membership(FamilyLength(), group_address.size(),
+                                 source_address.size(), true);
+  if (rv != OK) {
+    return rv;
   }
-
-  group_source_req mreq =
-      CreateSourceGroupRequest(group_address, source_address,
-                               multicast_interface_);
-  int proto = group_address.IsIPv4() ? IPPROTO_IP : IPPROTO_IPV6;
-  int rv = setsockopt(socket_, proto, option,
-                      reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+  group_source_req mreq = CreateSourceGroupRequest(
+      group_address, source_address, datagram_->options().interface_index);
+  const int proto = group_address.IsIPv4() ? IPPROTO_IP : IPPROTO_IPV6;
+  rv = setsockopt(socket_, proto, option, reinterpret_cast<const char*>(&mreq),
+                  sizeof(mreq));
   return rv ? MapSystemError(WSAGetLastError()) : OK;
 }
 
 int UDPSocketWin::JoinSourceGroup(const IPAddress& group_address,
                                   const IPAddress& source_address) const {
-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-
-  if (!is_connected()) {
-    return ERR_SOCKET_NOT_CONNECTED;
-  }
-  // Validate that both addresses are the same IP version.
-  if (group_address.size() != source_address.size()) {
-    return ERR_INVALID_ARGUMENT;
-  }
-
   return SetSourceGroupMembership(group_address, source_address,
                                   MCAST_JOIN_SOURCE_GROUP);
 }
 
 int UDPSocketWin::LeaveSourceGroup(const IPAddress& group_address,
                                    const IPAddress& source_address) const {
-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-
-  if (!is_connected()) {
-    return ERR_SOCKET_NOT_CONNECTED;
-  }
-  // Validate that both addresses are the same IP version.
-  if (group_address.size() != source_address.size()) {
-    return ERR_INVALID_ARGUMENT;
-  }
-
   return SetSourceGroupMembership(group_address, source_address,
                                   MCAST_LEAVE_SOURCE_GROUP);
 }
 
 int UDPSocketWin::SetMulticastInterface(uint32_t interface_index) {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-  if (is_connected()) {
-    return ERR_SOCKET_IS_CONNECTED;
-  }
-  multicast_interface_ = interface_index;
-  return OK;
+  return datagram_->set_interface(interface_index);
 }
 
 int UDPSocketWin::SetMulticastTimeToLive(int time_to_live) {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-  if (is_connected()) {
-    return ERR_SOCKET_IS_CONNECTED;
-  }
-
-  if (time_to_live < 0 || time_to_live > 255) {
-    return ERR_INVALID_ARGUMENT;
-  }
-  multicast_time_to_live_ = time_to_live;
-  return OK;
+  return datagram_->set_ttl(time_to_live);
 }
 
 int UDPSocketWin::SetMulticastLoopbackMode(bool loopback) {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-  if (is_connected()) {
-    return ERR_SOCKET_IS_CONNECTED;
-  }
-
-  if (loopback) {
-    socket_options_ |= SOCKET_OPTION_MULTICAST_LOOP;
-  } else {
-    socket_options_ &= ~SOCKET_OPTION_MULTICAST_LOOP;
-  }
-  return OK;
+  return datagram_->set_loopback(loopback);
 }
 
 QOS_TRAFFIC_TYPE DscpToTrafficType(DiffServCodePoint dscp) {

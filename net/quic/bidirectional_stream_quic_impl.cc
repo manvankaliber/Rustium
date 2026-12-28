@@ -14,6 +14,7 @@
 #include "base/timer/timer.h"
 #include "net/http/bidirectional_stream_request_info.h"
 #include "net/http/http_util.h"
+#include "net/quic/quic_stream_state.rs.h"
 #include "net/socket/next_proto.h"
 #include "net/spdy/spdy_http_utils.h"
 #include "net/ssl/ssl_info.h"
@@ -40,7 +41,8 @@ class ScopedBoolSaver {
 
 BidirectionalStreamQuicImpl::BidirectionalStreamQuicImpl(
     std::unique_ptr<QuicChromiumClientSession::Handle> session)
-    : session_(std::move(session)) {}
+    : bidi_state_(quic_stream_state::new_bidi()),
+      session_(std::move(session)) {}
 
 BidirectionalStreamQuicImpl::~BidirectionalStreamQuicImpl() {
   if (stream_) {
@@ -66,7 +68,7 @@ void BidirectionalStreamQuicImpl::Start(
       NetLogEventType::BIDIRECTIONAL_STREAM_BOUND_TO_QUIC_SESSION,
       session_->net_log().source());
 
-  send_request_headers_automatically_ = send_request_headers_automatically;
+  bidi_state_->set_send_automatically(send_request_headers_automatically);
   delegate_ = delegate;
   request_info_ = request_info;
 
@@ -108,7 +110,7 @@ void BidirectionalStreamQuicImpl::SendRequestHeaders() {
 }
 
 int BidirectionalStreamQuicImpl::WriteHeaders() {
-  DCHECK(!has_sent_headers_);
+  DCHECK(!bidi_state_->sent_headers());
 
   quiche::HttpHeaderBlock headers;
   HttpRequestInfo http_request_info;
@@ -120,10 +122,7 @@ int BidirectionalStreamQuicImpl::WriteHeaders() {
                                    http_request_info.extra_headers, &headers);
   int rv = stream_->WriteHeaders(std::move(headers),
                                  request_info_->end_stream_on_headers, nullptr);
-  if (rv >= 0) {
-    headers_bytes_sent_ += rv;
-    has_sent_headers_ = true;
-  }
+  bidi_state_->header_write(rv);
   return rv;
 }
 
@@ -170,8 +169,8 @@ void BidirectionalStreamQuicImpl::SendvData(
 
   std::unique_ptr<quic::QuicConnection::ScopedPacketFlusher> bundler(
       session_->CreatePacketBundler());
-  if (!has_sent_headers_) {
-    DCHECK(!send_request_headers_automatically_);
+  if (!bidi_state_->sent_headers()) {
+    DCHECK(!bidi_state_->send_automatically());
     int rv = WriteHeaders();
     if (rv < 0) {
       base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
@@ -204,19 +203,19 @@ int64_t BidirectionalStreamQuicImpl::GetTotalReceivedBytes() const {
     // Only count the uniquely received bytes.
     return stream_->NumBytesConsumed();
   }
-  return closed_stream_received_bytes_;
+  return bidi_state_->closed_received();
 }
 
 int64_t BidirectionalStreamQuicImpl::GetTotalSentBytes() const {
   if (stream_) {
     return stream_->stream_bytes_written();
   }
-  return closed_stream_sent_bytes_;
+  return bidi_state_->closed_sent();
 }
 
 bool BidirectionalStreamQuicImpl::GetLoadTimingInfo(
     LoadTimingInfo* load_timing_info) const {
-  bool is_first_stream = closed_is_first_stream_;
+  bool is_first_stream = bidi_state_->closed_first();
   if (stream_)
     is_first_stream = stream_->IsFirstStream();
   if (is_first_stream) {
@@ -293,7 +292,7 @@ void BidirectionalStreamQuicImpl::OnReadInitialHeadersComplete(int rv) {
     return;
   }
 
-  headers_bytes_received_ += rv;
+  bidi_state_->header_read(rv);
   negotiated_protocol_ = NextProto::kProtoQUIC;
   connect_timing_ = session_->GetConnectTiming();
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
@@ -333,7 +332,7 @@ void BidirectionalStreamQuicImpl::OnReadTrailingHeadersComplete(int rv) {
     return;
   }
 
-  headers_bytes_received_ += rv;
+  bidi_state_->header_read(rv);
 
   if (delegate_)
     delegate_->OnTrailersReceived(trailing_headers_);
@@ -370,7 +369,6 @@ void BidirectionalStreamQuicImpl::NotifyErrorImpl(int error,
 
   ResetStream();
   if (delegate_) {
-    response_status_ = error;
     BidirectionalStreamImpl::Delegate* delegate = delegate_;
     delegate_ = nullptr;
     // Cancel any pending callback.
@@ -397,7 +395,7 @@ void BidirectionalStreamQuicImpl::NotifyFailure(
 
 void BidirectionalStreamQuicImpl::NotifyStreamReady() {
   CHECK(may_invoke_callbacks_);
-  if (send_request_headers_automatically_) {
+  if (bidi_state_->send_automatically()) {
     int rv = WriteHeaders();
     if (rv < 0) {
       base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
@@ -408,15 +406,15 @@ void BidirectionalStreamQuicImpl::NotifyStreamReady() {
   }
 
   if (delegate_)
-    delegate_->OnStreamReady(has_sent_headers_);
+    delegate_->OnStreamReady(bidi_state_->sent_headers());
 }
 
 void BidirectionalStreamQuicImpl::ResetStream() {
   if (!stream_)
     return;
-  closed_stream_received_bytes_ = stream_->stream_bytes_read();
-  closed_stream_sent_bytes_ = stream_->stream_bytes_written();
-  closed_is_first_stream_ = stream_->IsFirstStream();
+  bidi_state_->closed(stream_->stream_bytes_read(),
+                      stream_->stream_bytes_written(),
+                      stream_->IsFirstStream());
 }
 
 }  // namespace net

@@ -7,8 +7,6 @@
 
 #include <stddef.h>
 
-#include <bitset>
-
 #include "base/memory/raw_ptr.h"
 #include "net/base/ip_endpoint.h"
 #include "net/base/net_export.h"
@@ -21,8 +19,13 @@
 #include "net/third_party/quiche/src/quiche/quic/core/http/quic_spdy_session.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_connection.h"
 #include "net/third_party/quiche/src/quiche/quic/core/quic_packets.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace quic_packet_state {
+struct ConnectionMetrics;
+}
 
 // Handles both NetLog support and UMA histograms for QUIC.
 class NET_EXPORT_PRIVATE QuicConnectionLogger
@@ -144,60 +147,11 @@ class NET_EXPORT_PRIVATE QuicConnectionLogger
   void RecordAggregatePacketLossRate() const;
 
   raw_ptr<quic::QuicSession> session_;  // Unowned.
-  // The last packet number received.
-  quic::QuicPacketNumber last_received_packet_number_;
-  // The size of the most recently received packet.
-  size_t last_received_packet_size_ = 0;
-  // True if a PING frame has been sent and no packet has been received.
-  bool no_packet_received_after_ping_ = false;
-  // The size of the previously received packet.
-  size_t previous_received_packet_size_ = 0;
-  // The first received packet number. Used as the left edge of
-  // received_packets_ and received_acks_. In the case where packets are
-  // received out of order, packets with numbers smaller than
-  // first_received_packet_number_ will not be logged.
-  quic::QuicPacketNumber first_received_packet_number_;
-  // The largest packet number received.  In the case where a packet is
-  // received late (out of order), this value will not be updated.
-  quic::QuicPacketNumber largest_received_packet_number_;
-  // Number of times that the current received packet number is
-  // smaller than the last received packet number.
-  size_t num_out_of_order_received_packets_ = 0;
-  // Number of times that the current received packet number is
-  // smaller than the last received packet number and where the
-  // size of the current packet is larger than the size of the previous
-  // packet.
-  size_t num_out_of_order_large_received_packets_ = 0;
-  // The number of times that OnPacketHeader was called.
-  // If the network replicates packets, then this number may be slightly
-  // different from the real number of distinct packets received.
-  quic::QuicPacketCount num_packets_received_ = 0;
+  rust::Box<quic_packet_state::ConnectionMetrics> metrics_;
   // The quic::kCADR value provided by the server in ServerHello.
   IPEndPoint local_address_from_shlo_;
   // The first local address from which a packet was received.
   IPEndPoint local_address_from_self_;
-  // Count of the number of frames received.
-  int num_frames_received_ = 0;
-  // Count of the number of duplicate frames received.
-  int num_duplicate_frames_received_ = 0;
-  // Count of the number of packets received with incorrect connection IDs.
-  int num_incorrect_connection_ids_ = 0;
-  // Count of the number of undecryptable packets received.
-  int num_undecryptable_packets_ = 0;
-  // Count of the number of duplicate packets received.
-  int num_duplicate_packets_ = 0;
-  // Count of the number of BLOCKED frames received.
-  int num_blocked_frames_received_ = 0;
-  // Count of the number of BLOCKED frames sent.
-  int num_blocked_frames_sent_ = 0;
-  // Vector of initial packets status' indexed by packet numbers, where
-  // false means never received. We track 150 packets starting from
-  // first_received_packet_number_.
-  std::bitset<150> received_packets_;
-  // Vector to indicate which of the initial 150 received packets turned out to
-  // contain solo ACK frames.  An element is true iff an ACK frame was in the
-  // corresponding packet, and there was very little else.
-  std::bitset<150> received_acks_;
   // The available type of connection (WiFi, 3G, etc.) when connection was first
   // used.
   const char* const connection_description_;

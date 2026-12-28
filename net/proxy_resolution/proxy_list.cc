@@ -5,19 +5,20 @@
 #include "net/proxy_resolution/proxy_list.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <utility>
 
 #include "base/check.h"
-#include "base/functional/callback.h"
-#include "base/notreached.h"
-#include "base/strings/string_tokenizer.h"
 #include "base/time/time.h"
 #include "base/values.h"
 #include "net/base/proxy_chain.h"
 #include "net/base/proxy_server.h"
 #include "net/base/proxy_string_util.h"
+#include "net/base/proxy_value_rust_ffi.h"
 #include "net/log/net_log.h"
 #include "net/log/net_log_event_type.h"
 #include "net/log/net_log_with_source.h"
+#include "net/proxy_resolution/proxy_list.rs.h"
 
 using base::TimeTicks;
 
@@ -36,13 +37,7 @@ ProxyList& ProxyList::operator=(ProxyList&& other) = default;
 ProxyList::~ProxyList() = default;
 
 void ProxyList::Set(const std::string& proxy_uri_list) {
-  Clear();
-  base::StringTokenizer str_tok(proxy_uri_list, ";");
-  while (str_tok.GetNext()) {
-    ProxyChain chain =
-        ProxyUriToProxyChain(str_tok.token_piece(), ProxyServer::SCHEME_HTTP);
-    AddProxyChain(std::move(chain));
-  }
+  SetFromString(proxy_uri_list, /*pac=*/false);
 }
 
 void ProxyList::SetSingleProxyChain(ProxyChain proxy_chain) {
@@ -69,41 +64,54 @@ void ProxyList::AddProxyServer(ProxyServer proxy_server) {
 void ProxyList::DeprioritizeBadProxyChains(
     const ProxyRetryInfoMap& proxy_retry_info,
     bool remove_bad_proxy_chains) {
-  // Partition the proxy list in two:
-  //   (1) the known bad proxy chains
-  //   (2) everything else
-  std::vector<ProxyChain> good_chains;
-  std::vector<ProxyChain> bad_chains_to_try;
-
-  for (const auto& proxy_chain : proxy_chains_) {
-    if (auto bad_info = proxy_retry_info.find(proxy_chain);
-        bad_info != proxy_retry_info.end() &&
-        bad_info->second.bad_until >= TimeTicks::Now()) {
-      // This proxy is bad and it's not time to retry.
-      bad_chains_to_try.push_back(proxy_chain);
-      continue;
-    }
-    good_chains.push_back(proxy_chain);
+  if (proxy_retry_info.empty() || proxy_chains_.empty()) {
+    return;
   }
 
-  // "proxy_chains_ = good_chains + bad_proxies"
-  proxy_chains_.swap(good_chains);
-  if (!remove_bad_proxy_chains) {
-    proxy_chains_.insert(proxy_chains_.end(), bad_chains_to_try.begin(),
-                         bad_chains_to_try.end());
+  std::vector<uint8_t> bad;
+  bad.reserve(proxy_chains_.size());
+  for (const auto& chain : proxy_chains_) {
+    const auto info = proxy_retry_info.find(chain);
+    // Sample the clock once per cache hit, in the original lookup order.
+    bad.push_back(info != proxy_retry_info.end() &&
+                  info->second.bad_until >= TimeTicks::Now());
   }
+
+  const auto order = proxy_list::retry_order(rust::Slice<const uint8_t>(bad),
+                                             remove_bad_proxy_chains);
+  if (!order.changed) {
+    return;
+  }
+
+  std::vector<ProxyChain> reordered;
+  reordered.reserve(order.indices.size());
+  for (size_t index : order.indices) {
+    reordered.push_back(std::move(proxy_chains_[index]));
+  }
+  proxy_chains_.swap(reordered);
 }
 
 void ProxyList::RemoveProxiesWithoutScheme(int scheme_bit_field) {
-  std::erase_if(proxy_chains_, [&](const ProxyChain& chain) {
-    auto& proxy_servers = chain.proxy_servers();
-    // Remove the chain if any of the component servers does not match
-    // at least one scheme in `scheme_bit_field`.
-    return std::any_of(proxy_servers.begin(), proxy_servers.end(),
-                       [&](const ProxyServer& server) {
-                         return !(scheme_bit_field & server.scheme());
-                       });
-  });
+  if (proxy_chains_.empty()) {
+    return;
+  }
+
+  std::vector<int32_t> schemes;
+  std::vector<size_t> chain_ends;
+  schemes.reserve(proxy_chains_.size());
+  chain_ends.reserve(proxy_chains_.size());
+  for (const auto& chain : proxy_chains_) {
+    for (const auto& server : chain.proxy_servers()) {
+      schemes.push_back(server.scheme());
+    }
+    chain_ends.push_back(schemes.size());
+  }
+
+  const auto keep = proxy_list::scheme_matches(
+      rust::Slice<const int32_t>(schemes),
+      rust::Slice<const size_t>(chain_ends), scheme_bit_field);
+  auto next = keep.begin();
+  std::erase_if(proxy_chains_, [&](const ProxyChain&) { return !*next++; });
 }
 
 void ProxyList::Clear() {
@@ -120,8 +128,9 @@ size_t ProxyList::size() const {
 
 // Returns true if |*this| lists the same proxy chains as |other|.
 bool ProxyList::Equals(const ProxyList& other) const {
-  if (size() != other.size())
+  if (size() != other.size()) {
     return false;
+  }
   return proxy_chains_ == other.proxy_chains_;
 }
 
@@ -135,20 +144,23 @@ const std::vector<ProxyChain>& ProxyList::AllChains() const {
 }
 
 void ProxyList::SetFromPacString(const std::string& pac_string) {
-  Clear();
-  base::StringTokenizer entry_tok(pac_string, ";");
-  while (entry_tok.GetNext()) {
-    ProxyChain proxy_chain =
-        PacResultElementToProxyChain(entry_tok.token_piece());
-    if (proxy_chain.IsValid()) {
-      proxy_chains_.emplace_back(proxy_chain);
-    }
-  }
+  SetFromString(pac_string, /*pac=*/true);
+}
 
-  // If we failed to parse anything from the PAC results list, fallback to
-  // DIRECT (this basically means an error in the PAC script).
-  if (proxy_chains_.empty()) {
-    proxy_chains_.push_back(ProxyChain::Direct());
+void ProxyList::SetFromString(const std::string& input, bool pac) {
+  Clear();
+  const auto entries = proxy_list::parse_list(
+      proxy_value_rust::Bytes(input), pac, proxy_value_rust::QuicEnabled(),
+      proxy_value_rust::MultiEnabled());
+  proxy_chains_.reserve(entries.size());
+  for (const auto& entry : entries) {
+    if (!entry.has_server) {
+      proxy_chains_.push_back(ProxyChain::Direct());
+      continue;
+    }
+    proxy_chains_.emplace_back(
+        static_cast<ProxyServer::Scheme>(entry.scheme),
+        HostPortPair(proxy_value_rust::String(entry.host), entry.port));
   }
 }
 

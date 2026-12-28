@@ -8,7 +8,6 @@
 #include <memory>
 #include <optional>
 #include <string_view>
-#include <variant>
 
 #include "base/functional/callback.h"
 #include "net/base/net_errors.h"
@@ -16,8 +15,13 @@
 #include "net/base/network_handle.h"
 #include "net/quic/quic_socket_config_step.h"
 #include "net/third_party/quiche/src/quiche/quic/platform/api/quic_socket_address.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace net {
+
+namespace quic_session_state {
+struct Attempt;
+}
 
 class QuicChromiumPacketReader;
 class QuicChromiumPacketWriter;
@@ -165,11 +169,11 @@ class NET_EXPORT_PRIVATE QuicMigrationAttemptContext {
   bool is_google_host() const { return is_google_host_; }
 
   const QuicMigrationAttemptFailureReason* failure_reason() const {
-    return std::get_if<QuicMigrationAttemptFailureReason>(&outcome_details_);
+    return failure_reason_ ? &*failure_reason_ : nullptr;
   }
 
   const SocketConfigFailureDetails* socket_config_failure_details() const {
-    return std::get_if<SocketConfigFailureDetails>(&outcome_details_);
+    return socket_failure_ ? &*socket_failure_ : nullptr;
   }
 
   QuicChromiumPacketReader* reader() const { return reader_.get(); }
@@ -188,13 +192,11 @@ class NET_EXPORT_PRIVATE QuicMigrationAttemptContext {
   const handles::NetworkHandle target_network_;
   const quic::QuicSocketAddress target_peer_address_;
 
-  Outcome outcome_ = Outcome::kUnknown;
-  std::variant<std::monostate,
-               QuicMigrationAttemptFailureReason,
-               SocketConfigFailureDetails,
-               QuicMigrationAttemptIneligibleReason,
-               QuicMigrationAttemptCause>
-      outcome_details_;
+  rust::Box<quic_session_state::Attempt> attempt_;
+  // The legacy accessors return pointers. Keep native projections for these
+  // two payloads while the Rust attempt owns the terminal outcome.
+  std::optional<QuicMigrationAttemptFailureReason> failure_reason_;
+  std::optional<SocketConfigFailureDetails> socket_failure_;
 
   // QuicChromiumPacketWriter holds a raw pointer to the underlying socket
   // shared with, and owned by, QuicChromiumPacketReader. Therefore, `writer_`

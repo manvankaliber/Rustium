@@ -7,6 +7,8 @@
 #include <memory>
 #include <utility>
 
+#include "base/check.h"
+#include "base/check_op.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
@@ -15,6 +17,7 @@
 #include "base/task/single_thread_task_runner.h"
 #include "net/base/features.h"
 #include "net/base/net_errors.h"
+#include "net/socket/websocket_endpoint_state.rs.h"
 
 namespace net {
 
@@ -36,30 +39,49 @@ NetworkAnonymizationKey SanitizeNak(const NetworkAnonymizationKey& nak) {
 
 }  // namespace
 
+struct WebSocketEndpointLockManager::LockInfo::RustState {
+  rust::Box<websocket_endpoint::Queue> queue = websocket_endpoint::new_queue();
+  std::map<uint64_t, raw_ptr<EndpointLock>> waiters;
+};
+
 WebSocketEndpointLockManager::EndpointLock::EndpointLock(
     WebSocketEndpointLockManager* websocket_endpoint_lock_manager,
     const IPEndPoint& endpoint,
     const NetworkAnonymizationKey& network_anonymization_key)
-    : websocket_endpoint_lock_manager_(websocket_endpoint_lock_manager),
+    : websocket_endpoint_lock_manager_(
+          websocket_endpoint_lock_manager->weak_factory_.GetWeakPtr()),
       endpoint_(endpoint),
       network_anonymization_key_(SanitizeNak(network_anonymization_key)) {}
 
 WebSocketEndpointLockManager::EndpointLock::~EndpointLock() {
-  if (next()) {
-    // If in queue, remove `this`.
-    DCHECK(previous());
-    RemoveFromList();
+  Reset();
+}
+
+void WebSocketEndpointLockManager::EndpointLock::Reset() {
+  if (queued_lock_info_) {
+    auto& state = *queued_lock_info_->state;
+    CHECK(state.queue->cancel(queued_token_));
+    CHECK_EQ(1u, state.waiters.erase(queued_token_));
+    queued_lock_info_ = nullptr;
+    queued_token_ = 0;
   }
   // Release lock if held.
   if (lock_info_) {
+    DCHECK(websocket_endpoint_lock_manager_);
     websocket_endpoint_lock_manager_->UnlockEndpointInternal(
         LockKey(endpoint_, network_anonymization_key_), *lock_info_);
   }
+  // Destroy bound state only after removing all references from the queue.
+  lock_callback_.Reset();
 }
 
 int WebSocketEndpointLockManager::EndpointLock::LockEndpoint(
     base::OnceClosure lock_callback) {
+  if (!websocket_endpoint_lock_manager_) {
+    return ERR_ABORTED;
+  }
   DCHECK(!lock_callback_);
+  DCHECK(!lock_info_);
   DCHECK(lock_callback);
 
   int result = websocket_endpoint_lock_manager_->LockEndpoint(
@@ -81,6 +103,25 @@ WebSocketEndpointLockManager::WebSocketEndpointLockManager()
 
 WebSocketEndpointLockManager::~WebSocketEndpointLockManager() {
   DCHECK_EQ(lock_info_map_.size(), pending_unlock_count_);
+  // Cancel delayed tasks and detach queued locks before their LockInfo and
+  // Rust queue are destroyed. A waiter may outlive the manager, and its
+  // callback stays owned by the waiter until the waiter itself is destroyed.
+  weak_factory_.InvalidateWeakPtrs();
+  for (auto& entry : lock_info_map_) {
+    auto& lock_info = entry.second;
+    DCHECK(!lock_info.endpoint_lock);
+    // Active locks violate the manager's destruction invariant. Also detach
+    // them in release builds so their later destruction cannot use freed data.
+    if (lock_info.endpoint_lock) {
+      ClearLock(lock_info);
+    }
+    for (auto& [token, waiter] : lock_info.state->waiters) {
+      DCHECK_EQ(waiter->queued_lock_info_, &lock_info);
+      DCHECK_EQ(waiter->queued_token_, token);
+      waiter->queued_lock_info_ = nullptr;
+      waiter->queued_token_ = 0;
+    }
+  }
 }
 
 void WebSocketEndpointLockManager::UnlockEndpoint(
@@ -116,7 +157,7 @@ WebSocketEndpointLockManager::LockInfo::~LockInfo() {
 
 WebSocketEndpointLockManager::LockInfo::LockInfo(const LockInfo& rhs)
     : endpoint_lock(rhs.endpoint_lock) {
-  DCHECK(!rhs.queue);
+  DCHECK(!rhs.state);
 }
 
 int WebSocketEndpointLockManager::LockEndpoint(const LockKey& key,
@@ -128,20 +169,25 @@ int WebSocketEndpointLockManager::LockEndpoint(const LockKey& key,
   if (rv.second) {
     DVLOG(3) << "Locking endpoint " << key.first.ToString() << " NAK "
              << key.second.ToDebugString();
-    lock_info_in_map.queue = std::make_unique<LockInfo::WaiterQueue>();
+    lock_info_in_map.state = std::make_unique<LockInfo::RustState>();
     // The endpoint is now locked by `endpoint_lock`.
     SetLock(&lock_info_in_map, endpoint_lock);
     return OK;
   }
   DVLOG(3) << "Waiting for endpoint " << key.first.ToString() << " NAK "
            << key.second.ToDebugString();
-  lock_info_in_map.queue->Append(endpoint_lock);
+  auto& state = *lock_info_in_map.state;
+  const uint64_t token = state.queue->enqueue();
+  CHECK(state.waiters.emplace(token, endpoint_lock).second);
+  endpoint_lock->queued_lock_info_ = &lock_info_in_map;
+  endpoint_lock->queued_token_ = token;
   return ERR_IO_PENDING;
 }
 
 void WebSocketEndpointLockManager::UnlockEndpointInternal(const LockKey& key,
                                                           LockInfo& lock_info) {
   ClearLock(lock_info);
+  lock_info.state->queue->begin_delay();
   UnlockEndpointAfterDelay(key);
 }
 
@@ -165,9 +211,10 @@ void WebSocketEndpointLockManager::DelayedUnlockEndpoint(const LockKey& key) {
   if (lock_info_it == lock_info_map_.end())
     return;
   DCHECK(!lock_info_it->second.endpoint_lock);
-  LockInfo::WaiterQueue* queue = lock_info_it->second.queue.get();
-  DCHECK(queue);
-  if (queue->empty()) {
+  auto& state = *lock_info_it->second.state;
+  const uint64_t token = state.queue->delayed_unlock();
+  if (token == 0) {
+    CHECK(state.waiters.empty());
     DVLOG(3) << "Unlocking endpoint " << lock_info_it->first.first.ToString()
              << " NAK " << lock_info_it->first.second.ToDebugString();
     lock_info_map_.erase(lock_info_it);
@@ -177,10 +224,15 @@ void WebSocketEndpointLockManager::DelayedUnlockEndpoint(const LockKey& key) {
   DVLOG(3) << "Unlocking endpoint " << lock_info_it->first.first.ToString()
            << " NAK " << lock_info_it->first.second.ToDebugString()
            << " and activating next waiter";
-  EndpointLock* endpoint_lock = queue->head()->value();
-  // The endpoint is now locked by `endpoint_lock`.
+  auto it = state.waiters.find(token);
+  CHECK(it != state.waiters.end());
+  EndpointLock* endpoint_lock = it->second;
   SetLock(&lock_info_it->second, endpoint_lock);
-  endpoint_lock->RemoveFromList();
+  state.waiters.erase(it);
+  endpoint_lock->queued_lock_info_ = nullptr;
+  endpoint_lock->queued_token_ = 0;
+  // The callback may delete the lock or the manager. Do not touch either after
+  // it runs, and do not hold a Rust borrow across it.
   endpoint_lock->GotEndpointLock();
 }
 

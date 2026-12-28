@@ -4,6 +4,8 @@
 
 #include "net/http/http_basic_state.h"
 
+#include <stdint.h>
+
 #include <utility>
 
 #include "base/check_op.h"
@@ -16,6 +18,7 @@
 #include "net/http/http_request_info.h"
 #include "net/http/http_response_body_drainer.h"
 #include "net/http/http_stream_parser.h"
+#include "net/http/http_stream_state.rs.h"
 #include "net/http/http_util.h"
 #include "net/socket/stream_socket.h"
 #include "net/socket/stream_socket_handle.h"
@@ -23,6 +26,13 @@
 #include "url/gurl.h"
 
 namespace net {
+
+namespace {
+using ReuseType = StreamSocketHandle::SocketReuseType;
+static_assert(static_cast<int>(ReuseType::kUnused) == 0 &&
+              static_cast<int>(ReuseType::kUnusedIdle) == 1 &&
+              static_cast<int>(ReuseType::kReusedIdle) == 2);
+}  // namespace
 
 HttpBasicState::HttpBasicState(std::unique_ptr<StreamSocketHandle> connection,
                                bool is_for_get_to_http_proxy)
@@ -42,8 +52,8 @@ void HttpBasicState::Initialize(const HttpRequestInfo* request_info,
   traffic_annotation_ = request_info->traffic_annotation;
   parser_ = std::make_unique<HttpStreamParser>(
       connection_->socket(),
-      connection_->reuse_type() ==
-          StreamSocketHandle::SocketReuseType::kReusedIdle,
+      http_stream_state::reused_for_response_detection(
+          static_cast<int32_t>(connection_->reuse_type())),
       request_info->url, request_info->method, request_info->upload_data_stream,
       read_buf_.get(), net_log);
 }
@@ -84,10 +94,8 @@ std::string HttpBasicState::GenerateRequestLine() const {
 }
 
 bool HttpBasicState::IsConnectionReused() const {
-  return connection_->reuse_type() ==
-             StreamSocketHandle::SocketReuseType::kReusedIdle ||
-         connection_->reuse_type() ==
-             StreamSocketHandle::SocketReuseType::kUnusedIdle;
+  return http_stream_state::reused_for_load_timing(
+      static_cast<int32_t>(connection_->reuse_type()));
 }
 
 void HttpBasicState::SetConnectionReused() {
