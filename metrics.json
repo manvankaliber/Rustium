@@ -126,8 +126,8 @@
   ],
   "obsolete_functions": 3440,
   "source_gb": 0.410666237,
-  "commit": "7924a69c20484074f7aee1df72ea12a732b3703a",
-  "updated": "2026-12-31T06:15:33.652475+00:00",
+  "commit": "27baf4f80c7db3974b3170945a955837c1f68797",
+  "updated": "2027-01-01T06:49:45.573560+00:00",
   "configuration_files": 14363,
   "root_folder_count": 41,
   "root_folders": [
@@ -690,7 +690,7 @@
     "selected_files": 246722,
     "cached_paths": 246722,
     "read_blobs": 0,
-    "elapsed_seconds": 9.422
+    "elapsed_seconds": 7.047
   },
   "definitions": {
     "scope": "Committed snapshot only; local edits and untracked files are not counted. Maintained production source is the headline; tests and vendored source are separate.",
